@@ -128,7 +128,9 @@ pub(super) async fn configured(app: &AppHandle, pool: &SqlitePool) -> Result<Res
     let provider = llm_client::LLMProvider::from_str(&settings.provider)?;
     if matches!(
         provider,
-        llm_client::LLMProvider::ClaudeCode | llm_client::LLMProvider::Codex
+        llm_client::LLMProvider::ClaudeCode
+            | llm_client::LLMProvider::Codex
+            | llm_client::LLMProvider::Antigravity
     ) {
         return Err("This provider manages its own connection. Deselect personal excerpts or choose a provider with a verifiable endpoint.".into());
     }

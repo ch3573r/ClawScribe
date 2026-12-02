@@ -39,6 +39,7 @@ from the source version.
 
 - [Codex authentication](auth/codex-auth.md)
 - [Claude Code setup and limitations](auth/claude-code.md)
+- [Antigravity setup and limitations](auth/antigravity.md)
 - [OpenAI authentication modes](openai-oauth.md)
 - [OpenAI authentication paths](auth/openai-login.md)
 - [Bundled Codex runtime](codex-runtime.md)

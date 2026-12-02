@@ -21,7 +21,7 @@ test('local providers show the hint', () => {
 
 test('external providers do not show the hint', () => {
   const { summaryDetails } = loadTsModule(modulePath);
-  for (const provider of ['openai', 'claude', 'claude-code', 'groq', 'openrouter', 'openai-compatible', 'custom-openai', 'openclaw', 'codex']) {
+  for (const provider of ['openai', 'claude', 'claude-code', 'antigravity', 'groq', 'openrouter', 'openai-compatible', 'custom-openai', 'openclaw', 'codex']) {
     assert.equal(summaryDetails(saved(provider)).localProvider, false, provider);
   }
 });

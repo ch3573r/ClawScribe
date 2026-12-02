@@ -127,7 +127,7 @@ test('Claude Code checks save the path first, check only the saved configuration
 });
 
 test('summary settings never request an API key, for Claude Code or any other provider', async () => {
-  for (const provider of ['claude-code', 'claude']) {
+  for (const provider of ['claude-code', 'antigravity', 'claude']) {
     for (const surface of ['settings']) {
       const hooks = createHookHarness();
       const calls = [];

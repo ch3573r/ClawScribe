@@ -94,6 +94,14 @@ test('built-in and local Ollama summaries never leave; remote providers leave on
   assert.equal(factOf(remote, 'automatic').value, 'None');
 });
 
+test('Antigravity discloses Gemini as a remote summary destination', () => {
+  const model = derive({ summary: ready({ provider: 'antigravity', ollamaEndpoint: null, customEndpoint: null }) });
+  assert.equal(rowOf(model, 'summary').destination, 'Gemini via Antigravity');
+  assert.equal(factOf(model, 'text').value, 'Leaves when you ask');
+  assert.equal(factOf(model, 'automatic').value, 'None');
+  assert.equal(classifySummaryProvider('gemini').label, 'Gemini');
+});
+
 test('external automatic notes require approval of the current destination', () => {
   const summary = ready({ provider: 'openai', ollamaEndpoint: null, customEndpoint: null });
   const unapproved = derive({ autoSummary: true, summary, summaryDestination: ready({ provider: 'openai', approved: false }) });

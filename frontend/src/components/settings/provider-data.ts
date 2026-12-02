@@ -28,6 +28,7 @@ const LABELS: Record<string, string> = {
   openrouter: "OpenRouter",
   codex: "Codex",
   "claude-code": "Claude Code",
+  antigravity: "Antigravity",
 };
 
 export const providerLabel = (provider: string) => LABELS[provider] ?? "the provider";

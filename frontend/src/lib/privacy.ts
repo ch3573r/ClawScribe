@@ -124,6 +124,7 @@ export function classifySummaryProvider(
     }
     case "claude": return { kind: "remote", label: "Anthropic" };
     case "claude-code": return { kind: "remote", label: "Claude Code" };
+    case "antigravity": return { kind: "remote", label: "Gemini via Antigravity" };
     case "codex": return { kind: "remote", label: "Codex" };
     case "openai": return { kind: "remote", label: "OpenAI" };
     case "openrouter": return { kind: "remote", label: "OpenRouter" };

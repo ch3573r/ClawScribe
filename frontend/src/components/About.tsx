@@ -28,6 +28,7 @@ export function About({ compact = false }: { compact?: boolean }) {
           </Tooltip>
         </SettingsRow>
         <SettingsRow title="Claude Code" description="Uses your own Claude Code installation and sign-in. Your plan's limits apply." />
+        <SettingsRow title="Antigravity" description="On Windows, uses your Antigravity installation and Google sign-in for Gemini." />
       </SettingsCard>
     </SettingsStack>
   );

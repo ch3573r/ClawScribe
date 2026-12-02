@@ -2,6 +2,7 @@
 export function friendlyModel(model?: string): string {
   const id = model?.trim();
   if (!id) return "Choose a model";
+  if (id === "antigravity-default") return "Antigravity default";
   const name = id.split("/").filter(Boolean).pop() ?? id;
   const claude = /^(?:claude[-:]?)?(sonnet|opus|haiku)(?:$|[-:])/i.exec(name);
   if (claude) return `Claude ${claude[1][0].toUpperCase()}${claude[1].slice(1).toLowerCase()}`;

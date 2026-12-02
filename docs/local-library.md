@@ -187,9 +187,10 @@ Reviewed requests send the displayed snippets as personal context alongside
 the usual meeting evidence. They omit prior conversation. Their saved questions
 and answers remain visible locally and are excluded from future provider
 history. The built-in model and providers with an identifiable HTTP endpoint
-support this review. Codex and Claude Code manage their own connections and
-hide personal-excerpt choices. The local assistant's `search_meetings` tool continues
-to match only titles and current transcripts.
+support this review. Providers that manage their own connections, including
+Codex, Claude Code, and Antigravity, hide personal-excerpt choices.
+The local assistant's `search_meetings` tool continues to match only titles and
+current transcripts.
 
 ## Transcript review
 

@@ -102,6 +102,7 @@ pub enum LLMProvider {
     OpenAI,
     Claude,
     ClaudeCode,
+    Antigravity,
     Groq,
     Ollama,
     OpenRouter,
@@ -118,6 +119,7 @@ impl LLMProvider {
             "openai" => Ok(Self::OpenAI),
             "claude" => Ok(Self::Claude),
             "claude-code" => Ok(Self::ClaudeCode),
+            "antigravity" => Ok(Self::Antigravity),
             "groq" => Ok(Self::Groq),
             "ollama" => Ok(Self::Ollama),
             "openrouter" => Ok(Self::OpenRouter),
@@ -217,9 +219,18 @@ pub(crate) async fn generate_summary(
             .generate(model_name, system_prompt, user_prompt, &token)
             .await;
     }
+    if provider == &LLMProvider::Antigravity {
+        let data = app_data_dir.ok_or("App data directory unavailable")?;
+        let token = cancellation_token.cloned().unwrap_or_default();
+        return super::antigravity_provider::provider_from_data(data)?
+            .generate(model_name, system_prompt, user_prompt, &token)
+            .await;
+    }
 
     let (api_url, mut headers) = match provider {
-        LLMProvider::ClaudeCode => unreachable!("Claude Code is handled before HTTP setup"),
+        LLMProvider::ClaudeCode | LLMProvider::Antigravity => {
+            unreachable!("CLI providers are handled before HTTP setup")
+        }
         LLMProvider::OpenAI | LLMProvider::Groq | LLMProvider::OpenRouter => (
             fixed_summary_endpoint(provider)
                 .expect("known provider")
@@ -520,6 +531,7 @@ pub(super) fn provider_name(provider: &LLMProvider) -> &str {
         LLMProvider::OpenAI => "OpenAI",
         LLMProvider::Claude => "Claude",
         LLMProvider::ClaudeCode => "Claude Code",
+        LLMProvider::Antigravity => "Antigravity",
         LLMProvider::Groq => "Groq",
         LLMProvider::Ollama => "Ollama",
         LLMProvider::BuiltInAI => "Built-in AI",
@@ -575,6 +587,7 @@ pub(crate) struct ResolvedText {
 }
 enum TextExecution {
     ClaudeCode(super::claude_code_provider::ClaudeCodeProvider),
+    Antigravity(super::antigravity_provider::AntigravityProvider),
     Compatible(super::openai_provider::OpenAICompatibleProcessingProvider),
     Codex(super::codex_provider::CodexAppServerProvider),
     Generic {
@@ -588,6 +601,7 @@ pub(crate) fn canonical_provider(provider: &LLMProvider) -> &'static str {
         LLMProvider::OpenAI => "openai",
         LLMProvider::Claude => "claude",
         LLMProvider::ClaudeCode => "claude-code",
+        LLMProvider::Antigravity => "antigravity",
         LLMProvider::Groq => "groq",
         LLMProvider::Ollama => "ollama",
         LLMProvider::OpenRouter => "openrouter",
@@ -624,6 +638,11 @@ pub(crate) async fn resolve_configured_text(
         let execution = if provider == LLMProvider::ClaudeCode {
             model = super::claude_code_provider::normalize_model(&model)?.to_string();
             TextExecution::ClaudeCode(super::claude_code_provider::provider_from_data(
+                &environment.app_data_dir,
+            )?)
+        } else if provider == LLMProvider::Antigravity {
+            model = super::antigravity_provider::normalize_model(&model)?.to_owned();
+            TextExecution::Antigravity(super::antigravity_provider::provider_from_data(
                 &environment.app_data_dir,
             )?)
         } else if provider == LLMProvider::Codex {
@@ -808,6 +827,7 @@ async fn dispatch_text(
         };
         let text = match resolved.execution {
             TextExecution::ClaudeCode(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
+            TextExecution::Antigravity(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Compatible(provider) => {
                 let provider = if reviewed.is_some() { provider.into_reviewed()? } else { provider };
                 tokio::select! {

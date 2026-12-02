@@ -355,6 +355,12 @@ and a temporary UTF-8 system file, keeping prompt text off the command line.
 See [Claude Code setup and limitations](docs/auth/claude-code.md), including
 Windows command shims and the optional Program path setting.
 
+**Antigravity** on Windows uses your existing CLI installation and Google sign-in to
+generate manual meeting summaries and chat replies with Gemini. Find it under
+Advanced providers in Summary settings. ClawScribe checks sign-in and uses the
+CLI's default model unless you enter a model ID.
+[Antigravity setup and limitations](docs/auth/antigravity.md)
+
 The advanced Codex provider bundles app-server **0.169.0**, with GPT-6.1 Sol
 (`gpt-6.1-sol`) in its model catalog. Choose **Check bundled runtime** in Summary
 settings after upgrading to refresh models. Availability depends on the signed-in account and workspace;

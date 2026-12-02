@@ -11,6 +11,7 @@ test('model labels name Claude Code aliases and retain known model families', ()
     ['sonnet', 'Claude Sonnet'], ['opus', 'Claude Opus'], ['haiku', 'Claude Haiku'],
     [' claude-sonnet-5 ', 'Claude Sonnet'], ['anthropic/claude-opus-5', 'Claude Opus'],
     ['gpt-5.6-sol', 'GPT-5.6'], ['local/qwen3.5:4b', 'Qwen 3.5'],
+    ['antigravity-default', 'Antigravity default'],
     [undefined, 'Choose a model'], ['', 'Choose a model'], ['   ', 'Choose a model'],
   ]) assert.equal(friendlyModel(id), expected, String(id));
 });

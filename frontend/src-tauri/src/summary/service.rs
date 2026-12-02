@@ -292,6 +292,10 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
         DESTINATION_CHANGED,
         DISABLED,
         REVIEW_REQUIRED,
+        super::antigravity_provider::NOT_INSTALLED,
+        super::antigravity_provider::INVALID_PROGRAM,
+        super::antigravity_provider::USAGE_LIMIT,
+        super::antigravity_provider::LOGIN,
         super::processor::TRANSLATION_CITATIONS_CHANGED,
     ]
     .contains(&error)
@@ -305,6 +309,12 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
         || error.starts_with("Claude Code is not signed in")
     {
         return Some("Run claude auth login, then retry.".into());
+    }
+    if error == super::antigravity_provider::MODEL_UNAVAILABLE {
+        return Some("Choose an available Antigravity model in Summary settings.".into());
+    }
+    if error == super::antigravity_provider::WINDOWS_ONLY {
+        return Some("Available on Windows only.".into());
     }
     if error.starts_with("Codex app-server authentication is required")
         || error.contains("Sign in once more to continue")
@@ -859,6 +869,7 @@ impl SummaryService {
                 | LLMProvider::CustomOpenAI
                 | LLMProvider::Codex
                 | LLMProvider::ClaudeCode
+                | LLMProvider::Antigravity
         ) {
             // These providers don't require API keys from the standard database column
             String::new()

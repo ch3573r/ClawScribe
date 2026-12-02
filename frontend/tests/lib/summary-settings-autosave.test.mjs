@@ -133,7 +133,10 @@ test('the data panel describes audio use for summaries without asserting a trans
   const claudeCode = describeProviderData('claude-code');
   assert.equal(claudeCode.local, false);
   assert.deepEqual(Array.from(claudeCode.items, item => item.title), ['Transcript text', 'Template and language', 'Audio']);
-  for (const provider of ['claude-code', 'claude', 'groq', 'openrouter', 'custom-openai', 'codex', 'builtin-ai', 'ollama']) {
+  const antigravity = describeProviderData('antigravity');
+  assert.equal(antigravity.local, false);
+  assert.equal(antigravity.label, 'Antigravity');
+  for (const provider of ['claude-code', 'antigravity', 'claude', 'groq', 'openrouter', 'custom-openai', 'codex', 'builtin-ai', 'ollama']) {
     const audio = describeProviderData(provider).items.find(item => item.title === 'Audio');
     assert.equal(audio?.detail, 'Summary requests do not include audio', provider);
   }
@@ -165,7 +168,7 @@ test('See everything in Privacy opens the Privacy tab', () => {
 
 // ---- Model settings: immediate-save mode versus the explicit Save button ----------------
 
-function modalHarness({ provider = 'claude', stored = false, onSave, catalogResponse, autosave = true, model = 'claude-sonnet-5', responses = {}, skipInitialFetch = true, downloads, claudeCode = {} } = {}) {
+function modalHarness({ provider = 'claude', stored = false, onSave, catalogResponse, autosave = true, model = 'claude-sonnet-5', responses = {}, skipInitialFetch = true, downloads, claudeCode = {}, platform = 'windows' } = {}) {
   const hooks = createHookHarness();
   const pickerHooks = createHookHarness();
   const calls = [];
@@ -183,7 +186,8 @@ function modalHarness({ provider = 'claude', stored = false, onSave, catalogResp
   const panels = new Set([
     'BuiltInSettings', 'HostedProviderSettings', 'OpenAIKeyLink', 'OllamaSettings', 'OllamaEndpoint',
     'CompatibleOpenAISettings', 'CompatibleOpenAIAdvanced', 'CodexSettings', 'CodexAdvanced',
-    'ClaudeCodeSettings', 'ClaudeCodeAdvanced', 'ProviderTextField', 'SimpleModelSelect', 'ModelSaveFeedback',
+    'ClaudeCodeSettings', 'ClaudeCodeAdvanced', 'AntigravitySettings', 'AntigravityAdvanced',
+    'ProviderTextField', 'SimpleModelSelect', 'ModelSaveFeedback',
   ]);
   let pickerRendering = false;
   const renderElement = (type, props) => {
@@ -210,6 +214,7 @@ function modalHarness({ provider = 'claude', stored = false, onSave, catalogResp
     'react/jsx-runtime': { jsx: renderElement, jsxs: renderElement, Fragment: 'fragment' },
     '@tauri-apps/api/core': { invoke },
     '@tauri-apps/plugin-os': { platform: () => 'windows' },
+    '@/hooks/usePlatform': { usePlatform: () => platform },
     '@/lib/openExternal': { openExternal() {} },
     '@/components/UnencryptedHttpOptIn': { UnencryptedHttpOptIn: 'http-opt-in' },
     './Sidebar/SidebarProvider': { useSidebar: () => ({ serverAddress: null }) },
@@ -353,6 +358,124 @@ test('provider switching waits for Claude Code readiness and rejects a short hos
   preview('groq');
   find(node => node.props.id === 'summary-api-key').props.onDraftChange('short');
   assert.equal(use().props.disabled, true);
+});
+
+test('Antigravity can replace the active provider after it reports readiness', async t => {
+  const app = modalHarness({ stored: true, responses: {
+    antigravity_get_config: { programPath: null },
+    antigravity_check_status: { state: 'not_signed_in', version: '1.5.16' },
+  } });
+  t.after(() => app.hooks.unmount());
+  const find = predicate => nodes(app.render()).find(predicate);
+  assert.ok(find(node => node.type === 'select-item' && node.props.value === 'antigravity'));
+  find(node => node.type === 'select' && node.props.value === 'claude').props.onValueChange('antigravity');
+  app.render(); await flush();
+  const action = label => find(node => node.type === 'button' && text(node) === label);
+  assert.match(text(app.render()), /Not signed in to Antigravity/);
+  assert.equal(action('Use Antigravity').props.disabled, true);
+  assert.equal(app.context.modelConfig.provider, 'claude');
+  assert.deepEqual(app.calls.filter(([name]) => name.startsWith('antigravity_')).map(([name]) => name),
+    ['antigravity_get_config', 'antigravity_check_status']);
+  app.responses.antigravity_check_status = { state: 'ready', version: '1.5.16' };
+  action('Check again').props.onClick(); await flush();
+  assert.match(text(app.render()), /Ready/);
+  assert.match(text(app.render()), /1\.5\.16/);
+  assert.equal(action('Use Antigravity').props.disabled, false);
+  action('Use Antigravity').props.onClick(); await flush();
+  assert.equal(app.context.modelConfig.provider, 'antigravity');
+  assert.equal(app.context.modelConfig.model, 'antigravity-default');
+  assert.equal(app.saves[0].apiKey, null);
+});
+
+test('Antigravity accepts an optional model ID and rejects command arguments', async t => {
+  const app = modalHarness({ stored: true, responses: {
+    antigravity_get_config: { programPath: null },
+    antigravity_check_status: { state: 'ready', version: '1.5.16' },
+  } });
+  t.after(() => app.hooks.unmount());
+  const find = predicate => nodes(app.render()).find(predicate);
+  const action = label => find(node => node.type === 'button' && text(node) === label);
+  find(node => node.type === 'select').props.onValueChange('antigravity');
+  app.render(); await flush();
+  const field = () => find(node => node.props?.id === 'antigravity-model');
+  assert.equal(field().props.value, '');
+  assert.match(field().props.validate('--help'), /model ID/i);
+  assert.equal(field().props.validate('gemini-3.1-pro'), null);
+  await field().props.onCommit(' gemini-3.1-pro ');
+  assert.equal(app.saves.length, 0);
+  action('Use Antigravity').props.onClick(); await flush();
+  assert.equal(app.saves[0].model, 'gemini-3.1-pro');
+  await field().props.onCommit('');
+  assert.equal(app.saves.at(-1).model, 'antigravity-default');
+});
+
+test('Antigravity checks the newly saved program path and discards a stale status response', async t => {
+  const hooks = createHookHarness();
+  t.after(() => hooks.unmount());
+  const obsolete = deferred();
+  const calls = [];
+  let savedPath = null;
+  const { useAntigravityProvider } = loadTsModule('src/components/model-settings/AntigravitySettings.tsx', {
+    react: hooks.react,
+    '@/components/settings/settings-parts': { NoteRow: 'note-row' },
+    '@/components/ui/settings-layout': { SettingsRow: 'settings-row' },
+    '@/components/settings/summary-provider-parts': { CommitInputRow: 'commit-input-row' },
+    '@tauri-apps/api/core': { invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (name === 'antigravity_get_config') return { programPath: savedPath };
+      if (name === 'antigravity_save_config') {
+        savedPath = args.config.programPath;
+        return { programPath: savedPath };
+      }
+      return savedPath ? { state: 'ready', version: '1.5.16' } : obsolete.promise;
+    } },
+  });
+  const render = () => hooks.render(() => useAntigravityProvider(true));
+  render(); await flush();
+  await render().savePath('  C:\\Programs\\agy.exe  ');
+  obsolete.resolve({ state: 'not_installed' }); await flush();
+  assert.equal(render().status.state, 'ready');
+  assert.equal(render().programPath, 'C:\\Programs\\agy.exe');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ['antigravity_get_config', null],
+    ['antigravity_check_status', null],
+    ['antigravity_save_config', { config: { programPath: 'C:\\Programs\\agy.exe' } }],
+    ['antigravity_check_status', null],
+  ]);
+});
+
+test('Antigravity is unavailable outside Windows and a saved selection starts no checks', async t => {
+  for (const platform of ['macos', 'linux']) {
+    const app = modalHarness({ platform, provider: 'antigravity', autosave: false, model: 'antigravity-default' });
+    t.after(() => app.hooks.unmount());
+    app.render(); await flush();
+    const tree = app.render();
+    const find = predicate => nodes(tree).find(predicate);
+    assert.equal(find(node => node.type === 'select-item' && node.props.value === 'antigravity').props.disabled, true);
+    assert.match(text(tree), /Antigravity is available on Windows only/);
+    assert.equal(find(node => node.type === 'button' && text(node) === 'Save').props.disabled, true);
+    assert.ok(!app.calls.some(([name]) => name.startsWith('antigravity_')));
+  }
+});
+
+test('Antigravity edits its program path only in autosave settings', async t => {
+  for (const autosave of [false, true]) {
+    const app = modalHarness({ provider: 'antigravity', autosave, model: 'antigravity-default', responses: {
+      antigravity_get_config: { programPath: null },
+      antigravity_check_status: { state: 'ready', version: '1.5.16' },
+    } });
+    t.after(() => app.hooks.unmount());
+    app.render(); await flush();
+    const find = predicate => nodes(app.render()).find(predicate);
+    const advanced = find(node => node.type === 'button' && node.props['aria-controls'] === 'summary-provider-advanced');
+    if (autosave) {
+      advanced.props.onClick();
+      assert.ok(find(node => node.props?.id === 'antigravity-program'));
+    } else {
+      assert.equal(advanced, undefined);
+      assert.ok(!find(node => node.props?.id === 'antigravity-program'));
+    }
+  }
 });
 
 test('compatible preview validates drafts and only persists settings on switch', async t => {

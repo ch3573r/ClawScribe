@@ -208,6 +208,7 @@ export function SummaryConfigProvider({ children }: { children: ReactNode }) {
     'custom-openai': [modelConfig.customOpenAIModel || modelConfig.model || 'gpt-4o-mini'],
     codex: ['gpt-5.6-sol'],
     'claude-code': ['sonnet', 'opus', 'haiku'],
+    antigravity: ['antigravity-default'],
   }), [models, modelConfig.customOpenAIModel, modelConfig.model]);
 
   const toggleIsAutoSummary = useCallback(async (enabled: boolean, fingerprint?: string) => {
