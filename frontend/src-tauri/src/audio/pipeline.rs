@@ -205,8 +205,8 @@ impl SourceAttributionHistory {
     /// not by summed loudness. A summed ratio let one loud microphone window,
     /// such as a breath in a quiet room whose noise floor is tiny, outweigh
     /// seconds of a participant's speech and attribute their sentence to "Me".
-    /// The summed ratios remain the fallback when no window is clearly active,
-    /// and are returned for diagnostics.
+    /// The summed ratios remain the fallback when too little of the segment
+    /// was clearly active, and are returned for diagnostics.
     fn source_for_segment(&self, start_ms: f64, end_ms: f64) -> (DeviceType, f32, f32) {
         // A window is active at 10 dB over its own floor. The microphone
         // must also lead the system audio by 6 dB, so participant speech
@@ -214,6 +214,9 @@ impl SourceAttributionHistory {
         const ACTIVE_DB: f32 = 10.0;
         const MIC_LEAD_DB: f32 = 6.0;
         const MIC_DOMINANCE: f32 = 1.5;
+        // Below this share of clearly active time, a sliver of the previous
+        // speaker's tail would decide the segment, so the summed ratio does.
+        const MIN_ACTIVE_SHARE: f64 = 0.4;
         let db = |snr: f32| {
             if snr.is_finite() && snr > 0.0 {
                 20.0 * snr.log10()
@@ -221,11 +224,15 @@ impl SourceAttributionHistory {
                 0.0
             }
         };
+        let mic_leads = |window: &SourceAttributionWindow| {
+            let mic_db = db(window.mic_snr);
+            mic_db >= ACTIVE_DB && mic_db >= db(window.sys_snr) + MIC_LEAD_DB
+        };
         let mut mic_snr = 0.0;
         let mut sys_snr = 0.0;
         let mut mic_ms = 0.0;
         let mut sys_ms = 0.0;
-        for window in &self.windows {
+        for (index, window) in self.windows.iter().enumerate() {
             let window_duration = window.end_timestamp_ms - window.start_timestamp_ms;
             let overlap = (end_ms.min(window.end_timestamp_ms)
                 - start_ms.max(window.start_timestamp_ms))
@@ -236,27 +243,41 @@ impl SourceAttributionHistory {
             } else {
                 0.0
             };
-            if weight > 0.0 {
-                mic_snr += window.mic_snr * weight;
-                sys_snr += window.sys_snr * weight;
-                let (mic_db, sys_db) = (db(window.mic_snr), db(window.sys_snr));
-                if mic_db >= ACTIVE_DB && mic_db >= sys_db + MIC_LEAD_DB {
-                    mic_ms += overlap;
-                } else if sys_db >= ACTIVE_DB {
-                    sys_ms += overlap;
-                }
+            if weight <= 0.0 {
+                continue;
+            }
+            mic_snr += window.mic_snr * weight;
+            sys_snr += window.sys_snr * weight;
+            let system_active = db(window.sys_snr) >= ACTIVE_DB;
+            // While the participant is audible, one microphone window is a
+            // breath or a cough; speech over them lasts beyond one window.
+            let sustained = !system_active
+                || index
+                    .checked_sub(1)
+                    .and_then(|previous| self.windows.get(previous))
+                    .is_some_and(|previous| mic_leads(previous))
+                || self
+                    .windows
+                    .get(index + 1)
+                    .is_some_and(|next| mic_leads(next));
+            if mic_leads(window) && sustained {
+                mic_ms += overlap;
+            } else if system_active {
+                sys_ms += overlap;
             }
         }
-        let source = if mic_ms + sys_ms > 0.0 {
-            // Clear microphone speech must outlast clear system speech.
-            if mic_ms >= sys_ms * f64::from(MIC_DOMINANCE) {
+        let duration = end_ms - start_ms;
+        let source = if duration > 0.0 && mic_ms + sys_ms >= MIN_ACTIVE_SHARE * duration {
+            // Clear microphone speech must outlast clear system speech; a
+            // tie stays with the participant.
+            if mic_ms > sys_ms * f64::from(MIC_DOMINANCE) {
                 DeviceType::Microphone
             } else {
                 DeviceType::System
             }
         } else if mic_snr >= sys_snr * MIC_DOMINANCE {
-            // Neither input was clearly active. Normalizing by the total
-            // weight cancels in the ratio, and both sums at zero keep the
+            // Too little was clearly active. Normalizing by the total weight
+            // cancels in the ratio, and both sums at zero keep the
             // microphone fallback.
             DeviceType::Microphone
         } else {
@@ -1377,6 +1398,11 @@ impl AudioPipeline {
         // Floors persist across segments: fall fast toward quiet, rise slowly
         // so sustained speech does not inflate the baseline.
         let track = |floor: &mut f32, rms: f32| {
+            // One non-finite sample would otherwise leave the floor NaN for
+            // the rest of the recording.
+            if !rms.is_finite() {
+                return;
+            }
             let a = if rms < *floor { 0.10 } else { 0.001 };
             *floor += a * (rms - *floor);
             if *floor < 1e-6 {
@@ -1805,6 +1831,49 @@ mod source_attribution_tests {
         }
         assert_eq!(
             history.source_for_segment(0.0, 1_800.0).0,
+            DeviceType::System
+        );
+    }
+
+    #[test]
+    fn a_breath_does_not_win_a_short_segment_either() {
+        let mut history = SourceAttributionHistory::default();
+        history.record_window(9_600, 16_000, 400.0, 15.0);
+        history.record_window(9_600, 16_000, 1.0, 15.0);
+        assert_eq!(
+            history.source_for_segment(0.0, 1_000.0).0,
+            DeviceType::System
+        );
+        assert_eq!(
+            history.source_for_segment(0.0, 1_200.0).0,
+            DeviceType::System
+        );
+    }
+
+    #[test]
+    fn quiet_speech_after_a_participant_tail_uses_the_summed_ratio() {
+        let mut history = SourceAttributionHistory::default();
+        // The segment starts inside the last 150 ms of participant speech,
+        // then the user speaks at 9.5 dB, just under the activity bar.
+        history.record_window(9_600, 16_000, 1.0, 15.0);
+        for _ in 0..4 {
+            history.record_window(9_600, 16_000, 3.0, 1.0);
+        }
+        assert_eq!(
+            history.source_for_segment(450.0, 2_850.0).0,
+            DeviceType::Microphone
+        );
+    }
+
+    #[test]
+    fn equal_weighted_active_time_stays_with_the_participant() {
+        let mut history = SourceAttributionHistory::default();
+        history.record_window(9_600, 16_000, 30.0, 1.0);
+        history.record_window(6_400, 16_000, 1.0, 30.0);
+        // 600 ms of microphone against 400 ms of system: 600 is not more
+        // than 1.5 x 400.
+        assert_eq!(
+            history.source_for_segment(0.0, 1_000.0).0,
             DeviceType::System
         );
     }
