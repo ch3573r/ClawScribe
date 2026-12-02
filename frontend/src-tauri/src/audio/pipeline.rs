@@ -201,9 +201,30 @@ impl SourceAttributionHistory {
         }
     }
 
+    /// Labels a segment by how long each input clearly carried the speech,
+    /// not by summed loudness. A summed ratio let one loud microphone window,
+    /// such as a breath in a quiet room whose noise floor is tiny, outweigh
+    /// seconds of a participant's speech and attribute their sentence to "Me".
+    /// The summed ratios remain the fallback when no window is clearly active,
+    /// and are returned for diagnostics.
     fn source_for_segment(&self, start_ms: f64, end_ms: f64) -> (DeviceType, f32, f32) {
+        // A window is active at 10 dB over its own floor. The microphone
+        // must also lead the system audio by 6 dB, so participant speech
+        // leaking into the microphone through speakers stays theirs.
+        const ACTIVE_DB: f32 = 10.0;
+        const MIC_LEAD_DB: f32 = 6.0;
+        const MIC_DOMINANCE: f32 = 1.5;
+        let db = |snr: f32| {
+            if snr.is_finite() && snr > 0.0 {
+                20.0 * snr.log10()
+            } else {
+                0.0
+            }
+        };
         let mut mic_snr = 0.0;
         let mut sys_snr = 0.0;
+        let mut mic_ms = 0.0;
+        let mut sys_ms = 0.0;
         for window in &self.windows {
             let window_duration = window.end_timestamp_ms - window.start_timestamp_ms;
             let overlap = (end_ms.min(window.end_timestamp_ms)
@@ -218,12 +239,25 @@ impl SourceAttributionHistory {
             if weight > 0.0 {
                 mic_snr += window.mic_snr * weight;
                 sys_snr += window.sys_snr * weight;
+                let (mic_db, sys_db) = (db(window.mic_snr), db(window.sys_snr));
+                if mic_db >= ACTIVE_DB && mic_db >= sys_db + MIC_LEAD_DB {
+                    mic_ms += overlap;
+                } else if sys_db >= ACTIVE_DB {
+                    sys_ms += overlap;
+                }
             }
         }
-        // Normalizing by the total weight cancels in the ratio. Preserve the
-        // microphone fallback when both sums are zero. The threshold may need calibration.
-        const MIC_DOMINANCE: f32 = 1.5;
-        let source = if mic_snr >= sys_snr * MIC_DOMINANCE {
+        let source = if mic_ms + sys_ms > 0.0 {
+            // Clear microphone speech must outlast clear system speech.
+            if mic_ms >= sys_ms * f64::from(MIC_DOMINANCE) {
+                DeviceType::Microphone
+            } else {
+                DeviceType::System
+            }
+        } else if mic_snr >= sys_snr * MIC_DOMINANCE {
+            // Neither input was clearly active. Normalizing by the total
+            // weight cancels in the ratio, and both sums at zero keep the
+            // microphone fallback.
             DeviceType::Microphone
         } else {
             DeviceType::System
@@ -1695,6 +1729,84 @@ mod source_attribution_tests {
                 (DeviceType::Microphone, 0.0, 0.0)
             );
         }
+    }
+
+    #[test]
+    fn a_breath_on_the_microphone_does_not_take_a_participant_sentence() {
+        let mut history = SourceAttributionHistory::default();
+        // A participant speaks for 3 s at 15x their floor. One 600 ms
+        // window holds a breath at 400x the quiet microphone's floor, which
+        // the summed ratio used to give to the microphone (400 > 1.5 * 75).
+        for snr in [
+            (1.0, 15.0),
+            (1.0, 15.0),
+            (400.0, 15.0),
+            (1.0, 15.0),
+            (1.0, 15.0),
+        ] {
+            history.record_window(9_600, 16_000, snr.0, snr.1);
+        }
+        let (source, mic, system) = history.source_for_segment(0.0, 3_000.0);
+        assert!(
+            mic >= system * 1.5,
+            "the old rule would have chosen the microphone"
+        );
+        assert_eq!(source, DeviceType::System);
+    }
+
+    #[test]
+    fn participant_speech_leaking_into_the_microphone_stays_with_the_participant() {
+        let mut history = SourceAttributionHistory::default();
+        // Laptop speakers: the microphone hears the participant, 4 dB
+        // below the system feed relative to each floor.
+        for _ in 0..5 {
+            history.record_window(9_600, 16_000, 12.0, 19.0);
+        }
+        assert_eq!(
+            history.source_for_segment(0.0, 3_000.0).0,
+            DeviceType::System
+        );
+    }
+
+    #[test]
+    fn a_short_reply_and_an_interruption_stay_with_the_microphone() {
+        let mut history = SourceAttributionHistory::default();
+        // "Yes" over a silent call.
+        history.record_window(9_600, 16_000, 30.0, 1.0);
+        assert_eq!(
+            history.source_for_segment(0.0, 600.0).0,
+            DeviceType::Microphone
+        );
+        // Talking over the tail of a participant: 1.8 s of microphone
+        // speech against 0.6 s of theirs.
+        history.record_window(9_600, 16_000, 1.0, 20.0);
+        for _ in 0..3 {
+            history.record_window(9_600, 16_000, 40.0, 4.0);
+        }
+        assert_eq!(
+            history.source_for_segment(600.0, 3_000.0).0,
+            DeviceType::Microphone
+        );
+    }
+
+    #[test]
+    fn quiet_speech_below_the_activity_threshold_uses_the_summed_ratio() {
+        let mut history = SourceAttributionHistory::default();
+        for _ in 0..3 {
+            history.record_window(9_600, 16_000, 2.5, 1.2);
+        }
+        assert_eq!(
+            history.source_for_segment(0.0, 1_800.0).0,
+            DeviceType::Microphone
+        );
+        let mut history = SourceAttributionHistory::default();
+        for _ in 0..3 {
+            history.record_window(9_600, 16_000, 1.2, 2.5);
+        }
+        assert_eq!(
+            history.source_for_segment(0.0, 1_800.0).0,
+            DeviceType::System
+        );
     }
 
     #[test]
