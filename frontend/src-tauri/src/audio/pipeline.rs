@@ -285,6 +285,33 @@ impl SourceAttributionHistory {
         };
         (source, mic_snr, sys_snr)
     }
+
+    #[cfg(test)]
+    fn source_for_segment_legacy(&self, start_ms: f64, end_ms: f64) -> DeviceType {
+        // The pre-change rule from origin/main (2056eada).
+        let mut mic_snr = 0.0;
+        let mut sys_snr = 0.0;
+        for window in &self.windows {
+            let window_duration = window.end_timestamp_ms - window.start_timestamp_ms;
+            let overlap = (end_ms.min(window.end_timestamp_ms)
+                - start_ms.max(window.start_timestamp_ms))
+            .max(0.0);
+            let weight = if window_duration > 0.0 {
+                (overlap / window_duration) as f32
+            } else {
+                0.0
+            };
+            if weight > 0.0 {
+                mic_snr += window.mic_snr * weight;
+                sys_snr += window.sys_snr * weight;
+            }
+        }
+        if mic_snr >= sys_snr * 1.5 {
+            DeviceType::Microphone
+        } else {
+            DeviceType::System
+        }
+    }
 }
 
 struct TimedSamples {
@@ -1050,6 +1077,8 @@ pub struct AudioPipeline {
     state: Arc<RecordingState>,
     vad_processor: Option<ContinuousVadProcessor>,
     attribution_history: SourceAttributionHistory,
+    #[cfg(test)]
+    attribution_segments: Option<std::sync::mpsc::Sender<capture_bench::AttributionSegment>>,
     mic_floor: f32,
     sys_floor: f32,
     sample_rate: u32,
@@ -1123,6 +1152,8 @@ impl AudioPipeline {
             state,
             vad_processor,
             attribution_history: SourceAttributionHistory::default(),
+            #[cfg(test)]
+            attribution_segments: None,
             mic_floor: 1e-4,
             sys_floor: 1e-4,
             sample_rate,
@@ -1144,6 +1175,25 @@ impl AudioPipeline {
     async fn enqueue_transcription_chunk(&mut self, chunk: AudioChunk) -> bool {
         let start_ms = chunk.timestamp * 1000.0;
         let end_ms = start_ms + 1000.0 * chunk.data.len() as f64 / f64::from(chunk.sample_rate);
+        #[cfg(test)]
+        let attribution = self.attribution_segments.as_ref().map(|sender| {
+            // Recover the exact VAD sample boundaries from the queue timestamp.
+            let samples_per_ms = f64::from(chunk.sample_rate / 1000);
+            let start_sample = (start_ms * samples_per_ms).round();
+            let start_ms = start_sample / samples_per_ms;
+            let end_ms = (start_sample + chunk.data.len() as f64) / samples_per_ms;
+            (
+                sender,
+                capture_bench::AttributionSegment {
+                    start_ms,
+                    end_ms,
+                    legacy: self
+                        .attribution_history
+                        .source_for_segment_legacy(start_ms, end_ms),
+                    current: chunk.device_type.clone(),
+                },
+            )
+        });
         let clear_source =
             self.attribution_history
                 .confidently_matches(&chunk.device_type, start_ms, end_ms);
@@ -1153,6 +1203,10 @@ impl AudioPipeline {
             .await
         {
             Ok(()) => {
+                #[cfg(test)]
+                if let Some((sender, attribution)) = attribution {
+                    let _ = sender.send(attribution);
+                }
                 self.queue_write_failures.record_success();
                 true
             }

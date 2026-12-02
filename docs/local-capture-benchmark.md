@@ -1,7 +1,51 @@
 # Local capture benchmark
 
-Run this fixture benchmark on the designated self-hosted Windows runner for
-Windows validation. Use a local, release-profile build, FFmpeg, an installed
+Run fixture benchmarks on the designated self-hosted Windows runner for
+Windows validation.
+
+## Live speaker attribution
+
+Generate paired mic and system tracks from the bundled fictional PCM excerpts
+with Python 3. The attribution run stops at the live transcription queue and
+requires the usual native build dependencies. It runs without eSpeak NG,
+an installed speech recognition model, or a recording device.
+
+~~~powershell
+$fixtures = Join-Path ([System.IO.Path]::GetTempPath()) ("clawscribe-attribution-" + [guid]::NewGuid())
+python frontend/scripts/make-attribution-bench-fixtures.py $fixtures
+$env:CLAWSCRIBE_AUDIO_BENCH_FIXTURES = $fixtures
+cargo test --locked --offline -p clawscribe --lib two_source_capture_attribution -- --ignored --nocapture
+~~~
+
+For an offline build, use cached Cargo dependencies and staged native runtime
+files, including FFmpeg. On Windows, use an ONNX Runtime DLL that supports
+API 22 for Silero. If Windows loads an older system DLL, place the compatible
+DLL beside the test executable in the Cargo profile's `deps` directory.
+Set `CLAWSCRIBE_AUDIO_BENCH_PACED` to deliver the callbacks in real time.
+Remove it for the default fast replay.
+
+Each scene starts its own capture pipeline and uses the 12-second Parakeet live
+VAD cap. The scenes cover microphone breaths during participant speech, delayed
+speaker bleed at −15, −20, and −25 dB, a quiet reply, an interruption, quiet
+follow-ups, steady system noise, and participant speech after two minutes of
+digital silence. The test compares the queued `Me` or `Participants` label
+against the previous summed-SNR rule using the same attribution history and
+segment boundaries. It prints each segment and a summary by scene.
+
+The fixture manifest labels the time ranges occupied by each clean speech
+excerpt, including brief pauses within an excerpt. Breath noise, bleed, and
+background noise do not count as speech. The correct label for a segment is the
+source with more annotated time in it. A tie or a segment with no speech is
+unscored for the segment count. The mislabelled share uses all annotated
+speaker-time covered by an emitted segment. Simultaneous speakers contribute
+time for both sources, so a correctly labelled mixed segment can still have
+mislabelled time. If VAD padding makes two segments cover the same speaker-time,
+the earlier segment gets credit for it. Speech coverage reports the fraction
+of all annotated speaker-time that VAD emitted.
+
+## Speech recognition and recording quality
+
+Use a local, release-profile build, FFmpeg, an installed
 Parakeet int8 model, Python 3, and eSpeak NG 1.52.0 to generate the four short
 replies. The two longer fictional excerpts are bundled with the transcription
 speed test. Use a fresh fixture directory.

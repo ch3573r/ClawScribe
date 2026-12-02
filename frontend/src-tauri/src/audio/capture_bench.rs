@@ -306,6 +306,166 @@ struct CaptureOptions {
     uncapped: bool,
     paced: bool,
     isolated_source: Option<usize>,
+    attribution_segments: Option<std::sync::mpsc::Sender<AttributionSegment>>,
+}
+
+pub(super) struct AttributionSegment {
+    pub(super) start_ms: f64,
+    pub(super) end_ms: f64,
+    pub(super) legacy: DeviceType,
+    pub(super) current: DeviceType,
+}
+
+#[derive(serde::Deserialize)]
+struct AttributionScenario {
+    name: String,
+    speech: Vec<SpeechCue>,
+}
+
+#[derive(serde::Deserialize)]
+struct SpeechCue {
+    start_ms: f64,
+    end_ms: f64,
+    source: SpeechSource,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SpeechSource {
+    Mic,
+    System,
+}
+
+impl From<&DeviceType> for SpeechSource {
+    fn from(device: &DeviceType) -> Self {
+        match device {
+            DeviceType::Microphone => Self::Mic,
+            DeviceType::System => Self::System,
+        }
+    }
+}
+
+impl SpeechSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mic => "Me",
+            Self::System => "Participants",
+        }
+    }
+}
+
+#[derive(Default)]
+struct AttributionScore {
+    correct: [usize; 2],
+    errors: [usize; 2],
+    mislabelled_ms: [f64; 2],
+    covered_ms: f64,
+    unscored: usize,
+    no_speech: usize,
+}
+
+fn score_attribution(speech: &[SpeechCue], segments: &[AttributionSegment]) -> AttributionScore {
+    let mut score = AttributionScore::default();
+    // The segments arrive in timestamp order. If VAD padding makes two
+    // segments overlap, credit any shared speaker-time to the earlier one.
+    let mut covered_until: Vec<_> = speech.iter().map(|cue| cue.start_ms).collect();
+    for segment in segments {
+        let labels = [
+            SpeechSource::from(&segment.legacy),
+            SpeechSource::from(&segment.current),
+        ];
+        let mut mic_ms = 0.0;
+        let mut system_ms = 0.0;
+        for (cue, covered) in speech.iter().zip(&mut covered_until) {
+            let start = cue.start_ms.max(segment.start_ms);
+            let end = cue.end_ms.min(segment.end_ms);
+            let overlap = (end - start).max(0.0);
+            match cue.source {
+                SpeechSource::Mic => mic_ms += overlap,
+                SpeechSource::System => system_ms += overlap,
+            }
+            let new_overlap = (end - start.max(*covered)).max(0.0);
+            if new_overlap > 0.0 {
+                *covered = end;
+                score.covered_ms += new_overlap;
+                for (index, label) in labels.iter().enumerate() {
+                    if *label != cue.source {
+                        score.mislabelled_ms[index] += new_overlap;
+                    }
+                }
+            }
+        }
+        let expected = if (mic_ms - system_ms).abs() < 0.001 {
+            score.unscored += 1;
+            score.no_speech += usize::from(mic_ms + system_ms == 0.0);
+            "(unscored)"
+        } else {
+            let expected = if mic_ms > system_ms {
+                SpeechSource::Mic
+            } else {
+                SpeechSource::System
+            };
+            for (index, label) in labels.iter().enumerate() {
+                if *label == expected {
+                    score.correct[index] += 1;
+                } else {
+                    score.errors[index] += 1;
+                }
+            }
+            expected.label()
+        };
+        println!(
+            "  [{:.3}, {:.3}) s: old={} new={} majority={expected} reference_ms=(mic:{mic_ms:.1}, system:{system_ms:.1})",
+            segment.start_ms / 1000.0,
+            segment.end_ms / 1000.0,
+            labels[0].label(),
+            labels[1].label()
+        );
+    }
+    score
+}
+
+#[test]
+fn attribution_scores_mixed_segments_without_counting_padded_overlap_twice() {
+    let speech = [
+        SpeechCue {
+            start_ms: 100.0,
+            end_ms: 500.0,
+            source: SpeechSource::System,
+        },
+        SpeechCue {
+            start_ms: 300.0,
+            end_ms: 1000.0,
+            source: SpeechSource::Mic,
+        },
+    ];
+    let segments = [
+        AttributionSegment {
+            start_ms: 0.0,
+            end_ms: 500.0,
+            legacy: DeviceType::Microphone,
+            current: DeviceType::System,
+        },
+        AttributionSegment {
+            start_ms: 450.0,
+            end_ms: 800.0,
+            legacy: DeviceType::System,
+            current: DeviceType::Microphone,
+        },
+        AttributionSegment {
+            start_ms: 1200.0,
+            end_ms: 1500.0,
+            legacy: DeviceType::System,
+            current: DeviceType::Microphone,
+        },
+    ];
+    let score = score_attribution(&speech, &segments);
+    assert_eq!(score.correct, [0, 2]);
+    assert_eq!(score.errors, [2, 0]);
+    assert_eq!(score.mislabelled_ms, [700.0, 200.0]);
+    assert_eq!(score.covered_ms, 900.0);
+    assert_eq!(score.unscored, 1);
+    assert_eq!(score.no_speech, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,6 +628,7 @@ async fn capture_fixture(
         vad.set_min_speech_for_benchmark(min_speech_ms);
     }
     pipeline.vad_processor = Some(vad);
+    pipeline.attribution_segments = options.attribution_segments.clone();
     pipeline.recording_sender_for_mixed =
         Some(BufferedSpool::new(capture_writer, state.clone(), true));
     let pipeline_task = tokio::spawn(pipeline.run());
@@ -563,6 +724,148 @@ async fn capture_fixture(
         callback_peak,
         rss: (initial_rss, peak_rss, read_rss(&mut process, pid)),
     })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires generated attribution fixtures"]
+async fn two_source_capture_attribution() -> Result<()> {
+    let fixtures = PathBuf::from(
+        std::env::var_os("CLAWSCRIBE_AUDIO_BENCH_FIXTURES")
+            .context("Set CLAWSCRIBE_AUDIO_BENCH_FIXTURES")?,
+    );
+    let manifest = std::fs::read(fixtures.join("attribution.json"))
+        .context("Generate the attribution fixtures before running this benchmark")?;
+    let scenarios: Vec<AttributionScenario> = serde_json::from_slice(&manifest)?;
+    ensure!(!scenarios.is_empty(), "No attribution scenarios");
+    let paced = std::env::var_os("CLAWSCRIBE_AUDIO_BENCH_PACED").is_some();
+    let vad_cap_ms = live_max_segment_ms_for_provider("parakeet");
+    println!("attribution: cap_ms={vad_cap_ms} paced={paced}");
+    let mut table = vec![
+        "| Scenario | Segments | Old correct / wrong | New correct / wrong | Unscored | Old mislabelled | New mislabelled | Speech coverage |".to_owned(),
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |".to_owned(),
+    ];
+    for scenario in scenarios {
+        let name = &scenario.name;
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+            "Invalid attribution fixture name"
+        );
+        let read_track = |source| -> Result<_> {
+            let bytes = std::fs::read(fixtures.join(format!("{name}.{source}.s16le")))
+                .with_context(|| format!("Missing {source} track for {name}"))?;
+            ensure!(!bytes.is_empty() && bytes.len() % 2 == 0, "Invalid PCM16");
+            Ok(pcm(&bytes, 1.0))
+        };
+        let passage = Passage {
+            name: "Attribution fixture",
+            start: 0,
+            tracks: [read_track("mic")?, read_track("system")?],
+            reference: ["", ""],
+            short: false,
+        };
+        let duration_ms = passage.end() as f64 * 1000.0 / RATE as f64;
+        ensure!(
+            passage.tracks[MIC].len() == passage.tracks[SYSTEM].len()
+                && !scenario.speech.is_empty()
+                && scenario.speech.iter().all(|cue| {
+                    0.0 <= cue.start_ms && cue.start_ms < cue.end_ms && cue.end_ms <= duration_ms
+                }),
+            "Unaligned tracks or invalid speech intervals for {name}"
+        );
+        let folder = tempfile::tempdir()?;
+        // The capture spool holds 48 kHz float PCM plus queue and filesystem overhead.
+        let scratch_bytes = (duration_ms / 1000.0).ceil() as u64 * 256_000 + 16 * 1024 * 1024;
+        ensure!(
+            disk_space::free_space_bounded(folder.path())
+                .await
+                .is_some_and(|bytes| bytes >= scratch_bytes),
+            "The local temporary volume needs at least {scratch_bytes} free bytes for {name}"
+        );
+        let (speech_writer, mut speech, metrics) = transcription_queue()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        println!("{name}");
+        let capture = capture_fixture(
+            folder.path(),
+            &[passage],
+            &CaptureOptions {
+                vad_cap_ms,
+                min_speech_ms: None,
+                uncapped: false,
+                paced,
+                isolated_source: None,
+                attribution_segments: Some(sender),
+            },
+            speech_writer,
+        )
+        .await?;
+        ensure!(
+            (capture.media_seconds - (duration_ms / 1000.0 + 1.0)).abs() < 0.5 / RATE as f64,
+            "Mixed PCM clock differs from {name} fixture ground truth"
+        );
+        let segments: Vec<_> = receiver.try_iter().collect();
+        ensure!(
+            segments
+                .windows(2)
+                .all(|pair| pair[0].start_ms <= pair[1].start_ms),
+            "VAD segments for {name} are out of timestamp order"
+        );
+        for segment in &segments {
+            let chunk = speech
+                .recv()
+                .await?
+                .context("Missing queued segment")?
+                .chunk;
+            let start_ms = chunk.timestamp * 1000.0;
+            let end_ms = start_ms + 1000.0 * chunk.data.len() as f64 / f64::from(chunk.sample_rate);
+            ensure!(
+                segment.current == chunk.device_type
+                    && (segment.start_ms - start_ms).abs() < 0.001
+                    && (segment.end_ms - end_ms).abs() < 0.001,
+                "The attribution hook and queued segment disagree"
+            );
+        }
+        ensure!(
+            speech.recv().await?.is_none() && metrics.snapshot().failed_chunks == 0,
+            "Live speech spool and attribution hook disagree for {name}"
+        );
+        let score = score_attribution(&scenario.speech, &segments);
+        let total_ms: f64 = scenario
+            .speech
+            .iter()
+            .map(|cue| cue.end_ms - cue.start_ms)
+            .sum();
+        let mislabelled = |index: usize| {
+            if score.covered_ms > 0.0 {
+                format!(
+                    "{:.1}%",
+                    100.0 * score.mislabelled_ms[index] / score.covered_ms
+                )
+            } else {
+                "n/a".to_owned()
+            }
+        };
+        println!(
+            "  covered_speaker_ms={:.1}/{total_ms:.1} old_mislabelled_ms={:.1} new_mislabelled_ms={:.1} no_speech_segments={}",
+            score.covered_ms, score.mislabelled_ms[0], score.mislabelled_ms[1], score.no_speech
+        );
+        table.push(format!(
+            "| {name} | {} | {} / {} | {} / {} | {} | {} | {} | {:.1}% |",
+            segments.len(),
+            score.correct[0],
+            score.errors[0],
+            score.correct[1],
+            score.errors[1],
+            score.unscored,
+            mislabelled(0),
+            mislabelled(1),
+            100.0 * score.covered_ms / total_ms
+        ));
+    }
+    println!("{}", table.join("\n"));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -685,6 +988,7 @@ async fn two_source_capture_quality() -> Result<()> {
             uncapped,
             paced,
             isolated_source,
+            attribution_segments: None,
         },
         speech_writer,
     )
