@@ -98,7 +98,7 @@ test('the call panel uses the selected appearance and answers only the displayed
   const jsx = (type, props) => ({ type, props });
   const Prompt = loadTsModule('src/pages/call-recording-prompt.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    'next/head': 'Head', 'next/image': 'Image', 'lucide-react': { Mic: 'Mic' },
+    'next/head': 'Head', 'lucide-react': { TriangleAlert: 'TriangleAlert' },
     '@/components/ui/button': { Button: 'button' },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       if (command === 'recording_window_appearance') {
@@ -126,8 +126,9 @@ test('the call panel uses the selected appearance and answers only the displayed
   assert.equal(document.documentElement.dataset.theme, 'dark');
   assert.equal(css.get('--primary'), '258 78% 64%');
   assert.equal(css.get('--font-app-sans'), 'var(--font-atkinson), ui-sans-serif, system-ui, sans-serif');
-  assert.ok(view().includes('Record this call?'));
+  // The event is the headline; the question is left to the buttons.
   assert.ok(view().includes('Planning'));
+  assert.ok(view().includes('Microsoft Teams call · ClawScribe'));
   const pressWith = (key, fields) => keys.dispatchEvent(Object.defineProperties(
     Object.assign(new Event('keydown', { cancelable: true }), { key }),
     Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, { value }]))));
@@ -141,14 +142,15 @@ test('the call panel uses the selected appearance and answers only the displayed
   assert.deepEqual(replies, ['active-prompt']);
   await flush();
   assert.ok(view().find(node => node?.props?.role === 'alert'));
-  assert.ok(!view().includes('Planning'));
+  assert.ok(view().includes('Planning'));
+  assert.ok(!view().includes('Microsoft Teams call · ClawScribe'));
   assert.equal(button('Record').props.disabled, false);
 
   failStart = false;
   pending = { ...pending, retry: true };
   scheduled();
   await flush();
-  assert.ok(view().includes('Could not start recording'));
+  assert.ok(view().includes('Recording didn’t start'));
   assert.ok(button('Try again'));
   assert.equal(press('Enter'), false);
   await flush();
@@ -160,8 +162,10 @@ test('the call panel uses the selected appearance and answers only the displayed
   pending = { provider: 'teams', key: 'next-prompt', eventTitle: null, retry: false };
   scheduled();
   await flush();
+  assert.ok(view().includes('Microsoft Teams call'));
+  assert.ok(view().includes('Detected by ClawScribe'));
   const decline = button('Not now');
-  assert.equal(decline.props.variant, 'ghost');
+  assert.equal(decline.props.variant, 'outline');
   assert.equal(press('Escape'), false);
   decline.props.onClick();
   await flush();

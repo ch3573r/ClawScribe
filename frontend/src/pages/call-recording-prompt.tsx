@@ -1,8 +1,7 @@
 import Head from 'next/head';
-import Image from 'next/image';
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Mic } from 'lucide-react';
+import { TriangleAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CALL_PROVIDERS } from '@/lib/autoRecord';
 import type { CallPrompt } from '@/services/callDetectionService';
@@ -100,31 +99,40 @@ export default function CallRecordingPrompt() {
 
   return <>
     <Head>
-      <title>Record this call</title>
+      <title>Record this call?</title>
       <meta httpEquiv="Content-Security-Policy" content="frame-src 'none'; object-src 'none'; media-src 'none'; img-src 'self'; form-action 'none'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost" />
     </Head>
-    <main onMouseDown={drag} className="call-recording-prompt flex h-dvh cursor-default select-none flex-col rounded-xl border border-border bg-card px-3 py-2.5 text-card-foreground">
-      <div className="space-y-0.5">
-        {prompt && <>
-          {!error && <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Image src="/brand/clawscribe-icon-16.png" width={16} height={16} alt="" />
-            <span>{`ClawScribe · ${CALL_PROVIDERS[prompt.provider]}`}</span>
-          </div>}
-          <h1 className="truncate text-[15px] font-semibold leading-5">{prompt.retry ? 'Could not start recording' : 'Record this call?'}</h1>
-        </>}
-        {error
-          ? <p role="alert" className="line-clamp-2 text-sm leading-5 text-destructive">{error}</p>
-          : prompt?.eventTitle && <p className="truncate text-sm text-muted-foreground">{prompt.eventTitle}</p>}
-      </div>
-      {prompt && (
-        <div className="mt-auto flex justify-end gap-2">
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void answer(prompt.key, true)}>Not now</Button>
-          <Button size="sm" disabled={busy} onClick={() => void answer(prompt.key, false)}>
-            <Mic aria-hidden="true" />
+    <main onMouseDown={drag} className="call-recording-prompt flex h-dvh cursor-default select-none flex-col gap-3 rounded-xl border border-border bg-card p-3.5 text-card-foreground">
+      {prompt && <>
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {/* The sidebar marks a running recording with the same dot. */}
+          <span aria-hidden="true" className={`flex size-9 shrink-0 items-center justify-center rounded-full ${
+            prompt.retry ? 'bg-warning text-warning-foreground' : 'bg-error'}`}>
+            {prompt.retry
+              ? <TriangleAlert className="size-[18px]" />
+              : <span className="size-3 rounded-full bg-error-foreground dark:bg-destructive dark:brightness-[1.7]" />}
+          </span>
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-[15px] font-semibold leading-5">
+              {prompt.retry ? 'Recording didn’t start' : prompt.eventTitle || `${CALL_PROVIDERS[prompt.provider]} call`}
+            </h1>
+            {error
+              ? <p role="alert" className="line-clamp-2 text-[13px] leading-[18px] text-destructive">{error}</p>
+              : <p className="truncate text-[13px] leading-[18px] text-muted-foreground">
+                  {prompt.retry
+                    ? prompt.eventTitle || `${CALL_PROVIDERS[prompt.provider]} call`
+                    : prompt.eventTitle ? `${CALL_PROVIDERS[prompt.provider]} call · ClawScribe` : 'Detected by ClawScribe'}
+                </p>}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Button size="sm" variant="outline" className="h-8 bg-transparent text-[13px]" disabled={busy} onClick={() => void answer(prompt.key, true)}>Not now</Button>
+          <Button size="sm" className="h-8 text-[13px]" disabled={busy} onClick={() => void answer(prompt.key, false)}>
             {prompt.retry ? 'Try again' : 'Record'}
           </Button>
         </div>
-      )}
+      </>}
+      {!prompt && error && <p role="alert" className="line-clamp-3 text-[13px] leading-[18px] text-destructive">{error}</p>}
     </main>
   </>;
 }
