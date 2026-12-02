@@ -12,10 +12,13 @@ unencrypted HTTP connections. Changes to the selected destination, model, or
 provider require another review. Earlier external approvals must be renewed before
 automatic notes can include the local meeting date and weekday, duration when
 known, and title when permitted. Built-in AI and loopback Ollama keep their local
-preferences. Use Codex or Claude Code from a saved meeting.
+preferences. Use Codex, Claude Code, or Antigravity from a saved meeting.
 The current Codex protocol exposes a workspace display name, and Claude Code
 checks sign-in separately from the generation process. ClawScribe needs a
 verifiable account binding at dispatch before either can run automatic notes.
+Antigravity's usage check confirms sign-in without identifying which Google
+account will receive the transcript. Automatic notes require that account
+binding before they can send meeting text to Gemini.
 
 During setup, downloading the Built-in AI notes model prepares manual notes.
 Turn on **Generate notes automatically after transcription** to enable background

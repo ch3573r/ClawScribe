@@ -52,8 +52,10 @@ crate::credentials::debug_without_secrets!(CustomOpenAIConfig {
     secret api_key
 });
 
+pub mod antigravity_provider;
 mod chunking;
 pub mod claude_code_provider;
+mod cli_process;
 pub mod codex_provider;
 pub mod commands;
 pub mod edit_exit;

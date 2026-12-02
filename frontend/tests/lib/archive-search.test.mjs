@@ -211,7 +211,7 @@ test('personal excerpts accept known endpoints and legacy aliases case-insensiti
     'Local-Llama', 'LocalLlama', 'OpenAI-Compatible', 'API-Key', 'Custom-OpenAI']) {
     assert.equal(supportsPersonalExcerpts(provider), true, provider);
   }
-  for (const provider of ['Claude-Code', 'Codex', 'Codex-Login', 'Codex-ChatGPT', 'unknown', 'openai-other', '', null, undefined]) {
+  for (const provider of ['Claude-Code', 'Antigravity', 'Codex', 'Codex-Login', 'Codex-ChatGPT', 'unknown', 'openai-other', '', null, undefined]) {
     assert.equal(supportsPersonalExcerpts(provider), false, provider);
   }
 });

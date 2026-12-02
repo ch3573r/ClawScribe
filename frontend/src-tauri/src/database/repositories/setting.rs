@@ -190,7 +190,7 @@ impl SettingsRepository {
             let config = Self::get_custom_openai_config_with(store, pool).await?;
             return Ok(config.and_then(|c| c.api_key));
         }
-        if provider == "codex" || provider == "claude-code" {
+        if matches!(provider, "codex" | "claude-code" | "antigravity") {
             return Ok(None);
         }
 

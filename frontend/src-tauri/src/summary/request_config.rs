@@ -183,6 +183,9 @@ impl AutomaticRequest {
             LLMProvider::ClaudeCode => {
                 return Err("Automatic notes are unavailable with Claude Code because ClawScribe cannot verify which account will receive the transcript. Generate notes from the saved meeting.".into());
             }
+            LLMProvider::Antigravity => {
+                return Err("Automatic notes are unavailable with Antigravity because ClawScribe cannot verify which account will receive the transcript. Generate notes from the saved meeting.".into());
+            }
         };
         if let Execution::Compatible(compatible) = &execution {
             model = compatible.text_settings().0.to_owned();

@@ -108,6 +108,7 @@ pub(crate) fn resolve(
             .min(16_384),
         LLMProvider::Codex => documented.map(|limits| limits.0).unwrap_or(32_768),
         LLMProvider::ClaudeCode => 200_000,
+        LLMProvider::Antigravity => 32_768,
         LLMProvider::CustomOpenAI | LLMProvider::OpenAICompatible => {
             context.unwrap_or(DEFAULT_CONTEXT_TOKENS)
         }

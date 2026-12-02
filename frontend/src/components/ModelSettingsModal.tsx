@@ -5,8 +5,9 @@ import { Button } from '@/components/ui/button';
 import { Meta, SettingsFooter, SettingsRow, StatusText } from '@/components/ui/settings-layout';
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useSummaryConfig, type KeyProvider } from '@/contexts/ConfigContext';
-import { ROW_SELECT } from '@/components/settings/settings-parts';
+import { NoteRow, ROW_SELECT } from '@/components/settings/settings-parts';
 import { providerLabel } from '@/components/settings/provider-data';
+import { usePlatform } from '@/hooks/usePlatform';
 import { SaveMark, withError } from '@/components/settings/summary-provider-parts';
 import { SaveError, useSaveFeedback, type CommitResult } from '@/components/settings/commit-field';
 import { NO_SECRET, keyProblem, newKeyPayload, readSecretStatus, removalNeedsConfirmation, withoutSecrets } from '@/lib/secret-key';
@@ -17,6 +18,7 @@ import { HostedProviderSettings, OpenAIKeyLink, isHostedProvider, saveOpenAIAuth
 import { CompatibleOpenAIAdvanced, CompatibleOpenAISettings, DEFAULT_COMPATIBLE_MODEL, useCompatibleOpenAISettings } from './model-settings/CompatibleOpenAISettings';
 import { CodexAdvanced, CodexSettings, useCodexSettings } from './model-settings/CodexSettings';
 import { CLAUDE_CODE_MODELS, ClaudeCodeAdvanced, ClaudeCodeSettings, useClaudeCodeProvider } from './model-settings/ClaudeCodeSettings';
+import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_WINDOWS_ONLY, AntigravityAdvanced, AntigravitySettings, antigravityModelProblem, useAntigravityProvider } from './model-settings/AntigravitySettings';
 import { readModelMap, rememberModel, type ProviderView, type UpdateConfig } from './model-settings/shared';
 
 export type { ModelConfig } from '@/services/configService';
@@ -41,6 +43,7 @@ const PROVIDER_SUMMARY: Record<ModelConfig['provider'], string> = {
   openrouter: 'OpenRouter API with your own key',
   codex: 'Bundled Codex runtime signed in with ChatGPT',
   'claude-code': 'Uses the Claude Code you installed and signed in to',
+  antigravity: 'Gemini through your Antigravity sign-in',
 };
 
 export function ModelSettingsModal({
@@ -98,10 +101,13 @@ export function ModelSettingsModal({
   }, [updateConfig]);
   const codex = useCodexSettings(provider === 'codex', codexPreview, model, hydrateCodexModel);
   const claudeCode = useClaudeCodeProvider(provider === 'claude-code');
+  const antigravityAvailable = usePlatform() === 'windows';
+  const antigravity = useAntigravityProvider(antigravityAvailable && provider === 'antigravity');
   const builtin = useBuiltInModels();
   const options = {
     ...hosted.options, 'builtin-ai': builtin.models, ollama: ollama.models.map(item => item.name),
     codex: codex.options.map(item => item.id), 'claude-code': CLAUDE_CODE_MODELS, 'custom-openai': [DEFAULT_COMPATIBLE_MODEL],
+    antigravity: [ANTIGRAVITY_DEFAULT_MODEL],
   };
   const currentOptions = options[provider] ?? [];
 
@@ -118,7 +124,7 @@ export function ModelSettingsModal({
   }, [autosave, skipInitialFetch, setDraft, setShared]);
 
   useEffect(() => {
-    if (provider === 'custom-openai' || (provider === 'builtin-ai' && !model) || currentOptions.includes(model)) return;
+    if (provider === 'custom-openai' || provider === 'antigravity' || (provider === 'builtin-ai' && !model) || currentOptions.includes(model)) return;
     const cached = readModelMap()[provider];
     if (cached && currentOptions.includes(cached)) updateConfig(prev => prev.provider === provider ? { ...prev, model: cached } : prev);
   }, [currentOptions, model, provider, updateConfig]);
@@ -128,11 +134,13 @@ export function ModelSettingsModal({
     if (selected === provider) return;
     setAdvancedProvider(null);
     if (autosave && selected === shared.provider) { setDraft(null); return; }
+    if (selected === 'antigravity' && !antigravityAvailable) return;
     const saved = readModelMap()[selected];
     const models = options[selected] ?? [];
     const next = {
       ...withoutSecrets(autosave ? shared : config), provider: selected,
-      model: models.includes(saved) ? saved : models[0] ?? '',
+      model: models.includes(saved) || (selected === 'antigravity' && typeof saved === 'string' && saved && !antigravityModelProblem(saved))
+        ? saved : models[0] ?? '',
       apiKeyStatus: context?.providerKeyStatus?.[selected as KeyProvider],
     };
     setDraft(next);
@@ -140,6 +148,12 @@ export function ModelSettingsModal({
   };
 
   const missing = () => {
+    if (provider === 'antigravity') {
+      if (!antigravityAvailable) return ANTIGRAVITY_WINDOWS_ONLY;
+      if (antigravity.busy || !antigravity.status) return 'Checking Antigravity…';
+      if (antigravity.status.state !== 'ready') return 'Antigravity is not ready yet';
+      return antigravityModelProblem(model);
+    }
     if (provider === 'custom-openai' && !compatible.ready) return compatible.load === 'error'
       ? 'Could not load the compatible provider settings' : 'Checking compatible provider settings…';
     if (provider === 'custom-openai' && compatible.problem) return compatible.problem;
@@ -212,6 +226,18 @@ export function ModelSettingsModal({
     await refreshKeyStatus?.(provider);
     if (provider === 'openai') await saveOpenAIAuthMode();
   };
+  const commitAntigravityModel = async (value: string): Promise<CommitResult> => {
+    const problem = antigravityModelProblem(value);
+    if (problem) throw new SaveError(problem);
+    const next = { ...config, model: value.trim() || ANTIGRAVITY_DEFAULT_MODEL, apiKey: null };
+    if (!autosave || preview) {
+      updateConfig(next);
+      return 'held';
+    }
+    await saveConfig(next, 'Could not save the model');
+    rememberModel(provider, next.model);
+    updateConfig(next);
+  };
   const removeKey = async () => {
     await hosted.remove();
     updateConfig(previous => ({ ...previous, apiKey: null, apiKeyStatus: NO_SECRET }));
@@ -258,6 +284,13 @@ export function ModelSettingsModal({
     status: codexPreview && !codex.ready ? undefined : codex.status,
     check: codex.ready ? codex.check : undefined, checking: codex.busy, checkDisabled: codexPreview,
   };
+  else if (provider === 'antigravity') view = antigravityAvailable ? {
+    content: <AntigravitySettings state={antigravity} model={model} disabled={busy} commitModel={commitAntigravityModel} />,
+    advanced: autosave && <AntigravityAdvanced state={antigravity} />,
+    status: antigravity.health, check: () => antigravity.check(), checking: antigravity.busy,
+  } : {
+    content: <NoteRow>{ANTIGRAVITY_WINDOWS_ONLY}</NoteRow>,
+  };
   else view = {
     content: <ClaudeCodeSettings {...modelControls} state={claudeCode} autosave={autosave} />,
     advanced: autosave && <ClaudeCodeAdvanced state={claudeCode} />,
@@ -298,6 +331,9 @@ export function ModelSettingsModal({
             <SelectLabel className="normal-case">Advanced</SelectLabel>
             <SelectItem value="codex">Codex app-server</SelectItem>
             <SelectItem value="claude-code">Claude Code</SelectItem>
+            <SelectItem value="antigravity" disabled={!antigravityAvailable}>
+              {antigravityAvailable ? 'Antigravity' : 'Antigravity (Windows only)'}
+            </SelectItem>
           </SelectGroup>
         </SelectContent>
       </Select>

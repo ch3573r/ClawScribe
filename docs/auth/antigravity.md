@@ -1,0 +1,99 @@
+# Antigravity
+
+On Windows, Antigravity generates manual meeting summaries and chat replies
+with Gemini through a separately installed CLI and your existing Google sign-in.
+Summary and chat requests send the selected transcript and prompt context to
+Gemini. ClawScribe manages no Google credentials. The provider is disabled on
+macOS and Linux until sign-in and profile isolation can be verified there.
+
+## Setup
+
+1. Install Antigravity and complete Google sign-in in the CLI.
+2. In **Settings → Summary**, choose **Antigravity** under Advanced providers.
+3. Choose **Check again**, then **Use Antigravity** when it reports **Ready**.
+4. Leave **Model ID** empty for the CLI's default model or enter a known model ID.
+
+Set **Advanced → Program path** to the direct executable. With the path blank,
+ClawScribe searches absolute local `PATH` entries followed by the user's
+`.local/bin` directory. Choose `agy.exe`. Use the direct path if the installation
+is reached through a link.
+
+## Observed with Windows agy 1.5.16
+
+**Check again** runs the CLI with `--version` and then `--print=/usage` with
+`--output-format json`. The usage command completed with exit 0 and a JSON
+object containing `status: SUCCESS` and `command.name: usage`. It started no
+model turn and spent no model quota in the probe. ClawScribe shows the version
+and readiness result. Automatic notes and reviewed personal excerpts need a
+verifiable account at dispatch, which the usage result cannot provide.
+
+For each generation the CLI accepts `--print=` first, then
+`--input-format stream-json` and `--output-format stream-json`. A bare `--print`
+consumes the following argument and fails in this invocation. ClawScribe
+writes exactly one JSON line with `event: user` and a text block in
+`message.content`, then closes stdin. The request keeps the transcript and
+instructions off the command line. The selected model, when supplied, is
+passed separately with `--model`. Model identifiers use up to 128 ASCII letters,
+digits, periods, underscores and hyphens, beginning with a letter or digit.
+
+The observed output started with an `init` event and emitted `step_update`
+events before the `result`. ClawScribe reads the last result event and ignores
+other stream events, including any that follow it. It accepts a response for a
+successful process whose result status is `SUCCESS` and whose `finished_reason` is empty,
+null, or absent. A timeout, interruption, or other termination reason rejects
+the result. The probes observed exit 0 on success, 1 for invalid stream input,
+and 2 for invalid usage. The CLI changelog describes exit 3 and an `AGY_ERROR`
+JSON diagnostic for a model error or print timeout. ClawScribe maps failure
+diagnostics to fixed messages and renders only the final response.
+
+### Isolation and permissions
+
+ClawScribe gives each CLI invocation its own temporary home and a separate
+empty workspace. It sets `HOME` and `USERPROFILE` to the temporary home, sets
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`, and clears unrelated inherited environment
+variables. In the Windows probe the credential store still supplied sign-in.
+The CLI wrote its history into the temporary home and did not add files to the
+real `.gemini` directory. `GEMINI_HOME` had no effect in the probe. The temporary
+home also excluded the user's saved permissions, MCP settings, and plugins.
+The probe using ClawScribe's arguments with `HOME` and `USERPROFILE` redirected
+returned `SUCCESS` and created no files in the Antigravity, Google, or updater directories under
+`%APPDATA%` and `%LOCALAPPDATA%`. The CLI inherits both Windows AppData paths.
+ClawScribe also passes through `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and
+`ALL_PROXY` in either case, plus `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+`SSL_CERT_DIR`, `SystemDrive`, and `ProgramData` when present. The environment
+allowlist excludes variables such as `GEMINI_API_KEY` and `NODE_OPTIONS`.
+
+Generation uses `--sandbox`, `--disable-slash-commands`, `--print-timeout 300s`, and
+the following session settings.
+
+~~~json
+{"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","mcp(*)"]},"allowNonWorkspaceAccess":false}
+~~~
+
+The Windows probe confirmed that terminal execution, writes, and reads outside
+the workspace were denied, including the same actions attempted by a subagent.
+Slash command and skill expansion are disabled. The CLI reported that plan mode
+has no effect alongside `--disable-slash-commands`, so ClawScribe omits plan mode.
+
+The CLI still allows web search, subagents, messages, and scheduling. The
+prompt asks for text only and directs the model to avoid tools. The tested
+version rejected a `disabledTools` setting. MCP and browser and image tools
+were absent in the probe. An accepted rule name alone does not establish that
+the CLI enforces it. A pending schedule kept one probe alive until the print
+timeout. ClawScribe also enforces a 300-second process
+deadline, limits stdout to 8 MiB and stderr to 256 KiB, and removes the isolated
+directories after the owned child has been stopped and reaped. On Windows the
+process supervisor uses a kill-on-close job for descendants.
+
+### Still unverified
+
+- The actual signed-out CLI response was not observed. Usage responses other
+  than the observed successful envelope show **Not signed in**. Failures to
+  start, supervise, or read the CLI version show a check error.
+- Profile and credential-store behavior on macOS and Linux was not tested.
+  Changing `HOME` can affect access to the macOS keychain. Linux libsecret can
+  also need session-bus and runtime-directory access. Both platforms stay disabled.
+- The fake CLI accepts long single-line inputs. The real CLI's maximum input
+  line length remains unverified.
+- The model listing command, `models --output-format json`, was identified and
+  left unrun. ClawScribe uses the CLI default or the model ID you enter.
