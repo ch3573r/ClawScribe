@@ -31,12 +31,47 @@ static APPEARANCE: Mutex<Option<Appearance>> = Mutex::new(None);
 pub(crate) struct Appearance {
     theme: String,
     accent: Option<String>,
+    font: Option<String>,
+    custom_font: Option<String>,
 }
 
-pub(crate) fn set_appearance(theme: String, accent: Option<String>) {
-    let accent = accent.filter(|id| id.len() <= 32 && id.bytes().all(|b| b.is_ascii_lowercase()));
+impl Appearance {
+    fn new(
+        theme: String,
+        accent: Option<String>,
+        font: Option<String>,
+        custom_font: Option<String>,
+    ) -> Self {
+        let accent =
+            accent.filter(|id| id.len() <= 32 && id.bytes().all(|b| b.is_ascii_lowercase()));
+        let font = font.filter(|id| {
+            !id.is_empty()
+                && id.len() <= 32
+                && id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        });
+        let custom_font = custom_font.filter(|name| {
+            name.chars().count() <= 80
+                && !name.chars().any(|c| {
+                    c.is_control() || matches!(c, '"' | '\'' | '\\' | ';' | '{' | '}' | '<' | '>')
+                })
+        });
+        Self {
+            theme,
+            accent,
+            font,
+            custom_font,
+        }
+    }
+}
+
+pub(crate) fn set_appearance(
+    theme: String,
+    accent: Option<String>,
+    font: Option<String>,
+    custom_font: Option<String>,
+) {
     *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner()) =
-        Some(Appearance { theme, accent });
+        Some(Appearance::new(theme, accent, font, custom_font));
 }
 
 #[tauri::command]
@@ -60,6 +95,7 @@ fn allowed(label: &str, command: &str) -> bool {
                     | "confirm_call_detection_prompt"
                     | "dismiss_call_detection_prompt"
                     | "recording_window_appearance"
+                    | "call_prompt_drag"
             ))
         || (session(label).is_ok()
             && matches!(
@@ -626,6 +662,17 @@ pub(crate) fn floating_drag<R: Runtime>(window: WebviewWindow<R>) -> Result<(), 
         .map_err(|_| "Could not move controls.".into())
 }
 
+/// Moves the borderless call prompt, which has no title bar of its own.
+#[tauri::command]
+pub(crate) fn call_prompt_drag<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+    if window.label() != crate::teams_detection::monitor::prompt_window::LABEL {
+        return Err("This prompt is unavailable.".into());
+    }
+    window
+        .start_dragging()
+        .map_err(|_| "Could not move the prompt.".into())
+}
+
 #[tauri::command]
 pub(crate) fn floating_resize<R: Runtime>(
     window: WebviewWindow<R>,
@@ -714,6 +761,64 @@ pub(crate) fn dismiss_floating_controls<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_validates_font_fields_independently() {
+        let appearance = Appearance::new(
+            "dark".into(),
+            Some("violet".into()),
+            Some("source-sans".into()),
+            Some("Écriture Sans 2".into()),
+        );
+        assert_eq!(appearance.font.as_deref(), Some("source-sans"));
+        assert_eq!(appearance.custom_font.as_deref(), Some("Écriture Sans 2"));
+        for id in [
+            "",
+            "Source-sans",
+            "source_sans",
+            "source2",
+            "écriture",
+            &"a".repeat(33),
+        ] {
+            let appearance =
+                Appearance::new("light".into(), None, Some(id.into()), Some("Aptos".into()));
+            assert!(appearance.font.is_none(), "accepted invalid font id {id:?}");
+            assert_eq!(appearance.custom_font.as_deref(), Some("Aptos"));
+        }
+        for family in [
+            "A\"B",
+            "A'B",
+            "A\\B",
+            "A;B",
+            "A{B",
+            "A}B",
+            "A<B",
+            "A>B",
+            "A\nB",
+            "A\u{7f}B",
+            &"é".repeat(81),
+        ] {
+            let appearance = Appearance::new(
+                "system".into(),
+                None,
+                Some("custom".into()),
+                Some(family.into()),
+            );
+            assert_eq!(appearance.font.as_deref(), Some("custom"));
+            assert!(
+                appearance.custom_font.is_none(),
+                "accepted invalid family {family:?}"
+            );
+        }
+        let appearance = Appearance::new(
+            "system".into(),
+            None,
+            Some("a".repeat(32)),
+            Some("é".repeat(80)),
+        );
+        assert!(appearance.font.is_some());
+        assert!(appearance.custom_font.is_some());
+    }
 
     #[test]
     fn default_placement_uses_the_work_area_on_a_scaled_secondary_display() {
@@ -881,7 +986,11 @@ mod tests {
         assert!(allowed(label, "confirm_call_detection_prompt"));
         assert!(allowed(label, "dismiss_call_detection_prompt"));
         assert!(allowed(label, "recording_window_appearance"));
+        assert!(allowed(label, "call_prompt_drag"));
         assert!(!allowed(label, "start_recording_with_devices_and_meeting"));
         assert!(!allowed(label, "floating_note"));
+        assert!(!allowed(label, "floating_drag"));
+        let controls = format!("{PREFIX}{}", uuid::Uuid::new_v4());
+        assert!(!allowed(&controls, "call_prompt_drag"));
     }
 }

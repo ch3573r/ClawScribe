@@ -178,6 +178,7 @@ export function ThemeSettings() {
     const next = { ...fonts, ...change };
     setFonts(next);
     setFontSettings(next);
+    void applyNativeThemePreference(getStoredThemePreference());
   };
 
   const handleTextSizeChange = (nextSize: TextSize) => {

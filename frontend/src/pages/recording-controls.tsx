@@ -10,7 +10,10 @@ import { levelToDb, SegmentedLevelMeter } from '@/components/AudioLevelMeter';
 import type { RecordingLevelsPayload, SourceLevelPayload } from '@/lib/recording-levels';
 import { bookmarkTime } from '@/lib/library';
 import { deviceLabel, recordingHealthWarnings, type MissingRecordingDevice, type RecordingHealth } from '@/lib/recording-health';
-import { applyAccent, applyThemePreference, DEFAULT_ACCENT_ID, subscribeToSystemTheme, type ThemePreference } from '@/lib/theme';
+import {
+  applyAccent, applyInterfaceFont, applyThemePreference, DEFAULT_ACCENT_ID, DEFAULT_FONT,
+  subscribeToSystemTheme, type RecordingWindowAppearance,
+} from '@/lib/theme';
 import { shortcutHint, type ShortcutAction } from '@/lib/shortcuts';
 import { drainEta } from '@/lib/recording-progress';
 
@@ -20,7 +23,7 @@ type Status =
   | { state: 'review' | 'ended' };
 
 type Snapshot = Status & {
-  appearance: { theme: ThemePreference; accent: string | null } | null;
+  appearance: RecordingWindowAppearance | null;
   health?: RecordingHealth | null;
   shortcuts?: [ShortcutAction, string][];
 };
@@ -80,6 +83,12 @@ export default function FloatingControls() {
 
   const theme = status?.appearance?.theme ?? 'system';
   const accent = status?.appearance?.accent ?? DEFAULT_ACCENT_ID;
+  const font = status?.appearance?.font ?? DEFAULT_FONT;
+  const customFont = status?.appearance?.custom_font ?? '';
+  useEffect(() => {
+    applyInterfaceFont(font, customFont);
+  }, [font, customFont]);
+
   useEffect(() => {
     const appearance = () => {
       applyThemePreference(theme);

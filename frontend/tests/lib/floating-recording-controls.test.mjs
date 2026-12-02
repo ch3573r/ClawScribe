@@ -22,11 +22,19 @@ function panel(t, initial = live) {
   t.mock.method(globalThis, 'setTimeout', fn => { task = fn; return 1; });
   t.mock.method(globalThis, 'clearTimeout', () => { task = undefined; });
   const original = globalThis.window;
-  globalThis.window = { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} };
+  const originalDocument = globalThis.document;
+  const css = new Map();
+  globalThis.window = { matchMedia: () => new EventTarget(), addEventListener() {}, removeEventListener() {} };
+  globalThis.document = { documentElement: {
+    classList: { toggle() {} }, dataset: {},
+    style: { setProperty: css.set.bind(css), removeProperty: css.delete.bind(css) },
+  } };
   t.after(() => {
     hooks.unmount();
     if (original === undefined) delete globalThis.window;
     else globalThis.window = original;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
   });
   const Page = loadTsModule('src/pages/recording-controls.tsx', {
     react: hooks.react,
@@ -38,10 +46,6 @@ function panel(t, initial = live) {
     '@/components/ui/progress': { Progress: 'Progress' },
     '@/components/ui/tooltip': Object.fromEntries(['Tooltip', 'TooltipContent', 'TooltipProvider', 'TooltipTrigger'].map(primitive => [primitive, primitive])),
     '@/components/AudioLevelMeter': { SegmentedLevelMeter: 'Meter', levelToDb: n => n },
-    '@/lib/theme': {
-      applyAccent() {}, applyThemePreference() {}, DEFAULT_ACCENT_ID: 'claw',
-      subscribeToSystemTheme: () => () => {},
-    },
     '@tauri-apps/api/core': { invoke: async (name, args) => {
       calls.push({ name, label: args?.label, ...(args?.paused !== undefined ? { paused: args.paused } : {}) });
       return name === 'floating_status' ? snapshot : action;
@@ -50,7 +54,7 @@ function panel(t, initial = live) {
   const render = () => nodes(hooks.render(Page));
   render();
   return {
-    render, calls, unmount: hooks.unmount,
+    render, calls, css, unmount: hooks.unmount,
     find: (type, prop, value) => render().find(n => n?.type === type && (!prop || n.props[prop] === value)),
     control: label => render().find(n => n?.props?.label === label && n.props.onClick),
     setAction(value) { action = value; },
@@ -58,6 +62,35 @@ function panel(t, initial = live) {
     hasTimer: () => !!task,
   };
 }
+
+test('the panel updates its interface font from the native appearance snapshot', async t => {
+  const app = panel(t);
+  assert.equal(app.css.get('--font-app-sans'), 'var(--font-source-sans-3), ui-sans-serif, system-ui, sans-serif');
+  await flush();
+  await app.refresh({ ...live, appearance: { theme: 'dark', accent: null, font: 'custom', custom_font: 'Aptos' } });
+  app.render();
+  assert.equal(app.css.get('--font-app-sans'), '"Aptos", ui-sans-serif, system-ui, sans-serif');
+});
+
+test('native theme sync sends the stored interface font but excludes the reading font', async t => {
+  const previousWindow = globalThis.window;
+  const settings = new Map([
+    ['clawscribe.accent', 'violet'],
+    ['clawscribe.font', 'custom'],
+    ['clawscribe.font.custom', 'Aptos'],
+    ['clawscribe.readingFont', 'lexend'],
+  ]);
+  globalThis.window = { localStorage: { getItem: key => settings.get(key) ?? null } };
+  t.after(() => { globalThis.window = previousWindow; });
+  const calls = [];
+  const { applyNativeThemePreference } = loadTsModule('src/lib/theme.ts', {
+    '@tauri-apps/api/core': { invoke: (command, args) => calls.push([command, { ...args }]) },
+  });
+  await applyNativeThemePreference('dark');
+  assert.deepEqual(calls, [['set_native_theme', {
+    theme: 'dark', accent: 'violet', font: 'custom', customFont: 'Aptos',
+  }]]);
+});
 
 test('the panel reads the active clock and both existing meters; Enter bookmarks or saves one typed note', async t => {
   const app = panel(t);

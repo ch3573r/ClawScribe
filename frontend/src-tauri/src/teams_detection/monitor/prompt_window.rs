@@ -97,9 +97,12 @@ fn build_window<R: Runtime>(app: &AppHandle<R>, key: &str) -> Result<tauri::Webv
     let route = format!("call-recording-prompt?key={key}");
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(route.into()))
         .title("ClawScribe call recording")
-        .inner_size(375., 176.)
+        .inner_size(360., 128.)
         .resizable(false)
         .center()
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
         .visible(false)
         .focused(false)
         .always_on_top(true)

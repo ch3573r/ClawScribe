@@ -310,7 +310,7 @@
     height: 100%;
   }
 
-  body:has(.floating-controls) {
+  body:has(.floating-controls, .call-recording-prompt) {
     @apply bg-transparent;
     font-family: var(--font-app-sans, system-ui, sans-serif);
   }
