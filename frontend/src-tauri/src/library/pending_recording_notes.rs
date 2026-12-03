@@ -186,6 +186,9 @@ mod tests {
                 .unwrap();
         }
 
+        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('mark', ?, 7.0, 'Send the notes')")
+            .bind(RECOVER).execute(&pool).await.unwrap();
+
         let page = list(&pool, 0).await.unwrap();
         let entry = page
             .entries
@@ -250,10 +253,10 @@ mod tests {
             "This recording has already been saved."
         );
         assert!(list(&pool, 0).await.unwrap().entries.is_empty());
-        let summary =
-            crate::library::summary_bookmarks::append_context(&pool, RECOVER, String::new())
-                .await
-                .unwrap();
-        assert!(summary.ends_with("- [00:00:05] Recover me"));
+        let summary = crate::library::append_meeting_summary_context(&pool, RECOVER, String::new())
+            .await
+            .unwrap();
+        assert!(summary.contains("- [00:00:05] Recover me"));
+        assert!(summary.ends_with("- [00:00:07] \"Send the notes\""));
     }
 }

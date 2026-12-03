@@ -11,7 +11,10 @@ import { useTranscriptionConfig } from '@/contexts/ConfigContext';
 import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { toast } from 'sonner';
+import { liveTaskMarkForSegment, type TranscriptPassage } from '@/lib/transcript-passage';
+import { addLiveTaskMark, removeLiveTaskMark } from '@/services/meetingActionsService';
 
 /**
  * TranscriptPanel Component
@@ -39,12 +42,15 @@ export function TranscriptPanel({
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
   const isStarting = status === RecordingStatus.STARTING;
+  const canMarkTask = isRecording && sessionMode === 'live' && sessionId && !isStopping && !isProcessingStop;
+  const savingTask = useRef(false);
+  const [markTaskBusy, setMarkTaskBusy] = useState(false);
 
   // Convert transcripts to segments for virtualized view
   const segments = useMemo(() =>
     transcripts.map(t => ({
       id: t.id,
-      timestamp: t.audio_start_time ?? 0,
+      timestamp: t.audio_start_time ?? Number.NaN,
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
@@ -52,6 +58,28 @@ export function TranscriptPanel({
     })),
     [transcripts]
   );
+
+  const markTask = async (segmentId: string, _anchor: HTMLButtonElement, selection?: TranscriptPassage) => {
+    if (!canMarkTask || !sessionId || savingTask.current) return;
+    const mark = liveTaskMarkForSegment(segments, segmentId, selection);
+    if (!mark) return;
+    savingTask.current = true;
+    setMarkTaskBusy(true);
+    try {
+      const id = await addLiveTaskMark(sessionId, mark);
+      toast.success('Marked as task', { action: {
+        label: 'Undo',
+        onClick: () => {
+          void removeLiveTaskMark(sessionId, id).catch(() => toast.error('Could not undo the task mark'));
+        },
+      } });
+    } catch {
+      toast.error('Could not mark this passage as a task');
+    } finally {
+      savingTask.current = false;
+      setMarkTaskBusy(false);
+    }
+  };
 
   const header = (
     <div className="flex flex-col gap-2 p-4">
@@ -113,6 +141,8 @@ export function TranscriptPanel({
           isStopping={isStopping}
           enableStreaming={isRecording}
           showConfidence={true}
+          onMarkTask={canMarkTask ? markTask : undefined}
+          markTaskBusy={markTaskBusy}
         />
       )}
     </div>

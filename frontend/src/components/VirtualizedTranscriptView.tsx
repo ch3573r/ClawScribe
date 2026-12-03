@@ -30,6 +30,7 @@ export interface VirtualizedTranscriptViewProps {
     onEditSegment?: (id: string) => void;
     onBookmarkSegment?: (seconds: number, anchor: HTMLButtonElement) => void;
     onMarkTask?: MarkTask;
+    markTaskBusy?: boolean;
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     /** Saved-meeting empty state; recording keeps its live status. */
@@ -115,6 +116,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onEdit,
     onBookmark,
     onMarkTask,
+    markTaskBusy,
+    markTaskOpensDialog,
     taskUsesSelection,
     originalText,
     highlight,
@@ -125,6 +128,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onEdit?: (id: string) => void;
     onBookmark?: (seconds: number, anchor: HTMLButtonElement) => void;
     onMarkTask?: MarkTask;
+    markTaskBusy?: boolean;
+    markTaskOpensDialog?: boolean;
     taskUsesSelection?: boolean;
     originalText?: string | null;
     id: string;
@@ -156,7 +161,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const hasTimestamp = Number.isFinite(timestamp) && timestamp >= 0;
     const canSeek = Boolean(onSeekToTime && hasTimestamp);
     const canBookmark = Boolean(onBookmark && hasTimestamp);
-    const canMarkTask = Boolean(onMarkTask && text.trim());
+    const canMarkTask = Boolean(onMarkTask && !isStreaming && text.trim());
     const markTaskLabel = taskUsesSelection ? 'Mark selected text as task' : 'Mark as task';
 
     const seekToSegment = () => {
@@ -218,10 +223,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
                       <Button variant="ghost" size="icon" type="button" onClick={() => onEdit(id)} className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100" aria-label="Edit segment"><Pencil className="h-3.5 w-3.5" /></Button>
                     </TooltipTrigger><TooltipContent>Edit segment</TooltipContent></Tooltip>}
                     {canMarkTask && <Tooltip><TooltipTrigger asChild>
-                      <Button variant="ghost" size="icon" type="button" aria-label={markTaskLabel} aria-haspopup="dialog"
+                      <Button variant="ghost" size="icon" type="button" aria-label={markTaskLabel}
+                        aria-haspopup={markTaskOpensDialog ? 'dialog' : undefined} disabled={markTaskBusy}
                         className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100"
                         onMouseDown={event => {
-                            // Read the selection before handing focus to the popover.
+                            // Preserve the transcript selection until the click handler reads it.
                             if (event.button === 0) event.preventDefault();
                         }} onClick={event => onMarkTask?.(id, event.currentTarget)}><ListTodo className="h-3.5 w-3.5" aria-hidden /></Button>
                     </TooltipTrigger><TooltipContent>{markTaskLabel}</TooltipContent></Tooltip>}
@@ -235,6 +241,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onEditSegment,
     onBookmarkSegment,
     onMarkTask,
+    markTaskBusy,
     speakerSegments,
     sourceAttributionEnabled = false,
     attendeeNames,
@@ -275,7 +282,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     const leadingRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
-    const canMarkTasks = Boolean(onMarkTask) && !isRecording;
+    const canMarkTasks = Boolean(onMarkTask);
     useEffect(() => {
         const root = contentRef.current;
         if (!root || !canMarkTasks) return;
@@ -564,6 +571,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
                                         onMarkTask={canMarkTasks ? markTask : undefined}
+                                        markTaskBusy={markTaskBusy}
+                                        markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
@@ -639,6 +648,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
                                         onMarkTask={canMarkTasks ? markTask : undefined}
+                                        markTaskBusy={markTaskBusy}
+                                        markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}

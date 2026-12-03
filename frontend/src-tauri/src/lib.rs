@@ -906,6 +906,8 @@ pub fn run() {
             library::list_meeting_bookmarks,
             library::list_live_recording_bookmarks,
             library::set_live_summary_bookmarks,
+            library::add_live_task_mark,
+            library::remove_live_task_mark,
             library::pending_recording_notes::list_pending_recording_notes,
             library::pending_recording_notes::delete_pending_recording_notes,
             library::add_meeting_bookmark,

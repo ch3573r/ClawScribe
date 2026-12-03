@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { MeetingActionsOverview, OpenAction } from "@/lib/meeting-follow-through";
-import type { TranscriptPassage } from "@/lib/transcript-passage";
+import type { LiveTaskMark, TranscriptPassage } from "@/lib/transcript-passage";
+
+export function addLiveTaskMark(sessionId: string, mark: LiveTaskMark) {
+  return invoke<string>('add_live_task_mark', { sessionId, ...mark });
+}
+
+export function removeLiveTaskMark(sessionId: string, id: string) {
+  return invoke<void>('remove_live_task_mark', { sessionId, id });
+}
 
 export interface PassageTaskDraft {
   title: string;

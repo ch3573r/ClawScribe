@@ -452,10 +452,7 @@ pub(super) async fn meeting_summary_context<R: Runtime>(
         None => base_prompt,
     };
     let final_prompt =
-        crate::library::summary_bookmarks::append_context(pool, meeting_id, final_prompt).await?;
-    let final_prompt =
-        crate::exports::passage_task::append_marked_task_context(pool, meeting_id, final_prompt)
-            .await?;
+        crate::library::append_meeting_summary_context(pool, meeting_id, final_prompt).await?;
     let final_template_id = match template_id.filter(|id| !id.is_empty()) {
         Some(id) => id,
         None => {
@@ -479,6 +476,30 @@ pub(super) async fn meeting_summary_context<R: Runtime>(
         template: final_template_id,
         series_language,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn summary_context_includes_task_marks_even_without_bookmark_consent() {
+    let pool = crate::database::transcript_edits::tests::fixture().await;
+    sqlx::query("INSERT INTO meeting_task_marks (id, meeting_id, start_seconds, text) VALUES ('mark', 'review-test', 23.0, 'Update the handoff')")
+        .execute(&pool).await.unwrap();
+    let app = tauri::test::mock_app();
+    let context = meeting_summary_context(
+        app.handle(),
+        &pool,
+        "review-test",
+        "Additional context".into(),
+        Some("general".into()),
+    )
+    .await
+    .unwrap();
+    assert!(context
+        .prompt
+        .starts_with("Additional context\n\nMoments the user marked"));
+    assert!(context
+        .prompt
+        .ends_with("- [00:00:23] \"Update the handoff\""));
 }
 
 /// Processes transcript and generates summary (Native SQLx implementation)

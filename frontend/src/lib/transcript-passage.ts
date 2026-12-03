@@ -1,9 +1,49 @@
+import type { TranscriptSegmentData } from '@/types';
+
 /** Matches the backend limit; longer selections fall back to the clicked row. */
 export const MAX_PASSAGE_SEGMENTS = 20;
 
 export interface TranscriptPassage {
   transcriptIds: string[];
   selectedText?: string;
+}
+
+export interface LiveTaskMark {
+  text: string;
+  startSeconds: number | null;
+  endSeconds: number | null;
+}
+
+const usableTime = (seconds?: number): seconds is number =>
+  seconds !== undefined && Number.isFinite(seconds) && seconds >= 0 && seconds <= 604800;
+
+export function liveTaskMarkForSegment(
+  segments: readonly TranscriptSegmentData[],
+  id: string,
+  selection?: TranscriptPassage,
+): LiveTaskMark | undefined {
+  const row = segments.find(segment => segment.id === id);
+  if (!row) return;
+
+  let first = row;
+  let last = row;
+  let text = row.text;
+  if (selection?.selectedText?.trim() && selection.transcriptIds.includes(id)) {
+    const start = segments.find(segment => segment.id === selection.transcriptIds[0]);
+    const end = segments.find(segment => segment.id === selection.transcriptIds.at(-1));
+    if (start && end) {
+      first = start;
+      last = end;
+      text = selection.selectedText;
+    }
+  }
+
+  // Native offsets are relative to recording start. A missing start is not zero;
+  // let the backend use the current recording position instead.
+  const startSeconds = usableTime(first.timestamp) ? first.timestamp : null;
+  const endSeconds = startSeconds !== null && usableTime(last.endTime) && last.endTime >= startSeconds
+    ? last.endTime : null;
+  return { text, startSeconds, endSeconds };
 }
 
 /** Read only words in segment paragraphs, not timestamps, speaker labels or controls. */
