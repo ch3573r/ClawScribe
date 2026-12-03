@@ -4,24 +4,24 @@
   "sections": [
     {
       "title": "Customer context",
-      "instruction": "Summarize who described the current workflow and why they are exploring a change. Cite the supplied source tags",
+      "instruction": "Summarize the current workflow and why a change is being explored. Attribute to speakers only when identified. Cite the supplied source tags. Write \"None noted.\" without a bullet if no customer context was given",
       "format": "paragraph"
     },
     {
       "title": "Goals and pain points",
-      "instruction": "List each stated goal or pain point with the customer's example, impact, or measure of success when given. Cite the supplied source tag for each point",
+      "instruction": "List each stated goal or pain point with the customer's example, impact, or measure of success when given. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no goals or pain points were stated",
       "format": "list"
     },
     {
       "title": "Requirements and open questions",
-      "instruction": "Separate confirmed requirements, preferences, and unanswered questions. Preserve the customer's wording when it matters and cite the supplied source tags",
+      "instruction": "Use one bullet per point and prefix it with Requirement:, Preference:, or Open question:, without subheadings. Preserve the customer's wording when it matters. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no requirements, preferences, or open questions were identified",
       "format": "list"
     },
     {
       "title": "Next steps",
-      "instruction": "List only agreed follow-ups with owners and dates when stated. Copy the supplied source tag next to each step",
+      "instruction": "List only agreed follow-ups. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     }
   ]
 }

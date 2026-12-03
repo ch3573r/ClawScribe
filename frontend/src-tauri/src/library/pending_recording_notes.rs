@@ -253,10 +253,24 @@ mod tests {
             "This recording has already been saved."
         );
         assert!(list(&pool, 0).await.unwrap().entries.is_empty());
-        let summary = crate::library::append_meeting_summary_context(&pool, RECOVER, String::new())
-            .await
-            .unwrap();
+        let summary = crate::library::append_meeting_summary_context(
+            &pool,
+            RECOVER,
+            String::new(),
+            "standard_meeting",
+        )
+        .await
+        .unwrap();
         assert!(summary.contains("- [00:00:05] Recover me"));
         assert!(summary.ends_with("- [00:00:07] \"Send the notes\""));
+        let no_tasks = crate::library::append_meeting_summary_context(
+            &pool,
+            RECOVER,
+            String::new(),
+            "psychatric_session",
+        )
+        .await
+        .unwrap();
+        assert!(no_tasks.ends_with("- [00:00:05] Recover me"));
     }
 }

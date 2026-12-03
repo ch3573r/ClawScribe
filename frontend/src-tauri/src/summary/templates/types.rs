@@ -91,9 +91,18 @@ impl Template {
         );
 
         for section in &self.sections {
+            let instruction = section.instruction.trim_end();
+            let period = if instruction
+                .trim_end_matches(['"', '”', '’', ')', ']'])
+                .ends_with(['.', '!', '?', '…', '。', '！', '？'])
+            {
+                ""
+            } else {
+                "."
+            };
             instructions.push_str(&format!(
-                "- **For the '{}' section:** {}.\n",
-                section.title, section.instruction
+                "- **For the '{}' section:** {instruction}{period}\n",
+                section.title
             ));
 
             // Add item format instructions if present
@@ -103,10 +112,18 @@ impl Template {
                 .or(section.example_item_format.as_ref());
 
             if let Some(format) = item_format {
-                instructions.push_str(&format!(
-                    "  - Items in this section should follow the format: `{}`.\n",
-                    format
-                ));
+                if format.contains('\n') {
+                    instructions
+                        .push_str("  - Items in this section should follow this format:\n\n");
+                    for line in format.lines() {
+                        instructions.push_str(&format!("      {line}\n"));
+                    }
+                    instructions.push('\n');
+                } else {
+                    instructions.push_str(&format!(
+                        "  - Items in this section should follow the format: `{format}`.\n"
+                    ));
+                }
             }
         }
 
@@ -133,6 +150,21 @@ mod tests {
         };
 
         assert!(template.validate().is_ok());
+    }
+
+    #[test]
+    fn renders_existing_punctuation_and_indents_multiline_example() {
+        let template: Template = serde_json::from_value(serde_json::json!({
+            "name": "Test", "description": "Example template", "sections": [{
+                "title": "Updates", "instruction": "What changed?", "format": "list",
+                "item_format": "- Name\n  - Done: update"
+            }]
+        }))
+        .unwrap();
+        let instructions = template.to_section_instructions();
+        assert!(instructions.contains("section:** What changed?\n"));
+        assert!(instructions.contains("this format:\n\n      - Name\n        - Done: update\n\n"));
+        assert!(!instructions.contains("`- Name"));
     }
 
     #[test]

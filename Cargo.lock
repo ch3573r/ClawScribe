@@ -1025,6 +1025,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicase",
  "url",
  "uuid",
  "whatlang",

@@ -451,8 +451,6 @@ pub(super) async fn meeting_summary_context<R: Runtime>(
         Some(link) => link.with_attendance(base_prompt),
         None => base_prompt,
     };
-    let final_prompt =
-        crate::library::append_meeting_summary_context(pool, meeting_id, final_prompt).await?;
     let final_template_id = match template_id.filter(|id| !id.is_empty()) {
         Some(id) => id,
         None => {
@@ -467,6 +465,13 @@ pub(super) async fn meeting_summary_context<R: Runtime>(
         }
     };
 
+    let final_prompt = crate::library::append_meeting_summary_context(
+        pool,
+        meeting_id,
+        final_prompt,
+        &final_template_id,
+    )
+    .await?;
     let series_language = match calendar.as_ref() {
         Some(link) => crate::library::follow_through::summary_language(pool, link).await?,
         None => None,
@@ -490,7 +495,7 @@ async fn summary_context_includes_task_marks_even_without_bookmark_consent() {
         &pool,
         "review-test",
         "Additional context".into(),
-        Some("general".into()),
+        Some("standard_meeting".into()),
     )
     .await
     .unwrap();
@@ -500,6 +505,16 @@ async fn summary_context_includes_task_marks_even_without_bookmark_consent() {
     assert!(context
         .prompt
         .ends_with("- [00:00:23] \"Update the handoff\""));
+    let context = meeting_summary_context(
+        app.handle(),
+        &pool,
+        "review-test",
+        "Additional context".into(),
+        Some("psychatric_session".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(context.prompt, "Additional context");
 }
 
 /// Processes transcript and generates summary (Native SQLx implementation)

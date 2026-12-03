@@ -3,42 +3,36 @@
   "description": "Capture client goals, deliverables, and next steps.",
   "sections": [
     {
-      "title": "Meeting metadata",
-      "instruction": "Date, time, location/modality, account manager",
-      "format": "string"
-    },
-    {
       "title": "Attendees",
-      "instruction": "Client and vendor attendees with roles",
+      "instruction": "List user-confirmed attendees if supplied, otherwise speakers named in the transcript. Include a role or client/vendor side only when stated. Cite the supplied source tags where available. Write \"None noted.\" without a bullet if no attendees were confirmed or speakers named",
       "format": "list"
     },
     {
       "title": "Client goals and success criteria",
-      "instruction": "What the client wants to achieve and how success will be measured",
-      "format": "paragraph"
+      "instruction": "List goals the client stated and how they will measure success, when stated. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no goals or criteria were stated",
+      "format": "list"
     },
     {
       "title": "Agreed deliverables",
-      "instruction": "Deliverables, owners, and due dates",
+      "instruction": "Use one bullet per agreed deliverable. Use \"Not specified\" when its due date is not stated or unambiguously resolvable as YYYY-MM-DD. Put tasks needed to complete deliverables under Next steps. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no deliverables were agreed",
       "format": "list",
-      "item_format": "| **Deliverable** | **Owner** | **Due date** |\n| --- | --- | --- |"
+      "item_format": "- Deliverable — Due: YYYY-MM-DD or Not specified"
     },
     {
       "title": "Commercial terms discussed",
-      "instruction": "Pricing, SLAs, payment terms or contract items discussed",
-      "format": "paragraph"
+      "instruction": "Quote numbers and commercial terms exactly as stated, attribute to speakers only when identified, and mark proposals as proposals. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no commercial terms were discussed",
+      "format": "list"
     },
     {
       "title": "Risks and concerns",
-      "instruction": "Client concerns, blockers, or escalation items",
-      "format": "list",
-      "item_format": "| **Concern** | **Impact** | **Owner** |\n| --- | --- | --- |"
+      "instruction": "Use one bullet per concern, blocker, or escalation, with its impact and owner only when stated. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no risks or concerns were raised",
+      "format": "list"
     },
     {
       "title": "Next steps",
-      "instruction": "List agreed follow-ups with explicitly stated owners and due dates. Copy the supplied source tag beside each task",
+      "instruction": "List agreed follow-ups, including tasks needed to complete deliverables. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     }
   ]
 }

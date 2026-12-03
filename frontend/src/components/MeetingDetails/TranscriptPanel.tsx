@@ -135,9 +135,9 @@ export function TranscriptPanel({
     setBookmarkStart(seconds);
     setBookmarkOpen(true);
   }, []);
-  const [taskSession, setTaskSession] = useState<{ meetingId: string; anchor: HTMLButtonElement; passage: TranscriptPassage } | null>(null);
+  const [taskSession, setTaskSession] = useState<{ meetingId: string; anchor: HTMLButtonElement; anchorRect: DOMRect; passage: TranscriptPassage } | null>(null);
   const markTask = useCallback((segmentId: string, anchor: HTMLButtonElement, selection?: TranscriptPassage) => {
-    if (meetingId) setTaskSession({ meetingId, anchor, passage: selection ?? { transcriptIds: [segmentId] } });
+    if (meetingId) setTaskSession({ meetingId, anchor, anchorRect: anchor.getBoundingClientRect(), passage: selection ?? { transcriptIds: [segmentId] } });
   }, [meetingId]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -290,7 +290,7 @@ export function TranscriptPanel({
         initialTime={bookmarkStart} duration={recordingDuration} onSeek={onSeekToTime} addOpen={bookmarkOpen} onAddOpenChange={setBookmarkOpen} onBookmarksChange={onBookmarksChange}
         onReturnFocus={() => (bookmarkAnchor.current?.isConnected ? bookmarkAnchor.current : panelRef.current)?.focus()} />}
       {meetingId && !isRecording && taskSession?.meetingId === meetingId && <PassageTaskPopover
-        meetingId={meetingId} anchor={taskSession.anchor} passage={taskSession.passage}
+        meetingId={meetingId} anchor={taskSession.anchor} anchorRect={taskSession.anchorRect} passage={taskSession.passage}
         onClose={() => setTaskSession(null)}
         onReturnFocus={() => (taskSession.anchor.isConnected ? taskSession.anchor : panelRef.current)?.focus()}
         onAdded={actionId => {

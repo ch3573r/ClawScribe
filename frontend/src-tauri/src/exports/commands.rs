@@ -1002,9 +1002,13 @@ pub async fn preview_planner_tasks(
     let mut candidates = Vec::new();
     let suggestion_count;
     if let Some(saved) = super::actions::load_saved(pool, &meeting_id).await? {
-        suggestion_count =
-            super::actions::remaining_suggestions(suggestions, &saved.actions, &saved.dismissed)
-                .len();
+        suggestion_count = super::actions::remaining_suggestions(
+            suggestions,
+            &saved.actions,
+            &saved.dismissed,
+            summary.as_ref(),
+        )
+        .len();
         meeting_export.action_items = saved
             .actions
             .into_iter()

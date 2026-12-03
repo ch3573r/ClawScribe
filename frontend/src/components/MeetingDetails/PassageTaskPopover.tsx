@@ -7,6 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import { Textarea } from '@/components/ui/textarea';
 import { useSummaryConfig } from '@/contexts/ConfigContext';
+import { classifySummaryProvider } from '@/lib/privacy';
 import type { TranscriptPassage } from '@/lib/transcript-passage';
 import { addTaskFromPassage, cancelPassageTaskDraft, draftTaskFromPassage, type PassageTaskDraft } from '@/services/meetingActionsService';
 
@@ -22,21 +23,26 @@ function manualDraft(passage: TranscriptPassage): PassageTaskDraft {
   return { title: selected.length <= 255 ? selected : '', owner: null, dueDate: null, details: null };
 }
 
-export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onReturnFocus, onAdded }: {
+export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onClose, onReturnFocus, onAdded }: {
   meetingId: string;
   passage: TranscriptPassage;
   anchor: HTMLButtonElement;
+  anchorRect: DOMRect;
   onClose: () => void;
   onReturnFocus: () => void;
   onAdded: (actionId: string) => void;
 }) {
-  const { modelConfig: { provider, model } } = useSummaryConfig();
+  const { modelConfig: { provider, model, ollamaEndpoint, customOpenAIEndpoint, organization, project } } = useSummaryConfig();
   const configured = Boolean(provider.trim() && model.trim());
-  const anchorRef = useMemo(() => ({ current: anchor }), [anchor]);
+  const destination = classifySummaryProvider(provider.trim(), { ollamaEndpoint, customEndpoint: customOpenAIEndpoint });
+  const destinationKey = JSON.stringify([provider, model, ollamaEndpoint, customOpenAIEndpoint, organization, project]);
+  const anchorRef = useMemo(() => ({ current: {
+    getBoundingClientRect: () => anchor.isConnected ? anchor.getBoundingClientRect() : anchorRect,
+  } }), [anchor, anchorRect]);
   const contentRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const [attempt, setAttempt] = useState(0);
+  const [request, setRequest] = useState<{ destination: string; attempt: number }>({ destination: '', attempt: 0 });
   const [draft, setDraft] = useState<DraftState | null>(null);
   const [manual, setManual] = useState(() => manualDraft(passage));
   const [saving, setSaving] = useState(false);
@@ -44,11 +50,12 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
   const pendingSave = useRef(false);
   const mounted = useRef(false);
   const id = useId();
-  const key = JSON.stringify([provider, model, attempt]);
-  const current = draft?.key === key ? draft : null;
-  const failed = !configured || Boolean(current && 'error' in current);
-  // Saving does not need the model, so a failed or unavailable draft falls back to manual entry.
-  const task = current && 'task' in current ? current.task : failed ? manual : null;
+  const key = JSON.stringify([destinationKey, request.attempt]);
+  const needsPermission = configured && destination.kind !== 'local';
+  const mayDraft = configured && (!needsPermission || request.destination === destinationKey);
+  const current = mayDraft && draft?.key === key ? draft : null;
+  // Manual entry is available without authorizing a model or after a draft error.
+  const task = current && 'task' in current ? current.task : !mayDraft || current ? manual : null;
   const ready = Boolean(task);
 
   useEffect(() => {
@@ -57,7 +64,12 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
   }, []);
 
   useEffect(() => {
-    if (!configured) return;
+    setRequest(previous => previous.destination && previous.destination !== destinationKey
+      ? { ...previous, destination: '' } : previous);
+  }, [destinationKey]);
+
+  useEffect(() => {
+    if (!mayDraft) return;
     let active = true;
     let pendingId: string | undefined;
     // Defer starting so React's mount/cleanup replay doesn't invoke the model twice.
@@ -78,7 +90,14 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
       active = false;
       if (pendingId) void cancelPassageTaskDraft(pendingId).catch(() => {});
     };
-  }, [configured, key, meetingId, model, passage, provider]);
+  }, [mayDraft, key, meetingId, model, passage, provider]);
+
+  function requestDraft() {
+    if (pendingSave.current) return;
+    setSaveError('');
+    cancelRef.current?.focus();
+    setRequest(previous => ({ destination: destinationKey, attempt: previous.attempt + 1 }));
+  }
 
   useEffect(() => {
     const focused = contentRef.current?.ownerDocument.activeElement;
@@ -118,7 +137,11 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
       onCloseAutoFocus={event => { event.preventDefault(); onReturnFocus(); }}>
       <h3 id={`${id}-heading`} className="text-sm font-semibold">Mark as task</h3>
       {!configured && <p role="status" className="text-sm text-muted-foreground">Choose a summary model in Settings to draft tasks automatically, or enter the task yourself.</p>}
-      {configured && !current && <p role="status" className="text-sm text-muted-foreground">Reading the passage…</p>}
+      {needsPermission && <p className="text-sm text-muted-foreground">Drafting sends text from this passage to {destination.label}.</p>}
+      {mayDraft && !current && <p role="status" className="text-sm text-muted-foreground">Reading the passage…</p>}
+      {needsPermission && !mayDraft && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={requestDraft}>
+        Draft with {destination.label}
+      </Button>}
       {current && 'error' in current && <>
         <p role="alert" className="text-sm text-destructive">{current.error}</p>
         <p className="text-sm text-muted-foreground">Retry, or enter the task yourself.</p>
@@ -153,10 +176,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
         {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
         <div className="flex justify-end gap-2">
           <Button ref={cancelRef} type="button" size="sm" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-          {current && 'error' in current && <Button type="button" size="sm" onClick={() => {
-            cancelRef.current?.focus();
-            setAttempt(value => value + 1);
-          }}>Retry</Button>}
+          {current && 'error' in current && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={requestDraft}>Retry</Button>}
           {task && <Button type="submit" size="sm" disabled={saving || !task.title.trim()}>{saving ? 'Adding task…' : 'Add task'}</Button>}
         </div>
       </form>

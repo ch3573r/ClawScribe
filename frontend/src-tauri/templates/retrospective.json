@@ -1,45 +1,37 @@
 {
   "name": "Retrospective (agile)",
-  "description": "Sprint retrospective template for continuous improvement.",
+  "description": "A sprint retrospective focused on practices and agreed improvements.",
   "sections": [
     {
       "title": "Sprint",
-      "instruction": "Sprint name/number and date range",
+      "instruction": "Identify the sprint only if stated. Cite the supplied source tags. Write \"None noted.\" without a bullet if no sprint was stated",
       "format": "string"
     },
     {
-      "title": "Attendance",
-      "instruction": "List of participants",
+      "title": "Start doing",
+      "instruction": "List ideas and proposed experiments to start. Attribute to speakers only when identified and put committed tasks under Action items instead. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no new practices were proposed",
       "format": "list"
     },
     {
-      "title": "Start doing",
-      "instruction": "Actions or experiments to start next sprint",
-      "format": "list",
-      "item_format": "| **Idea** | **Proposer** |\n| --- | --- |"
-    },
-    {
       "title": "Stop doing",
-      "instruction": "Practices to stop",
-      "format": "list",
-      "item_format": "| **Practice** | **Reason** |\n| --- | --- |"
+      "instruction": "List practices to stop and the reasons given. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no practices to stop were identified",
+      "format": "list"
     },
     {
       "title": "Continue doing",
-      "instruction": "Practices to continue",
-      "format": "list",
-      "item_format": "| **Practice** | **Notes** |\n| --- | --- |"
+      "instruction": "List practices to continue and why participants found them useful, when stated. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no practices to continue were identified",
+      "format": "list"
     },
     {
       "title": "Action items",
-      "instruction": "List agreed experiments and improvements with explicitly stated owners and due dates. Include the success metric in the task sentence when given. Copy the supplied source tag beside each task",
+      "instruction": "List agreed experiments and improvements. Mention a stated success metric in a separate sentence only if it does not alter a user-marked title. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     },
     {
       "title": "Notes and votes",
-      "instruction": "Summary and top-voted items",
-      "format": "paragraph"
+      "instruction": "List other relevant notes and vote results only when stated aloud. Do not infer votes. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if there were no additional notes or stated vote results",
+      "format": "list"
     }
   ]
 }

@@ -219,11 +219,25 @@ mod recording_save_tests {
         assert_eq!(saved_link, link);
         assert_eq!(source, "recording");
         assert_eq!(duration, 93.5);
-        let context = crate::library::append_meeting_summary_context(&pool, id, String::new())
-            .await
-            .unwrap();
+        let context = crate::library::append_meeting_summary_context(
+            &pool,
+            id,
+            String::new(),
+            "standard_meeting",
+        )
+        .await
+        .unwrap();
         assert!(context.contains("[00:00:42] Check the deployment"));
         assert!(context.ends_with("- [00:00:43] \"Notify the release team\""));
+        let no_tasks = crate::library::append_meeting_summary_context(
+            &pool,
+            id,
+            String::new(),
+            "psychatric_session",
+        )
+        .await
+        .unwrap();
+        assert!(no_tasks.ends_with("- [00:00:42] Check the deployment"));
         assert!(crate::library::calendar::read_snapshot(&pool, id)
             .await
             .unwrap()
@@ -277,9 +291,14 @@ mod recording_save_tests {
                 .unwrap();
         assert_eq!(saved_id, id);
         assert_eq!(
-            crate::library::append_meeting_summary_context(&pool, id, "Saved context".into())
-                .await
-                .unwrap(),
+            crate::library::append_meeting_summary_context(
+                &pool,
+                id,
+                "Saved context".into(),
+                "standard_meeting"
+            )
+            .await
+            .unwrap(),
             "Saved context"
         );
     }

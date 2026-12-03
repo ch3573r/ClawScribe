@@ -521,12 +521,14 @@ function panel(initial = {}) {
 test('saved transcripts pass a selection to the task popover and offer to open the saved action', () => {
   const requested = [];
   const ui = panel({ onOpenTask: id => requested.push(id) });
-  const anchor = { isConnected: true, focus: () => requested.push('focus returned') };
+  const rect = { x: 180, y: 225 };
+  const anchor = { isConnected: true, getBoundingClientRect: () => rect, focus: () => requested.push('focus returned') };
   const selection = { transcriptIds: ['row-0', 'row-1'], selectedText: 'everyone. The budget' };
   try {
     ui.view(ui.render()).onMarkTask('row-1', anchor, selection);
     const editor = ui.render().find(node => node.type === 'PassageTaskPopover').props;
     assert.equal(editor.anchor, anchor);
+    assert.equal(editor.anchorRect, rect);
     assert.equal(editor.passage, selection);
     editor.onReturnFocus();
     editor.onAdded('new-action');
@@ -717,7 +719,7 @@ async function meetingPage({ audioReady = true } = {}) {
     '@/components/MeetingAttendance': { SavedMeetingAttendance: 'SavedMeetingAttendance' },
     '@/components/ui/button': { Button: 'button' },
     'next/link': { default: 'a', __esModule: true },
-    'next/navigation': { useRouter: () => ({ push: href => calls.push(['push', href]) }) },
+    'next/navigation': { useRouter: () => ({ replace: href => calls.push(['replace', href]) }) },
     '@/components/Knowledge/EvidenceRoute': { EvidenceRoute: 'EvidenceRoute' },
     '@/components/MeetingDetails/SpeakerLaneTimeline': { SpeakerLaneTimeline: 'SpeakerLaneTimeline' },
     '@/components/MeetingDetails/SpeakerVoiceOptions': { SpeakerVoiceOptionsProvider: 'SpeakerVoiceOptionsProvider' },
@@ -734,9 +736,11 @@ test('the saved-task toast keeps its original meeting and makes each deep link a
   try {
     const openTask = ui.render().find(node => node.type === 'TranscriptPanel').props.onOpenTask;
     ui.props.meeting = { ...ui.props.meeting, id: 'another-meeting' };
+    ui.props.fromArchive = true;
     ui.render();
     openTask('new-action');
     openTask('new-action');
+    assert.deepEqual(ui.calls.map(([method]) => method), ['replace', 'replace']);
     const urls = ui.calls.map(([, href]) => new URL(href, 'https://example.com'));
     assert.equal(urls.length, 2);
     for (const url of urls) {
@@ -744,9 +748,12 @@ test('the saved-task toast keeps its original meeting and makes each deep link a
       assert.equal(url.searchParams.get('id'), 'synthetic-meeting');
       assert.equal(url.searchParams.get('archiveAction'), 'actions');
       assert.equal(url.searchParams.get('actionId'), 'new-action');
+      assert.equal(url.searchParams.get('from'), null);
       assert.ok(url.searchParams.get('actionRequest'));
     }
     assert.notEqual(urls[0].searchParams.get('actionRequest'), urls[1].searchParams.get('actionRequest'));
+    ui.render().find(node => node.type === 'TranscriptPanel').props.onOpenTask('archive-action');
+    assert.equal(new URL(ui.calls[2][1], 'https://example.com').searchParams.get('from'), 'archive');
   } finally { ui.restore(); }
 });
 

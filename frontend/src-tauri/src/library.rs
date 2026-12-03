@@ -388,9 +388,20 @@ pub(crate) async fn append_meeting_summary_context(
     pool: &SqlitePool,
     meeting_id: &str,
     context: String,
+    template_id: &str,
 ) -> Result<String, String> {
     let context = summary_bookmarks::append_context(pool, meeting_id, context).await?;
-    crate::exports::passage_task::append_marked_task_context(pool, meeting_id, context).await
+    let has_tasks = crate::summary::templates::get_template(template_id).is_ok_and(|template| {
+        template
+            .sections
+            .iter()
+            .any(|section| crate::exports::markdown_notes::is_action_heading(&section.title))
+    });
+    Ok(if has_tasks {
+        crate::exports::passage_task::append_marked_task_context(pool, meeting_id, context).await
+    } else {
+        context
+    })
 }
 
 const MAX_LIVE_TASK_MARKS: i64 = 200;

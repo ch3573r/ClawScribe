@@ -32,6 +32,22 @@ const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
         "executive_brief",
         include_str!("../../../templates/executive_brief.json"),
     ),
+    (
+        "project_sync",
+        include_str!("../../../templates/project_sync.json"),
+    ),
+    (
+        "retrospective",
+        include_str!("../../../templates/retrospective.json"),
+    ),
+    (
+        "sales_marketing_client_call",
+        include_str!("../../../templates/sales_marketing_client_call.json"),
+    ),
+    (
+        super::loader::PSYCHIATRIC_ID,
+        include_str!("../../../templates/psychiatric_session.json"),
+    ),
 ];
 
 /// Get a built-in template by identifier

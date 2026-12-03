@@ -4,23 +4,29 @@
   "sections": [
     {
       "title": "Interview focus",
-      "instruction": "Summarize the stated purpose and topics covered. Cite the supplied source tags",
+      "instruction": "Summarize the stated purpose and topics covered. Cite the supplied source tags. Write \"None noted.\" without a bullet if no purpose or substantive topic was stated",
       "format": "paragraph"
     },
     {
       "title": "Questions and responses",
-      "instruction": "Pair significant questions with concise, attributed responses. Cite the supplied source tags for both the question and the response when available",
+      "instruction": "Pair significant questions with concise responses. Attribute to speakers only when identified. Cite the supplied source tags for both the question and response when available. Write \"None noted.\" without a bullet if no substantive questions or responses were recorded",
       "format": "list"
     },
     {
       "title": "Examples and observations",
-      "instruction": "Record concrete examples and stated observations. Separate what the interviewee said from interviewer assessment and cite support for each point",
+      "instruction": "Record concrete examples and stated observations. Separate statements from assessment when speakers are identified. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no examples or observations were given",
       "format": "list"
     },
     {
       "title": "Questions to revisit",
-      "instruction": "List unanswered questions and gaps that participants identified. Cite where each came up and avoid inferring traits or conclusions",
+      "instruction": "List unanswered questions and gaps participants identified. Do not infer traits or conclusions. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no questions or gaps were left open",
       "format": "list"
+    },
+    {
+      "title": "Next steps",
+      "instruction": "List only agreed follow-ups. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
+      "format": "list",
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     }
   ]
 }

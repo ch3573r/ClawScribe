@@ -24,6 +24,10 @@ static ACTION_HEADING: Lazy<Regex> = Lazy::new(|| {
         .expect("valid action heading regex")
 });
 
+pub(crate) fn is_action_heading(title: &str) -> bool {
+    ACTION_HEADING.is_match(title)
+}
+
 /// An ISO-8601 date anywhere in a line (used for due-date extraction).
 static ISO_DATE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(\d{4}-\d{2}-\d{2})\b").expect("valid date regex"));
@@ -214,11 +218,11 @@ pub(crate) fn parse_action_suggestions(markdown: &str) -> Vec<ActionSuggestion> 
     while let Some(raw) = lines.next() {
         let line = raw.trim();
         if let Some((_, text)) = heading_level(line) {
-            in_action_section = ACTION_HEADING.is_match(text);
+            in_action_section = is_action_heading(text);
             continue;
         }
         if let Some(caps) = BOLD_HEADING.captures(line) {
-            in_action_section = ACTION_HEADING.is_match(&caps[1]);
+            in_action_section = is_action_heading(&caps[1]);
             continue;
         }
         if !in_action_section || line.is_empty() {
@@ -336,12 +340,7 @@ pub(super) fn action_suggestion(
     }
     let owner = owner
         .map(str::trim)
-        .filter(|name| {
-            !matches!(
-                name.to_lowercase().as_str(),
-                "" | "-" | "—" | "unassigned" | "nicht zugewiesen"
-            )
-        })
+        .filter(|name| !is_owner_placeholder(name))
         .map(str::to_owned)
         .or_else(|| MENTION.captures(&without_sources).map(|c| c[1].to_owned()))
         .or_else(|| extract_labeled_owner(&without_sources));
@@ -389,11 +388,18 @@ fn extract_labeled_owner(text: &str) -> Option<String> {
         .next()
         .unwrap_or(value)
         .trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("unassigned") {
-        None
-    } else {
-        Some(value.to_string())
-    }
+    (!is_owner_placeholder(value)).then(|| value.to_owned())
+}
+
+fn is_owner_placeholder(value: &str) -> bool {
+    matches!(
+        value
+            .trim_end_matches('.')
+            .trim_end()
+            .to_lowercase()
+            .as_str(),
+        "" | "-" | "—" | "unassigned" | "not specified" | "nicht zugewiesen"
+    )
 }
 
 /// Strip trailing owner/due annotations so the task title reads cleanly.
@@ -502,6 +508,25 @@ fn plain_excerpt(markdown: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owner_placeholders_do_not_change_existing_task_titles() {
+        let markdown = "## Action items\n- Send the plan. Owner: Not specified; Due: 2026-12-01\n- Review the plan. Zuständig: Nicht zugewiesen; Due: Not specified\n- Confirm the plan — Owner: Dana; Due: 2026-12-01";
+        let actions = super::parse_action_items(markdown);
+        assert_eq!(
+            actions
+                .iter()
+                .map(|row| row.task.as_str())
+                .collect::<Vec<_>>(),
+            ["Send the plan.", "Review the plan.", "Confirm the plan"]
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .map(|row| row.owner.as_deref())
+                .collect::<Vec<_>>(),
+            [None, None, Some("Dana")]
+        );
+    }
     use super::*;
 
     #[test]

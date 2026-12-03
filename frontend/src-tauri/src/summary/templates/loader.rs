@@ -9,7 +9,7 @@ use tracing::warn;
 
 static BUNDLED_TEMPLATES_DIR: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 // Keep existing defaults, overrides, series settings and summary provenance addressable.
-const PSYCHIATRIC_ID: &str = "psychatric_session";
+pub(super) const PSYCHIATRIC_ID: &str = "psychatric_session";
 const PSYCHIATRIC_FILENAME: &str = "psychiatric_session.json";
 
 #[derive(Serialize)]
@@ -195,32 +195,71 @@ mod tests {
 
     #[test]
     fn bundled_templates_with_tasks_use_a_heading_the_action_parser_recognizes() {
-        use crate::exports::markdown_notes::parse_action_items;
+        use crate::exports::markdown_notes::is_action_heading;
+        const TASK_FORMAT: &str =
+            "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified";
 
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
         let ids = ids_in(Some(&directory), true);
         assert!(ids.iter().any(|id| id == "daily_standup"));
-        for id in ids
-            .iter()
-            .filter(|id| !matches!(id.as_str(), PSYCHIATRIC_ID | "interview"))
-        {
-            let template = validate_and_parse_template(&read_bundled(&directory, id).unwrap())
-                .unwrap_or_else(|error| panic!("Invalid bundled template {id}: {error}"));
-            assert!(
-                template.sections.iter().any(|section| {
-                    !parse_action_items(&format!(
-                        "**{}**\n\n- Send the revised plan",
-                        section.title
-                    ))
-                    .is_empty()
-                }),
-                "Bundled template {id} has no section the action parser recognizes"
+        for id in &ids {
+            let content = read_bundled(&directory, id).unwrap();
+            assert_eq!(
+                defaults::get_builtin_template(id),
+                Some(content.as_str()),
+                "Missing or different fallback for {id}"
             );
+            let template = validate_and_parse_template(&content)
+                .unwrap_or_else(|error| panic!("Invalid bundled template {id}: {error}"));
+            let has_tasks = template
+                .sections
+                .iter()
+                .any(|section| is_action_heading(&section.title));
+            assert_eq!(
+                has_tasks,
+                id != PSYCHIATRIC_ID,
+                "Unexpected task-section support in {id}"
+            );
+            if !has_tasks {
+                continue;
+            }
+            for section in template.sections {
+                assert!(
+                    !section.instruction.trim_end().ends_with('.'),
+                    "Trailing period in {id}/{}",
+                    section.title
+                );
+                assert!(
+                    section.instruction.contains("source tag")
+                        && section
+                            .instruction
+                            .contains("Write \"None noted.\" without a bullet if"),
+                    "Missing citation or empty-state guidance in {id}/{}",
+                    section.title
+                );
+                if is_action_heading(&section.title) {
+                    assert_eq!(
+                        section.item_format.as_deref(),
+                        Some(TASK_FORMAT),
+                        "Wrong task format in {id}"
+                    );
+                    assert!(section.instruction.contains("Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD"));
+                }
+                assert!(
+                    !section
+                        .item_format
+                        .as_ref()
+                        .or(section.example_item_format.as_ref())
+                        .is_some_and(|format| format.contains('|')),
+                    "Table in {id}/{}",
+                    section.title
+                );
+            }
         }
     }
 
     #[test]
-    fn daily_standup_follow_up_tasks_use_the_action_parser() {
+    fn daily_standup_action_items_use_the_action_parser() {
         let template = validate_and_parse_template(defaults::DAILY_STANDUP).unwrap();
         assert_eq!(
             template
@@ -231,13 +270,13 @@ mod tests {
             [
                 "Team updates",
                 "Blockers",
-                "Follow-up tasks",
+                "Action items",
                 "Decisions",
                 "Parking lot"
             ]
         );
         let items = crate::exports::markdown_notes::parse_action_items(
-            "**Follow-up tasks**\n\n- Confirm the new date. Owner: Dana; Due: 2026-12-07",
+            "**Action items**\n\n- Confirm the new date — Owner: Dana; Due: 2026-12-07",
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].owner.as_deref(), Some("Dana"));

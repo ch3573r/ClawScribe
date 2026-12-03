@@ -169,7 +169,7 @@ export default function PageContent({
   const openTask = useCallback((actionId: string) => {
     const url = meetingActionUrl(meeting.id, actionId, Boolean(fromArchive));
     // A new request also reopens a dialog closed on this same deep link.
-    router.push(`${url}&actionRequest=${globalThis.crypto.randomUUID()}`);
+    router.replace(`${url}&actionRequest=${globalThis.crypto.randomUUID()}`);
   }, [router, meeting.id, fromArchive]);
   const [findOpenRequest, setFindOpenRequest] = useState(0);
   const [summaryFindRequest, setSummaryFindRequest] = useState(0);

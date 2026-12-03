@@ -4,28 +4,29 @@
   "sections": [
     {
       "title": "Team updates",
-      "instruction": "Group short bullets by person. Summarize what each person finished since the last standup and what they plan to do next. Copy the supplied source tag beside each point. Use bullets, not tables. Leave out missing updates, and omit the section or write \"None\" if no updates were shared",
-      "format": "list"
+      "instruction": "Use one top-level bullet per person with a name or speaker label exactly as supplied. Attribute to speakers only when identified and group unnamed updates under Unattributed. Put completed work since the last standup under Done and planned work under Next as nested bullets. Omit missing Done or Next entries and skip people with no update. Do not repeat blockers or agreed tasks here. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no updates were shared",
+      "format": "list",
+      "item_format": "- Name or speaker label\n  - Done: completed work\n  - Next: planned work"
     },
     {
       "title": "Blockers",
-      "instruction": "List each blocker and, when stated, who is affected and who can unblock it. Copy the supplied source tag beside each blocker. Omit the section or write \"None\" if no blockers were raised",
+      "instruction": "List each blocker and, when stated, who is affected and who can unblock it. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no blockers were raised",
       "format": "list"
     },
     {
-      "title": "Follow-up tasks",
-      "instruction": "List every agreed follow-up, including those from blockers and side discussions. Include owners and due dates only when stated, and copy the supplied source tag beside each task. Omit the section or write \"None\" without a bullet if no follow-ups were agreed",
+      "title": "Action items",
+      "instruction": "List each agreed follow-up once, including tasks arising from blockers or deferred discussions. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     },
     {
       "title": "Decisions",
-      "instruction": "List only decisions that were made and copy the supplied source tag beside each one. Omit the section or write \"None\" if no decisions were made",
+      "instruction": "List only confirmed decisions, not proposals. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no decisions were made",
       "format": "list"
     },
     {
       "title": "Parking lot",
-      "instruction": "List topics deferred to a separate discussion and who agreed to follow up, if stated. Copy the supplied source tag beside each topic. Omit the section or write \"None\" if no topics were deferred",
+      "instruction": "List only topics deferred to a separate discussion. Put any agreed follow-up under Action items instead. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no topics were deferred",
       "format": "list"
     }
   ]

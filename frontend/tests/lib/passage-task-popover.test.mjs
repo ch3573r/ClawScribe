@@ -3,10 +3,11 @@ import test from 'node:test';
 import { createHookHarness, deferred, flush } from './hook-harness.mjs';
 import { loadTsModule } from './load-ts-module.mjs';
 
-function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft = async () => {} }) {
+function setup({ model = 'test-model', provider = 'builtin-ai', draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft = async () => {} }) {
   const hooks = createHookHarness();
   const added = [];
   const closed = [];
+  const config = { provider, model };
   const { PassageTaskPopover } = loadTsModule('src/components/MeetingDetails/PassageTaskPopover.tsx', {
     react: { ...hooks.react, useId: () => 'task' },
     '@/components/ui/button': { Button: 'button' },
@@ -14,11 +15,12 @@ function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage,
     '@/components/ui/label': { Label: 'label' },
     '@/components/ui/textarea': { Textarea: 'textarea' },
     '@/components/ui/popover': { Popover: 'popover', PopoverAnchor: 'anchor', PopoverContent: 'content' },
-    '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: { provider: 'builtin-ai', model } }) },
+    '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: config }) },
     '@/services/meetingActionsService': { draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft },
   });
   const props = {
-    meetingId: 'meeting', passage: { transcriptIds: ['a', 'b'], selectedText: 'send the plan' }, anchor: {},
+    meetingId: 'meeting', passage: { transcriptIds: ['a', 'b'], selectedText: 'send the plan' },
+    anchor: { isConnected: true, getBoundingClientRect: () => ({ x: 250, y: 300 }) }, anchorRect: { x: 180, y: 200 },
     onClose: () => closed.push(true), onReturnFocus() {}, onAdded: id => added.push(id),
   };
   function nodes(node) {
@@ -26,7 +28,7 @@ function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage,
     if (!node || typeof node !== 'object') return [];
     return [node, ...nodes(node.props.children)];
   }
-  return { render: () => nodes(hooks.render(() => PassageTaskPopover(props))), props, added, closed, unmount: hooks.unmount };
+  return { render: () => nodes(hooks.render(() => PassageTaskPopover(props))), props, config, added, closed, unmount: hooks.unmount };
 }
 
 test('an unconfigured summary model does not draft but allows entering the task by hand', async () => {
@@ -44,6 +46,46 @@ test('an unconfigured summary model does not draft but allows entering the task 
     assert.equal(saves[0][2].title, 'send the plan');
     assert.equal(saves[0][2].owner, 'Dana');
     assert.deepEqual(view.added, ['manual-action']);
+  } finally { view.unmount(); }
+});
+
+test('a remote draft needs a click for the disclosed destination and never follows an endpoint change', async () => {
+  const drafted = [];
+  const manual = [];
+  const draft = deferred();
+  const view = setup({ provider: 'ollama', draftTaskFromPassage: (...args) => { drafted.push(args); return draft.promise; },
+    addTaskFromPassage: async (...args) => { manual.push(args); return 'manual'; } });
+  view.config.ollamaEndpoint = 'http://gateway.example.com:11434';
+  const button = (nodes, host) => nodes.find(node => node.type === 'button' && node.props.children?.join?.('') === `Draft with Ollama on ${host}`);
+  try {
+    const nodes = view.render();
+    await flush();
+    assert.equal(drafted.length, 0);
+    assert.ok(nodes.some(node => node.type === 'p' && node.props.children?.join?.('').includes('to Ollama on gateway.example.com')));
+    assert.equal(nodes.find(node => node.props.id === 'task-title').props.value, 'send the plan');
+    assert.equal(button(nodes, 'gateway.example.com').props.variant, 'outline');
+    button(nodes, 'gateway.example.com').props.onClick();
+    view.render(); await flush();
+    assert.equal(drafted.length, 1);
+    assert.equal(drafted[0][2], 'ollama');
+    view.config.ollamaEndpoint = 'http://another.example.com:11434';
+    assert.ok(button(view.render(), 'another.example.com'));
+    await flush();
+    assert.equal(drafted.length, 1);
+    const form = view.render().find(node => node.type === 'form');
+    form.props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.equal(manual[0][2].title, 'send the plan');
+  } finally { view.unmount(); draft.resolve({ title: 'Late draft' }); }
+});
+
+test('the virtual anchor falls back to the rectangle captured when opened', () => {
+  const view = setup({ model: '' });
+  try {
+    const rect = view.render().find(node => node.type === 'anchor').props.virtualRef.current;
+    assert.deepEqual(rect.getBoundingClientRect(), { x: 250, y: 300 });
+    view.props.anchor.isConnected = false;
+    assert.equal(rect.getBoundingClientRect(), view.props.anchorRect);
   } finally { view.unmount(); }
 });
 
@@ -79,7 +121,10 @@ test('retry drafts from the same selected passage and saves only the edited, con
     await flush();
     const error = view.render();
     assert.equal(error.find(node => node.props.role === 'alert').props.children, 'Try the model again.');
-    error.find(node => node.type === 'button' && node.props.children === 'Retry').props.onClick();
+    const retry = error.find(node => node.type === 'button' && node.props.children === 'Retry');
+    assert.equal(retry.props.variant, 'outline');
+    assert.equal(retry.props.disabled, false);
+    retry.props.onClick();
     view.render();
     await flush();
     assert.deepEqual(drafts.map(args => args.slice(0, 4)), Array(2).fill(['meeting', view.props.passage, 'builtin-ai', 'test-model']));

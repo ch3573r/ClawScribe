@@ -1,28 +1,20 @@
-# Meeting Summary Templates
+# Meeting summary templates
 
-This directory contains template definitions for meeting summary generation.
+## Bundled templates
 
-## Available Templates
-
-### 1. `daily_standup.json`
-Team updates, blockers, and follow-ups from a short daily check-in.
-
-**Sections:**
-- Team updates
-- Blockers
-- Follow-up tasks
-- Decisions
-- Parking lot
-
-### 2. `standard_meeting.json`
-General-purpose meeting notes template focusing on key outcomes and actions.
-
-**Sections:**
-- Summary
-- Key Decisions
-- Action Items
-- Open Questions
-- Discussion Highlights
+| Template | Sections |
+| --- | --- |
+| `customer_discovery.json` | Customer context; Goals and pain points; Requirements and open questions; Next steps |
+| `daily_standup.json` | Team updates; Blockers; Action items; Decisions; Parking lot |
+| `executive_brief.json` | Executive takeaway; Decisions and impact; Risks and escalations; Action items |
+| `interview.json` | Interview focus; Questions and responses; Examples and observations; Questions to revisit; Next steps |
+| `one_on_one.json` | Check-in; Feedback and support; Action items; Topics to revisit |
+| `project_sync.json` | Attendees; Milestones and status; Progress summary; Top risks and mitigations; Key decisions; Action items; Related documents |
+| `psychiatric_session.json` | Session Metadata; AI Session Summary; Subjective (S); Objective (O); Assessment (A); Plan (P); Medications; Diagnoses (DSM/ICD); Safety & Risk Management; Next Appointment; Audit Trail |
+| `retrospective.json` | Sprint; Start doing; Stop doing; Continue doing; Action items; Notes and votes |
+| `sales_marketing_client_call.json` | Attendees; Client goals and success criteria; Agreed deliverables; Commercial terms discussed; Risks and concerns; Next steps |
+| `standard_meeting.json` | Summary; Key decisions; Action items; Open questions; Discussion highlights |
+| `technical_design_review.json` | Review scope; Options and trade-offs; Decisions and rationale; Action items; Open risks |
 
 ## Template Structure
 
