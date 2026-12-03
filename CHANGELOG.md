@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.71.0
+
+- Mark as task: tell the summary model that a transcript passage contains a task, in saved meetings (drafted with your summary model, edited and saved as an action linked to the passage) and live while recording (instant mark with Undo).
+- Automatic drafts only use a verified local model; remote providers need an explicit "Draft with ..." click. Manual entry works without a model.
+- Summaries list marked passages as action items without offering them again as suggestions; Review actions shows task details.
+- Ten bundled summary templates reworked: one task line format with ISO due dates, "None noted." for empty sections, source citations, no tables or unknowable metadata; daily standup rebuilt, interview gains Next steps.
+- Stable Windows GPU release; moves the stable channel from 0.67.0 and includes the 0.68.0 to 0.70.0 previews. Published without real-device acceptance. See the [release notes](docs/releases/0.71.0.md).
+
 ## 0.70.0-preview.1
 
 - Antigravity (Gemini) summary and chat provider on Windows, through your own `agy` CLI and Google sign-in; each run is locked down and isolated from your Antigravity history.

@@ -7,17 +7,12 @@ interviews, and recorded audio. It captures microphone and system audio from
 your own session, transcribes speech locally, and turns transcripts into
 reviewable meeting notes and action items. No meeting bot is required.
 
-**0.67.0** adds Markdown export, live conversation metrics, an optional webhook
-and compact floating recording controls. The OpenClaw integration is removed.
-See the [release notes](docs/releases/0.67.0.md) and
+**0.71.0** lets you mark a transcript passage as a task, in saved meetings
+and live while recording, so the summary model lists it as an action item,
+and reworks the bundled summary templates. It also brings everything from
+the 0.68.0 to 0.70.0 previews to stable. See the
+[release notes](docs/releases/0.71.0.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
-
-**0.70.0-preview.1** adds Antigravity (Gemini) as a summary provider on
-Windows, keeps a breath on your microphone from labelling a participant's
-sentence as yours, and redesigns the call detection prompt. It is a prerelease
-for manual evaluation; the stable update stays on 0.67.0. See the
-[preview notes](docs/releases/0.70.0-preview.1.md). Its installer filenames use
-numeric version `0.70.0`, as required by existing preview updaters.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),
