@@ -462,11 +462,11 @@ commit separately instead of relabeling the binaries.
 
 ## Artifacts And Signing
 
-For source version 0.70.0-preview.1, installer filenames are:
+For source version 0.71.0, installer filenames are:
 
 ```text
-ClawScribe_0.70.0_x64-setup.exe
-ClawScribe_0.70.0_x64_en-US.msi
+ClawScribe_0.71.0_x64-setup.exe
+ClawScribe_0.71.0_x64_en-US.msi
 ```
 
 Published installers include detached Tauri updater signatures (`.sig`).
@@ -656,7 +656,8 @@ helper as well as the main app.
    assistance backlog. Exact-build installed and two-hour checks remain pending
    when only fixture/helper/native tests exist. Preview notes must disclose
    those missing checks. Version 0.5.58 was published to stable on 2026-11-15
-   without real-device acceptance; that exception does not change this policy.
+   without real-device acceptance, and 0.71.0 on 2026-12-03 likewise at the
+   owner's decision; those exceptions do not change this policy.
 
 Optional hosted-provider verification is documented in
 [hosted-transcription-smoke.md](hosted-transcription-smoke.md).
