@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::database::models::Transcript;
 use crate::state::AppState;
-use crate::summary::{llm_client::generate_configured_text_cancellable, sources::SummarySource};
+use crate::summary::{
+    llm_client::{generate_configured_text_cancellable, LOCAL_ONLY_DRAFT_BLOCKED},
+    sources::SummarySource,
+};
 
 use super::actions::{begin_action_save, persist_actions, ReviewedAction};
 
@@ -327,6 +330,9 @@ async fn draft_cancellable(
         return Err(DRAFT_CANCELLED.into());
     }
     let raw = raw.map_err(|error| {
+        if error == LOCAL_ONLY_DRAFT_BLOCKED {
+            return LOCAL_ONLY_DRAFT_BLOCKED;
+        }
         // Provider errors can echo request details, so log only their size, never their text.
         log::warn!(
             "Drafting a task from a transcript passage failed ({} character error)",
@@ -348,6 +354,7 @@ pub(crate) async fn draft_task_from_passage<R: Runtime>(
     selected_text: Option<String>,
     model: String,
     model_name: String,
+    allow_remote: bool,
 ) -> Result<PassageTaskDraft, String> {
     if model.trim().is_empty() || model_name.trim().is_empty() {
         return Err("Choose a summary model in Settings before drafting tasks.".into());
@@ -367,6 +374,7 @@ pub(crate) async fn draft_task_from_passage<R: Runtime>(
                 model_name.trim(),
                 SYSTEM,
                 user,
+                allow_remote,
                 &draft.token,
             )
             .await
@@ -632,6 +640,22 @@ mod tests {
         assert_eq!(error, DRAFT_CANCELLED);
         drop(draft);
         assert!(registry.0.lock().unwrap().active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_only_draft_refusal_reaches_the_popover_unchanged() {
+        let pool = fixture().await;
+        let error = draft_cancellable(
+            &pool,
+            MEETING,
+            &["a".into()],
+            None,
+            &CancellationToken::new(),
+            async |_| Err(LOCAL_ONLY_DRAFT_BLOCKED.into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LOCAL_ONLY_DRAFT_BLOCKED);
     }
 
     #[test]
@@ -1038,6 +1062,10 @@ mod tests {
             1,
             "Markdown and structured output describe the same suggestion"
         );
+        assert!(remaining_suggestions(matching, &reviewed, &[], Some(&structured)).is_empty());
+        let en_dash = "## Action items\n- Send the notes – Owner: Dana; Due: 2026-12-07";
+        let matching = summary_suggestions(en_dash, Some(&structured));
+        assert_eq!(matching.len(), 1);
         assert!(remaining_suggestions(matching, &reviewed, &[], Some(&structured)).is_empty());
         let repeated = format!("{markdown}\n- Send the notes\n- Book the room");
         let remaining =

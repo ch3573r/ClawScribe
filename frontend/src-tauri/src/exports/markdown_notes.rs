@@ -335,7 +335,7 @@ pub(super) fn action_suggestion(
 ) -> Option<ActionSuggestion> {
     let without_sources = SOURCE_LINK.replace_all(text, "");
     let task = clean_task_text(&without_sources);
-    if task.is_empty() || matches!(task.as_str(), "-" | "—") {
+    if task.is_empty() || matches!(task.as_str(), "-" | "–" | "—") {
         return None;
     }
     let owner = owner
@@ -384,7 +384,7 @@ fn extract_labeled_owner(text: &str) -> Option<String> {
     let value = after.split(':').nth(1)?.trim();
     // Stop at common separators.
     let value = value
-        .split(['|', '—', '(', '[', ';'])
+        .split(['|', '–', '—', '(', '[', ';'])
         .next()
         .unwrap_or(value)
         .trim();
@@ -398,7 +398,7 @@ fn is_owner_placeholder(value: &str) -> bool {
             .trim_end()
             .to_lowercase()
             .as_str(),
-        "" | "-" | "—" | "unassigned" | "not specified" | "nicht zugewiesen"
+        "" | "-" | "–" | "—" | "unassigned" | "not specified" | "nicht zugewiesen"
     )
 }
 
@@ -434,7 +434,7 @@ fn clean_task_text(text: &str) -> String {
         t.truncate(label.start());
     }
     t.trim()
-        .trim_end_matches(['-', '—', ':', '('])
+        .trim_end_matches(['-', '–', '—', ':', '('])
         .trim()
         .to_string()
 }
@@ -508,6 +508,18 @@ fn plain_excerpt(markdown: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn en_dash_separates_task_and_owner_without_altering_existing_formats() {
+        let actions = super::parse_action_items("## Action items\n- Send the plan – Owner: Dana; Due: 2026-12-07\n- Send a copy. Owner: Dana – deputy; Due: 2026-12-07\n- Book a room — Owner: –; Due: Not specified");
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].task, "Send the plan");
+        assert_eq!(actions[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(actions[0].due_date.as_deref(), Some("2026-12-07"));
+        assert_eq!(actions[1].task, "Send a copy.");
+        assert_eq!(actions[1].owner.as_deref(), Some("Dana"));
+        assert_eq!(actions[2].owner, None);
+    }
+
     #[test]
     fn owner_placeholders_do_not_change_existing_task_titles() {
         let markdown = "## Action items\n- Send the plan. Owner: Not specified; Due: 2026-12-01\n- Review the plan. Zuständig: Nicht zugewiesen; Due: Not specified\n- Confirm the plan — Owner: Dana; Due: 2026-12-01";

@@ -89,7 +89,7 @@ export function endpointHost(endpoint: string | null | undefined): string | null
 
 export function isLoopbackHost(host: string): boolean {
   const ipv4Loopback = /^127(?:\.\d{1,3}){3}$/.test(host) && host.split('.').every(octet => Number(octet) <= 255);
-  return host === "localhost" || host.endsWith(".localhost") || ipv4Loopback || host === "::1" || host === "[::1]";
+  return host === "localhost" || ipv4Loopback || host === "::1" || host === "[::1]";
 }
 
 export type ProviderKind = "none" | "local" | "remote" | "unknown";

@@ -3,6 +3,8 @@ import test from 'node:test';
 import { createHookHarness, deferred, flush } from './hook-harness.mjs';
 import { loadTsModule } from './load-ts-module.mjs';
 
+const { LOCAL_ONLY_DRAFT_BLOCKED } = loadTsModule('src/services/meetingActionsService', { '@tauri-apps/api/core': { invoke() {} } });
+
 function setup({ model = 'test-model', provider = 'builtin-ai', draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft = async () => {} }) {
   const hooks = createHookHarness();
   const added = [];
@@ -16,7 +18,7 @@ function setup({ model = 'test-model', provider = 'builtin-ai', draftTaskFromPas
     '@/components/ui/textarea': { Textarea: 'textarea' },
     '@/components/ui/popover': { Popover: 'popover', PopoverAnchor: 'anchor', PopoverContent: 'content' },
     '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: config }) },
-    '@/services/meetingActionsService': { draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft },
+    '@/services/meetingActionsService': { draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft, LOCAL_ONLY_DRAFT_BLOCKED },
   });
   const props = {
     meetingId: 'meeting', passage: { transcriptIds: ['a', 'b'], selectedText: 'send the plan' },
@@ -68,6 +70,7 @@ test('a remote draft needs a click for the disclosed destination and never follo
     view.render(); await flush();
     assert.equal(drafted.length, 1);
     assert.equal(drafted[0][2], 'ollama');
+    assert.equal(drafted[0][5], true);
     view.config.ollamaEndpoint = 'http://another.example.com:11434';
     assert.ok(button(view.render(), 'another.example.com'));
     await flush();
@@ -77,6 +80,40 @@ test('a remote draft needs a click for the disclosed destination and never follo
     await flush();
     assert.equal(manual[0][2].title, 'send the plan');
   } finally { view.unmount(); draft.resolve({ title: 'Late draft' }); }
+});
+
+test('a stale local setting falls back to manual entry and an explicit remote draft', async () => {
+  const calls = [];
+  const view = setup({ provider: 'ollama', draftTaskFromPassage: async (...args) => {
+    calls.push(args);
+    if (!args[5]) throw LOCAL_ONLY_DRAFT_BLOCKED;
+    return { title: 'Send the plan' };
+  } });
+  view.config.ollamaEndpoint = 'http://localhost:11434';
+  try {
+    view.render(); await flush();
+    assert.deepEqual(calls.map(args => args[5]), [false]);
+    const nodes = view.render();
+    assert.equal(nodes.find(node => node.props.role === 'alert').props.children, LOCAL_ONLY_DRAFT_BLOCKED);
+    assert.equal(nodes.find(node => node.props.id === 'task-title').props.value, 'send the plan');
+    assert.ok(nodes.some(node => typeof node.props.children === 'string' && node.props.children.includes('may send this passage outside this PC')));
+    const draft = nodes.find(node => node.type === 'button' && node.props.children?.join?.('') === 'Draft with configured provider');
+    draft.props.onClick();
+    view.render(); await flush();
+    assert.deepEqual(calls.map(args => args[5]), [false, true]);
+    assert.equal(view.render().find(node => node.props.id === 'task-title').props.value, 'Send the plan');
+  } finally { view.unmount(); }
+});
+
+test('the draft service sends the remote permission explicitly with the IPC request', async () => {
+  const calls = [];
+  const { draftTaskFromPassage } = loadTsModule('src/services/meetingActionsService', {
+    '@tauri-apps/api/core': { invoke: async (command, args) => { calls.push([command, args.allowRemote]); return { title: 'Send the plan', due_date: null }; } },
+  });
+  for (const allowRemote of [false, true]) {
+    await draftTaskFromPassage('meeting', { transcriptIds: ['a'] }, 'ollama', 'test-model', 'test-request', allowRemote);
+  }
+  assert.deepEqual(calls, [['draft_task_from_passage', false], ['draft_task_from_passage', true]]);
 });
 
 test('the virtual anchor falls back to the rectangle captured when opened', () => {
@@ -129,6 +166,7 @@ test('retry drafts from the same selected passage and saves only the edited, con
     await flush();
     assert.deepEqual(drafts.map(args => args.slice(0, 4)), Array(2).fill(['meeting', view.props.passage, 'builtin-ai', 'test-model']));
     assert.notEqual(drafts[0][4], drafts[1][4]);
+    assert.deepEqual(drafts.map(args => args[5]), [false, false]);
 
     second.resolve({ title: 'Send the plan', owner: null, dueDate: null, details: null });
     await flush();

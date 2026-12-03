@@ -25,9 +25,11 @@ export interface PassageTaskDraft {
   details: string | null;
 }
 
-export async function draftTaskFromPassage(meetingId: string, passage: TranscriptPassage, model: string, modelName: string, requestId: string): Promise<PassageTaskDraft> {
+export const LOCAL_ONLY_DRAFT_BLOCKED = 'Automatic task drafts cannot use the saved provider because its destination is not verified as local.';
+
+export async function draftTaskFromPassage(meetingId: string, passage: TranscriptPassage, model: string, modelName: string, requestId: string, allowRemote: boolean): Promise<PassageTaskDraft> {
   const { due_date, ...draft } = await invoke<Omit<PassageTaskDraft, 'dueDate'> & { due_date: string | null }>('draft_task_from_passage', {
-    meetingId, transcriptIds: passage.transcriptIds, selectedText: passage.selectedText ?? null, model, modelName, requestId,
+    meetingId, transcriptIds: passage.transcriptIds, selectedText: passage.selectedText ?? null, model, modelName, requestId, allowRemote,
   });
   return { ...draft, dueDate: due_date };
 }

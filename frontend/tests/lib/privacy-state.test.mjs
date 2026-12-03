@@ -161,6 +161,7 @@ test('providers are classified from their endpoint where the provider alone cann
   assert.equal(classifySummaryProvider('ollama', { ollamaEndpoint: 'http://nas.example.com:11434' }).kind, 'remote');
   assert.equal(classifySummaryProvider('custom-openai', { customEndpoint: 'http://localhost:1234/v1' }).kind, 'local');
   assert.equal(classifySummaryProvider('ollama', { ollamaEndpoint: 'http://127.0.0.4:11434' }).kind, 'local');
+  assert.equal(classifySummaryProvider('ollama', { ollamaEndpoint: 'http://server.localhost:11434' }).kind, 'remote');
   assert.equal(classifySummaryProvider('ollama', { ollamaEndpoint: 'http://127.example.com:11434' }).kind, 'remote');
   assert.equal(classifySummaryProvider('ollama', { ollamaEndpoint: 'http://gateway.example.com\\@localhost' }).kind, 'remote');
   assert.equal(classifySummaryProvider('custom-openai', { customEndpoint: 'https://api.openai.com/v1' }).kind, 'remote');

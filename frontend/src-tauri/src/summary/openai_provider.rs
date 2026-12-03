@@ -116,6 +116,7 @@ pub struct OpenAICompatibleProcessingProvider {
     client: Client,
     dispatch_check: Option<super::request_config::DispatchCheck>,
     single_attempt: bool,
+    loopback_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +189,7 @@ impl OpenAICompatibleProcessingProvider {
             client,
             dispatch_check: None,
             single_attempt: false,
+            loopback_only: false,
         })
     }
 
@@ -210,6 +212,17 @@ impl OpenAICompatibleProcessingProvider {
             self.config.timeout_seconds,
         )?;
         self.single_attempt = true;
+        Ok(self)
+    }
+
+    pub(super) fn into_loopback(mut self) -> Result<Self, String> {
+        let endpoint = super::request_config::canonical_endpoint(&self.chat_completions_url())?;
+        self.client = Self::http_client(
+            super::request_config::direct_loopback_client(&endpoint)?.http1_only(),
+            self.config.timeout_seconds,
+        )?;
+        self.single_attempt = true;
+        self.loopback_only = true;
         Ok(self)
     }
 
@@ -616,7 +629,7 @@ impl OpenAICompatibleProcessingProvider {
             );
         }
 
-        let client = if self.config.base_url.starts_with("http:") {
+        let client = if !self.loopback_only && self.config.base_url.starts_with("http:") {
             crate::openai::secret_destination::secret_client(
                 if self.single_attempt {
                     super::request_config::direct_client().http1_only()

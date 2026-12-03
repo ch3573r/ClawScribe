@@ -9,7 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useSummaryConfig } from '@/contexts/ConfigContext';
 import { classifySummaryProvider } from '@/lib/privacy';
 import type { TranscriptPassage } from '@/lib/transcript-passage';
-import { addTaskFromPassage, cancelPassageTaskDraft, draftTaskFromPassage, type PassageTaskDraft } from '@/services/meetingActionsService';
+import { addTaskFromPassage, cancelPassageTaskDraft, draftTaskFromPassage, LOCAL_ONLY_DRAFT_BLOCKED, type PassageTaskDraft } from '@/services/meetingActionsService';
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -42,7 +42,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
   const contentRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const [request, setRequest] = useState<{ destination: string; attempt: number }>({ destination: '', attempt: 0 });
+  const [request, setRequest] = useState<{ destination: string; attempt: number; allowRemote: boolean }>({ destination: '', attempt: 0, allowRemote: false });
   const [draft, setDraft] = useState<DraftState | null>(null);
   const [manual, setManual] = useState(() => manualDraft(passage));
   const [saving, setSaving] = useState(false);
@@ -51,9 +51,14 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
   const mounted = useRef(false);
   const id = useId();
   const key = JSON.stringify([destinationKey, request.attempt]);
-  const needsPermission = configured && destination.kind !== 'local';
-  const mayDraft = configured && (!needsPermission || request.destination === destinationKey);
+  const looksLocal = destination.kind === 'local';
+  const allowRemote = request.destination === destinationKey && request.allowRemote;
+  const mayDraft = configured && (looksLocal || allowRemote);
   const current = mayDraft && draft?.key === key ? draft : null;
+  const draftError = current && 'error' in current ? current.error : null;
+  const needsPermission = configured && (!looksLocal || allowRemote || draftError === LOCAL_ONLY_DRAFT_BLOCKED);
+  // If Rust rejected a supposedly local endpoint, the React label is stale or unverified.
+  const permissionLabel = looksLocal ? 'configured provider' : destination.label;
   // Manual entry is available without authorizing a model or after a draft error.
   const task = current && 'task' in current ? current.task : !mayDraft || current ? manual : null;
   const ready = Boolean(task);
@@ -65,7 +70,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
 
   useEffect(() => {
     setRequest(previous => previous.destination && previous.destination !== destinationKey
-      ? { ...previous, destination: '' } : previous);
+      ? { ...previous, destination: '', allowRemote: false } : previous);
   }, [destinationKey]);
 
   useEffect(() => {
@@ -77,7 +82,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
       if (!active) return;
       try {
         pendingId = globalThis.crypto.randomUUID();
-        const task = await draftTaskFromPassage(meetingId, passage, provider, model, pendingId);
+        const task = await draftTaskFromPassage(meetingId, passage, provider, model, pendingId, allowRemote);
         if (active) setDraft({ key, task });
       } catch (error) {
         if (active) setDraft({ key, error: message(error) });
@@ -90,13 +95,13 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
       active = false;
       if (pendingId) void cancelPassageTaskDraft(pendingId).catch(() => {});
     };
-  }, [mayDraft, key, meetingId, model, passage, provider]);
+  }, [mayDraft, allowRemote, key, meetingId, model, passage, provider]);
 
-  function requestDraft() {
+  function requestDraft(allowRemote: boolean) {
     if (pendingSave.current) return;
     setSaveError('');
     cancelRef.current?.focus();
-    setRequest(previous => ({ destination: destinationKey, attempt: previous.attempt + 1 }));
+    setRequest(previous => ({ destination: destinationKey, attempt: previous.attempt + 1, allowRemote }));
   }
 
   useEffect(() => {
@@ -137,14 +142,16 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
       onCloseAutoFocus={event => { event.preventDefault(); onReturnFocus(); }}>
       <h3 id={`${id}-heading`} className="text-sm font-semibold">Mark as task</h3>
       {!configured && <p role="status" className="text-sm text-muted-foreground">Choose a summary model in Settings to draft tasks automatically, or enter the task yourself.</p>}
-      {needsPermission && <p className="text-sm text-muted-foreground">Drafting sends text from this passage to {destination.label}.</p>}
+      {needsPermission && (looksLocal
+        ? <p className="text-sm text-muted-foreground">Drafting with the saved provider may send this passage outside this PC. Check Summary settings if you expected a local model.</p>
+        : <p className="text-sm text-muted-foreground">Drafting sends text from this passage to {destination.label}.</p>)}
       {mayDraft && !current && <p role="status" className="text-sm text-muted-foreground">Reading the passage…</p>}
-      {needsPermission && !mayDraft && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={requestDraft}>
-        Draft with {destination.label}
+      {needsPermission && (!allowRemote || draftError) && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => requestDraft(true)}>
+        Draft with {permissionLabel}
       </Button>}
-      {current && 'error' in current && <>
-        <p role="alert" className="text-sm text-destructive">{current.error}</p>
-        <p className="text-sm text-muted-foreground">Retry, or enter the task yourself.</p>
+      {draftError && <>
+        <p role="alert" className="text-sm text-destructive">{draftError}</p>
+        {!needsPermission && <p className="text-sm text-muted-foreground">Retry, or enter the task yourself.</p>}
       </>}
       <form className="space-y-3" onSubmit={event => void submit(event)}>
         {task && <fieldset disabled={saving} className="space-y-3">
@@ -176,7 +183,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
         {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
         <div className="flex justify-end gap-2">
           <Button ref={cancelRef} type="button" size="sm" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-          {current && 'error' in current && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={requestDraft}>Retry</Button>}
+          {draftError && !needsPermission && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => requestDraft(false)}>Retry</Button>}
           {task && <Button type="submit" size="sm" disabled={saving || !task.title.trim()}>{saving ? 'Adding task…' : 'Add task'}</Button>}
         </div>
       </form>
