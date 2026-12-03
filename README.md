@@ -12,13 +12,12 @@ and compact floating recording controls. The OpenClaw integration is removed.
 See the [release notes](docs/releases/0.67.0.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
 
-**0.69.0-preview.1** follows a pre-production review of the whole app. It
-fixes confirmed recording, transcription and privacy problems and adds Trash,
-encrypted backups, subtitle export, launch at sign-in and opt-in speaker
-profiles. It is a prerelease for manual evaluation; the stable update stays on
-0.67.0. See the [preview notes](docs/releases/0.69.0-preview.1.md). Its
-installer filenames use numeric version `0.69.0`, as required by existing
-preview updaters.
+**0.70.0-preview.1** adds Antigravity (Gemini) as a summary provider on
+Windows, keeps a breath on your microphone from labelling a participant's
+sentence as yours, and redesigns the call detection prompt. It is a prerelease
+for manual evaluation; the stable update stays on 0.67.0. See the
+[preview notes](docs/releases/0.70.0-preview.1.md). Its installer filenames use
+numeric version `0.70.0`, as required by existing preview updaters.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),
