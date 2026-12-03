@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.70.0-preview.1
+
+- Antigravity (Gemini) summary and chat provider on Windows, through your own `agy` CLI and Google sign-in; each run is locked down and isolated from your Antigravity history.
+- Speaker attribution: a breath or short noise on your microphone no longer labels a participant's sentence as "Me".
+- Call detection prompt redesigned as a compact card; the prompt and floating recording controls use your interface font.
+- The sidebar's Next up card no longer overflows the sidebar. Release builds reuse the passing native tests of the same commit.
+- Windows GPU prerelease for manual evaluation. Stable updates remain on 0.67.0. Runtime/updater version: 0.70.0. See the [preview notes](docs/releases/0.70.0-preview.1.md).
+
 ## 0.69.0-preview.1
 
 - Recording: Stop reports when nothing was recording and saves during a stalled device reconnect; capture processing runs off the audio thread with one shared clock, drift correction without clicks and silence for gaps; crashes leave a short log report.
