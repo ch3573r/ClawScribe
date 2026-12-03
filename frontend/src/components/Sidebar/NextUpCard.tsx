@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
-import { CalendarClock } from "lucide-react";
+import { CalendarClock, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Meta } from "@/components/ui/settings-layout";
 import { UpcomingSeriesPreparation } from "@/components/MeetingDetails/SeriesPreparation";
@@ -40,16 +40,19 @@ export function NextUpCard() {
   const selected = next ? isSelected(next) : false;
   const duration = next ? eventDuration(next.event.start!, next.event.end) : null;
   return (
-    <section aria-label="Next up" className="mt-5 px-3">
+    <section aria-label="Next up" className="mt-5 min-w-0 px-3">
       <div className="mb-2 flex items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
         <span>Next up</span>
         <span className="min-w-0 truncate">{next?.label}</span>
       </div>
-      <div className="grid gap-1.5 rounded-lg border border-sidebar-border bg-background/60 p-3">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-1.5 rounded-lg border border-sidebar-border bg-background/60 p-3 [&_button]:h-auto [&_button]:min-h-8 [&_button]:whitespace-normal [&_button]:px-2 [&_button]:py-1.5 [&_button]:text-center [&_button]:text-xs">
         {next && timing && <>
-          <Meta className="flex items-center gap-1.5 text-primary">
-            <CalendarClock aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-            {timing.when}{timing.relative ? ` · ${timing.relative}` : ""}
+          <Meta className="flex min-w-0 items-start gap-1.5 whitespace-normal text-primary">
+            <CalendarClock aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />
+            <span className="flex min-w-0 flex-wrap gap-x-2">
+              <span>{timing.when}</span>
+              {timing.relative && <span className="text-muted-foreground">{timing.relative}</span>}
+            </span>
           </Meta>
           <div className="truncate text-sm font-semibold text-sidebar-foreground" title={next.event.subject || undefined}>
             {next.event.subject || "(No subject)"}
@@ -58,7 +61,7 @@ export function NextUpCard() {
             {duration ? `${duration} · ` : ""}Review attendance during or after recording
           </div>
           <Button type="button" size="sm" variant="outline" className="mt-1.5 w-full" disabled={selected} onClick={() => select(next)}>
-            {selected ? "Selected for next recording" : "Use for next recording"}
+            {selected ? <><Check aria-hidden="true" />Selected</> : "Use for next recording"}
           </Button>
           {series && <Button type="button" size="sm" variant="ghost" onClick={() => setBrief(series)}>Preparation brief</Button>}
           {recording.windows && supportsJoinRecording(next) && (
