@@ -489,13 +489,20 @@ test('a damaged remembered speed falls back to normal speed', () => {
 // ---------------------------------------------------------------------------
 // Transcript panel: find flow
 // ---------------------------------------------------------------------------
-function panel(initial = {}) {
+function panel(initial = {}, taskMarks = []) {
   const hooks = createHookHarness();
   const toasts = [];
+  const markCommands = [];
   const { TranscriptPanel } = loadTsModule('src/components/MeetingDetails/TranscriptPanel.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
     sonner: { toast: { error() {}, success: (label, options) => toasts.push({ label, options }) } },
     '@/components/VirtualizedTranscriptView': { VirtualizedTranscriptView: 'VirtualizedTranscriptView' },
+    '@/components/TaskMarkBadge': { TaskMarkBadge: 'TaskMarkBadge' },
+    '@tauri-apps/api/core': { invoke: async (command, args) => {
+      markCommands.push([command, { ...args }]);
+      if (command === 'list_meeting_task_marks') return taskMarks;
+      assert.equal(command, 'remove_meeting_task_mark');
+    } },
     './TranscriptButtonGroup': { TranscriptButtonGroup: 'TranscriptButtonGroup' },
     './MeetingBookmarks': { MeetingBookmarks: 'MeetingBookmarks' },
     './PassageTaskPopover': { PassageTaskPopover: 'PassageTaskPopover' },
@@ -515,7 +522,7 @@ function panel(initial = {}) {
   const render = () => expand(hooks.render(() => TranscriptPanel(props)));
   const find = nodes => nodes.find(node => node.type === 'TranscriptFind');
   const view = nodes => nodes.find(node => node.type === 'VirtualizedTranscriptView').props;
-  return { rows, reveals, toasts, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
+  return { rows, reveals, toasts, markCommands, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
 }
 
 test('saved transcripts pass a selection to the task popover and offer to open the saved action', () => {
@@ -539,6 +546,30 @@ test('saved transcripts pass a selection to the task popover and offer to open t
     assert.ok(!ui.render().some(node => node.type === 'PassageTaskPopover'));
     ui.set({ isRecording: true });
     assert.equal(ui.view(ui.render()).onMarkTask, undefined);
+  } finally { ui.hooks.unmount(); }
+});
+
+test('saved task marks match overlapping rows and remain removable without a loaded row', async () => {
+  const mark = { id: 'range', start_seconds: 10, end_seconds: 20 };
+  const outside = { id: 'outside', start_seconds: 999, end_seconds: null };
+  const ui = panel({ timelineComplete: true }, [mark, outside]);
+  try {
+    ui.render(); await flush();
+    const props = ui.view(ui.render());
+    assert.deepEqual([...props.taskMarksBySegment.keys()], ['row-1']);
+    assert.equal(props.taskMarksBySegment.get('row-1')[0], mark);
+    const badge = expand(props.beforeTranscript).find(node => node.type === 'TaskMarkBadge');
+    assert.equal(badge.props.mark, outside);
+    await props.onRemoveTaskMark('range');
+    await badge.props.onRemove('outside');
+    const updated = ui.view(ui.render());
+    assert.equal(updated.taskMarksBySegment.size, 0);
+    assert.equal(updated.beforeTranscript, undefined);
+    assert.deepEqual(ui.markCommands, [
+      ['list_meeting_task_marks', { meetingId: 'meeting-1' }],
+      ['remove_meeting_task_mark', { meetingId: 'meeting-1', markId: 'range' }],
+      ['remove_meeting_task_mark', { meetingId: 'meeting-1', markId: 'outside' }],
+    ]);
   } finally { ui.hooks.unmount(); }
 });
 

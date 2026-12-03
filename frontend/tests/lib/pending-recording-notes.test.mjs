@@ -9,6 +9,7 @@ const recording = {
   first_note: 'Review the plan',
   note_count: 2,
   live_answer_count: 1,
+  task_mark_count: 3,
   include_in_summary: true,
 };
 
@@ -65,12 +66,13 @@ test('deleting pending notes sends only the reviewed identity and refreshes on s
   const ui = setup();
   try {
     await ui.open();
+    assert.ok(ui.find(node => node.type === 'p' && Array.isArray(node.props.children) && node.props.children.join('') === '3 task marks'));
     ui.button('Review removal').props.onClick();
-    await ui.button('Delete notes and preference').props.onClick();
+    await ui.button('Delete pending notes').props.onClick();
     ui.find(node => node.type === 'Dialog');
     await flush();
     const request = ui.calls.find(([command]) => command === 'delete_pending_recording_notes');
-    assert.deepEqual({ ...request[1] }, { recordingId: recording.recording_id, noteCount: 2, liveAnswerCount: 1, includeInSummary: true });
+    assert.deepEqual({ ...request[1] }, { recordingId: recording.recording_id, noteCount: 2, liveAnswerCount: 1, taskMarkCount: 3, includeInSummary: true });
     assert.equal(ui.button('Review removal'), undefined);
     assert.ok(ui.find(node => node.props?.children === 'No pending recording notes.'));
   } finally {
@@ -82,8 +84,9 @@ test('a refused deletion keeps the confirmed review visible and explains the ref
   const ui = setup(true);
   try {
     await ui.open();
+    assert.ok(ui.find(node => node.type === 'p' && Array.isArray(node.props.children) && node.props.children.join('') === '3 task marks'));
     ui.button('Review removal').props.onClick();
-    await ui.button('Delete notes and preference').props.onClick();
+    await ui.button('Delete pending notes').props.onClick();
     assert.equal(ui.find(node => node.props?.role === 'alert').props.children, 'This recording has already been saved.');
     assert.ok(ui.button('Cancel'));
   } finally {

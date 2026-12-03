@@ -36,12 +36,16 @@ pub struct Bookmark {
     label: String,
 }
 
-fn clean_label(value: &str, max: usize) -> Result<String, String> {
+fn normalize_label(value: &str) -> String {
     let stripped: String = value
         .chars()
         .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
         .collect();
-    let clean = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_label(value: &str, max: usize) -> Result<String, String> {
+    let clean = normalize_label(value);
     if clean.is_empty() || clean.chars().count() > max {
         return Err(format!("Enter between 1 and {max} characters."));
     }
@@ -404,10 +408,84 @@ pub(crate) async fn append_meeting_summary_context(
     })
 }
 
-const MAX_LIVE_TASK_MARKS: i64 = 200;
+pub(crate) const MAX_LIVE_TASK_MARKS: i64 = 100;
 const MAX_TASK_MARK_CHARS: usize = 2000;
 const SAVE_TASK_MARK_ERROR: &str = "Could not mark this passage as a task.";
-const REMOVE_TASK_MARK_ERROR: &str = "Could not undo the task mark.";
+const REMOVE_TASK_MARK_ERROR: &str = "Could not remove the task mark.";
+const TASK_MARK_MISSING: &str = "This task mark no longer exists.";
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub(crate) struct TaskMark {
+    id: String,
+    start_seconds: f64,
+    end_seconds: Option<f64>,
+}
+
+fn capped_task_mark_text(text: &str) -> Result<String, String> {
+    let mut text = normalize_label(text);
+    if text.is_empty() {
+        return Err("Select a passage with transcript text.".into());
+    }
+    if let Some((end, next)) = text.char_indices().nth(MAX_TASK_MARK_CHARS) {
+        let prefix = &text[..end];
+        let end = if next == ' ' || prefix.ends_with(' ') {
+            prefix.trim_end().len()
+        } else {
+            prefix.rfind(' ').unwrap_or(end)
+        };
+        text.truncate(end);
+    }
+    Ok(text)
+}
+
+async fn read_meeting_task_marks(
+    pool: &SqlitePool,
+    meeting_id: &str,
+) -> Result<Vec<TaskMark>, String> {
+    sqlx::query_as(
+        "SELECT id, start_seconds, end_seconds FROM meeting_task_marks
+        WHERE meeting_id = (SELECT id FROM active_meetings WHERE id = ?)
+        ORDER BY start_seconds, created_at, id",
+    )
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| "Could not load task marks.".into())
+}
+
+#[tauri::command]
+pub(crate) async fn list_meeting_task_marks(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<Vec<TaskMark>, String> {
+    read_meeting_task_marks(state.db_manager.pool(), &meeting_id).await
+}
+
+async fn remove_saved_task_mark(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    mark_id: &str,
+) -> Result<(), String> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| REMOVE_TASK_MARK_ERROR)?;
+    let result = sqlx::query("DELETE FROM meeting_task_marks WHERE id = ? AND meeting_id = (SELECT id FROM active_meetings WHERE id = ?)")
+        .bind(mark_id).bind(meeting_id).execute(&mut *tx).await.map_err(|_| REMOVE_TASK_MARK_ERROR)?;
+    if result.rows_affected() == 0 {
+        return Err(TASK_MARK_MISSING.into());
+    }
+    tx.commit().await.map_err(|_| REMOVE_TASK_MARK_ERROR.into())
+}
+
+#[tauri::command]
+pub(crate) async fn remove_meeting_task_mark(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    mark_id: uuid::Uuid,
+) -> Result<(), String> {
+    remove_saved_task_mark(state.db_manager.pool(), &meeting_id, &mark_id.to_string()).await
+}
 
 fn validate_task_mark_times(start: f64, end: Option<f64>) -> Result<(), String> {
     if !(0.0..=604800.0).contains(&start)
@@ -424,8 +502,8 @@ async fn insert_pending_task_mark(
     text: &str,
     start: f64,
     end: Option<f64>,
-) -> Result<String, String> {
-    let text = clean_label(text, MAX_TASK_MARK_CHARS)?;
+) -> Result<TaskMark, String> {
+    let text = capped_task_mark_text(text)?;
     validate_task_mark_times(start, end)?;
     let id = uuid::Uuid::new_v4().to_string();
     // Count and insert in the same statement, so rapid clicks cannot bypass the cap.
@@ -444,9 +522,15 @@ async fn insert_pending_task_mark(
     .await
     .map_err(|_| SAVE_TASK_MARK_ERROR)?;
     if inserted.rows_affected() == 0 {
-        return Err("A recording can have at most 200 task marks.".into());
+        return Err(format!(
+            "A recording can have at most {MAX_LIVE_TASK_MARKS} task marks."
+        ));
     }
-    Ok(id)
+    Ok(TaskMark {
+        id,
+        start_seconds: start,
+        end_seconds: end,
+    })
 }
 
 #[tauri::command]
@@ -456,7 +540,7 @@ pub(crate) async fn add_live_task_mark<R: Runtime>(
     text: String,
     start_seconds: Option<f64>,
     end_seconds: Option<f64>,
-) -> Result<String, String> {
+) -> Result<TaskMark, String> {
     let mut tx = begin_recording_bookmark_write(&app).await?;
     let (recording_id, _, position) =
         crate::audio::recording_commands::bookmark_position(&session_id)?;
@@ -476,12 +560,16 @@ async fn remove_pending_task_mark(
     connection: &mut sqlx::SqliteConnection,
     recording_id: &str,
     id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM meeting_task_marks WHERE id = ? AND recording_id = ?")
+) -> Result<(), String> {
+    let result = sqlx::query("DELETE FROM meeting_task_marks WHERE id = ? AND recording_id = ?")
         .bind(id)
         .bind(recording_id)
         .execute(connection)
-        .await?;
+        .await
+        .map_err(|_| REMOVE_TASK_MARK_ERROR)?;
+    if result.rows_affected() == 0 {
+        return Err(TASK_MARK_MISSING.into());
+    }
     Ok(())
 }
 
@@ -493,9 +581,7 @@ pub(crate) async fn remove_live_task_mark<R: Runtime>(
 ) -> Result<(), String> {
     let mut tx = begin_recording_bookmark_write(&app).await?;
     let (recording_id, _, _) = crate::audio::recording_commands::bookmark_position(&session_id)?;
-    remove_pending_task_mark(&mut tx, &recording_id, &id.to_string())
-        .await
-        .map_err(|_| REMOVE_TASK_MARK_ERROR)?;
+    remove_pending_task_mark(&mut tx, &recording_id, &id.to_string()).await?;
     tx.commit().await.map_err(|_| REMOVE_TASK_MARK_ERROR.into())
 }
 
@@ -505,10 +591,6 @@ pub(crate) async fn discard_recording_drafts(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     remove_pending_bookmarks(&mut tx, recording_id).await?;
-    sqlx::query("DELETE FROM meeting_task_marks WHERE recording_id = ?")
-        .bind(recording_id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query("DELETE FROM recording_calendar_drafts WHERE recording_id = ?")
         .bind(recording_id)
         .execute(&mut *tx)
@@ -533,13 +615,11 @@ mod live_task_mark_tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        for invalid in ["\u{0}\t\u{1f}".into(), "é".repeat(2001)] {
-            assert!(
-                insert_pending_task_mark(&mut tx, "one", &invalid, 0.0, None)
-                    .await
-                    .is_err()
-            );
-        }
+        assert!(
+            insert_pending_task_mark(&mut tx, "one", "\u{0}\t\u{1f}", 0.0, None)
+                .await
+                .is_err()
+        );
         for (start, end) in [
             (-1.0, None),
             (604801.0, None),
@@ -568,13 +648,13 @@ mod live_task_mark_tests {
         let saved: (String, f64, f64) = sqlx::query_as(
             "SELECT text, start_seconds, end_seconds FROM meeting_task_marks WHERE id = ?",
         )
-        .bind(&id)
+        .bind(&id.id)
         .fetch_one(&mut *tx)
         .await
         .unwrap();
         assert_eq!(saved, ("Make the change today".into(), 0.0, 1.2));
         sqlx::query(
-            "WITH RECURSIVE marks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM marks WHERE n < 199)
+            "WITH RECURSIVE marks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM marks WHERE n < 99)
                       INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text)
                       SELECT 'mark-' || n, 'one', n, 'A task' FROM marks",
         )
@@ -585,23 +665,113 @@ mod live_task_mark_tests {
             insert_pending_task_mark(&mut tx, "one", "One too many", 0.0, None)
                 .await
                 .unwrap_err(),
-            "A recording can have at most 200 task marks."
+            "A recording can have at most 100 task marks."
         );
-        let longest = "é".repeat(2000);
-        insert_pending_task_mark(&mut tx, "two", &longest, 604800.0, Some(604800.0))
+        let longest = "é".repeat(1998);
+        let too_long = format!("{longest} long");
+        let bounded = insert_pending_task_mark(&mut tx, "two", &too_long, 604800.0, Some(604800.0))
             .await
             .unwrap();
-        remove_pending_task_mark(&mut tx, "two", &id).await.unwrap();
+        let text: String = sqlx::query_scalar("SELECT text FROM meeting_task_marks WHERE id = ?")
+            .bind(&bounded.id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(text, longest);
+        assert_eq!(
+            capped_task_mark_text(&"🙂".repeat(2001))
+                .unwrap()
+                .chars()
+                .count(),
+            2000
+        );
+        assert_eq!(
+            remove_pending_task_mark(&mut tx, "two", &id.id)
+                .await
+                .unwrap_err(),
+            TASK_MARK_MISSING
+        );
         assert!(
             insert_pending_task_mark(&mut tx, "one", "Still full", 0.0, None)
                 .await
                 .is_err()
         );
-        remove_pending_task_mark(&mut tx, "one", &id).await.unwrap();
+        remove_pending_task_mark(&mut tx, "one", &id.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            remove_pending_task_mark(&mut tx, "one", &id.id)
+                .await
+                .unwrap_err(),
+            TASK_MARK_MISSING
+        );
         insert_pending_task_mark(&mut tx, "one", "Space after undo", 0.0, None)
             .await
             .unwrap();
         tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_task_marks_are_scoped_to_the_active_meeting_and_removal_is_not_a_noop() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES
+               ('other', 'Other meeting', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+             INSERT INTO meeting_task_marks (id, meeting_id, start_seconds, end_seconds, text) VALUES
+               ('later', 'review-test', 11, NULL, 'A task'), ('early', 'review-test', 2, 3, 'Another task'),
+               ('other-mark', 'other', 2, 3, 'Other meeting text');
+             INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text)
+             VALUES ('pending', 'other-recording', 2, 'Pending text');",
+        ).execute(&pool).await.unwrap();
+        let marks = read_meeting_task_marks(&pool, "review-test").await.unwrap();
+        assert_eq!(
+            marks
+                .iter()
+                .map(|mark| mark.id.as_str())
+                .collect::<Vec<_>>(),
+            ["early", "later"]
+        );
+        assert_eq!(
+            (marks[0].start_seconds, marks[0].end_seconds),
+            (2.0, Some(3.0))
+        );
+        for id in ["other-mark", "pending", "missing"] {
+            assert_eq!(
+                remove_saved_task_mark(&pool, "review-test", id)
+                    .await
+                    .unwrap_err(),
+                TASK_MARK_MISSING
+            );
+        }
+        assert!(
+            MeetingsRepository::move_to_trash(&pool, "review-test", false)
+                .await
+                .unwrap()
+        );
+        assert!(read_meeting_task_marks(&pool, "review-test")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            remove_saved_task_mark(&pool, "review-test", "early")
+                .await
+                .unwrap_err(),
+            TASK_MARK_MISSING
+        );
+        assert!(MeetingsRepository::restore_from_trash(&pool, "review-test")
+            .await
+            .unwrap());
+        remove_saved_task_mark(&pool, "review-test", "early")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_meeting_task_marks(&pool, "review-test").await.unwrap()[0].id,
+            "later"
+        );
+        assert_eq!(
+            read_meeting_task_marks(&pool, "other").await.unwrap()[0].id,
+            "other-mark"
+        );
     }
 
     #[tokio::test]
@@ -662,6 +832,10 @@ async fn remove_pending_bookmarks(
         .execute(&mut *connection)
         .await?;
     sqlx::query("DELETE FROM recording_summary_bookmarks WHERE recording_id = ?")
+        .bind(recording_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM meeting_task_marks WHERE recording_id = ?")
         .bind(recording_id)
         .execute(connection)
         .await?;

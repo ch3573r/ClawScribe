@@ -23,6 +23,8 @@ function panel(overrides = {}) {
   const { TranscriptPanel } = loadTsModule(component('MeetingDetails/TranscriptPanel'), {
     react: hooks.react,
     '@/components/VirtualizedTranscriptView': stubs(['VirtualizedTranscriptView']),
+    '@/components/TaskMarkBadge': stubs(['TaskMarkBadge']),
+    '@/services/meetingActionsService': { listMeetingTaskMarks: async () => [] },
     './TranscriptButtonGroup': stubs(['TranscriptButtonGroup']),
     './MeetingBookmarks': stubs(['MeetingBookmarks']),
     './PassageTaskPopover': stubs(['PassageTaskPopover']),

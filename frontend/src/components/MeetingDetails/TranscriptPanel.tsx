@@ -11,7 +11,9 @@ import { TranscriptFind } from './TranscriptFind';
 import { TranscriptCorrections } from './TranscriptCorrections';
 import { MeetingBookmarks } from './MeetingBookmarks';
 import { PassageTaskPopover } from './PassageTaskPopover';
-import type { TranscriptPassage } from '@/lib/transcript-passage';
+import { taskMarkError, taskMarkOverlaps, type TaskMark, type TranscriptPassage } from '@/lib/transcript-passage';
+import { listMeetingTaskMarks, removeMeetingTaskMark } from '@/services/meetingActionsService';
+import { TaskMarkBadge } from '@/components/TaskMarkBadge';
 import { Button } from '@/components/ui/button';
 import type { PlayerBindings } from '@/lib/player-bindings';
 import type { TranscriptTextPatch } from '@/lib/meetingTranscripts';
@@ -182,6 +184,46 @@ export function TranscriptPanel({
     const hydrated = new Map(convertedSegments.map(row => [row.id, row]));
     return completeTimeline.map(row => hydrated.get(row.id) ?? row);
   }, [completeTimeline, convertedSegments]);
+  const [marks, setMarks] = useState<{ meetingId: string; entries: TaskMark[]; error?: boolean } | null>(null);
+  const [marksRevision, refreshMarks] = useState(0);
+  const markMeeting = !isRecording ? meetingId : undefined;
+  useEffect(() => {
+    if (!markMeeting) return;
+    let active = true;
+    void listMeetingTaskMarks(markMeeting).then(entries => {
+      if (active) setMarks({ meetingId: markMeeting, entries });
+    }).catch(() => {
+      if (active) setMarks({ meetingId: markMeeting, entries: [], error: true });
+    });
+    return () => { active = false; };
+  }, [markMeeting, marksRevision]);
+  const visibleMarks = marks?.meetingId === markMeeting ? marks : null;
+  const { taskMarksBySegment, unmatchedMarks } = useMemo(() => {
+    const taskMarksBySegment = new Map<string, TaskMark[]>();
+    const matched = new Set<string>();
+    for (const row of displayedSegments) {
+      const overlapping = visibleMarks?.entries.filter(mark => taskMarkOverlaps(mark, row));
+      if (overlapping?.length) {
+        taskMarksBySegment.set(row.id, overlapping);
+        overlapping.forEach(mark => matched.add(mark.id));
+      }
+    }
+    return { taskMarksBySegment, unmatchedMarks: visibleMarks?.entries.filter(mark => !matched.has(mark.id)) ?? [] };
+  }, [displayedSegments, visibleMarks]);
+  const removingMarks = useRef(new Set<string>());
+  const removeTaskMark = useCallback(async (id: string) => {
+    if (!markMeeting || removingMarks.current.has(id)) return;
+    removingMarks.current.add(id);
+    try {
+      await removeMeetingTaskMark(markMeeting, id);
+      setMarks(previous => previous?.meetingId === markMeeting
+        ? { ...previous, entries: previous.entries.filter(mark => mark.id !== id) } : previous);
+    } catch (error) {
+      toast.error(taskMarkError(error, 'Could not remove the task mark'));
+    } finally {
+      removingMarks.current.delete(id);
+    }
+  }, [markMeeting]);
   const editSegment = useCallback((id: string) => {
     const segment = displayedSegments.find(row => row.id === id);
     if (segment) setEditing(segment);
@@ -308,6 +350,21 @@ export function TranscriptPanel({
           onEditSegment={meetingId && !isRecording ? editSegment : undefined}
           onBookmarkSegment={meetingId && !isRecording ? bookmarkSegment : undefined}
           onMarkTask={meetingId && !isRecording ? markTask : undefined}
+          onRemoveTaskMark={markMeeting ? removeTaskMark : undefined}
+          taskMarksBySegment={taskMarksBySegment}
+          beforeTranscript={visibleMarks?.error ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+              Could not load task marks.
+              <Button type="button" variant="outline" size="sm" onClick={() => refreshMarks(value => value + 1)}>Try again</Button>
+            </div>
+          ) : unmatchedMarks.length > 0 ? (
+            <div className="space-y-1 pb-2">
+              <p className="text-xs text-muted-foreground">Task marks without a loaded row</p>
+              <div className="flex flex-wrap gap-1">
+                {unmatchedMarks.map(mark => <TaskMarkBadge key={mark.id} mark={mark} onRemove={removeTaskMark} />)}
+              </div>
+            </div>
+          ) : undefined}
           segments={displayedSegments}
           emptyState={emptyState}
           isRecording={isRecording}

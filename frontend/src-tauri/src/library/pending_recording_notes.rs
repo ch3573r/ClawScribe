@@ -13,6 +13,7 @@ struct PendingNotes {
     first_note: Option<String>,
     note_count: i64,
     live_answer_count: i64,
+    task_mark_count: i64,
     include_in_summary: bool,
 }
 
@@ -29,6 +30,7 @@ async fn list(pool: &SqlitePool, page: u32) -> Result<PendingNotesPage, sqlx::Er
             WHERE meeting_id IS NULL AND recording_id IS NOT NULL
             UNION SELECT recording_id FROM recording_summary_bookmarks
             UNION SELECT recording_id FROM saved_live_answers WHERE meeting_id IS NULL
+            UNION SELECT recording_id FROM meeting_task_marks WHERE recording_id IS NOT NULL
          )
          SELECT p.recording_id,
             NULLIF(substr(b.folder_path, -1024), '') AS folder_name,
@@ -37,6 +39,8 @@ async fn list(pool: &SqlitePool, page: u32) -> Result<PendingNotesPage, sqlx::Er
              WHERE recording_id = p.recording_id AND meeting_id IS NULL) AS note_count,
             (SELECT COUNT(*) FROM saved_live_answers
              WHERE recording_id = p.recording_id AND meeting_id IS NULL) AS live_answer_count,
+            (SELECT COUNT(*) FROM meeting_task_marks
+             WHERE recording_id = p.recording_id) AS task_mark_count,
             EXISTS(SELECT 1 FROM recording_summary_bookmarks
                    WHERE recording_id = p.recording_id) AS include_in_summary
          FROM pending p
@@ -84,6 +88,7 @@ pub async fn delete_pending_recording_notes(
     recording_id: String,
     note_count: i64,
     live_answer_count: Option<i64>,
+    task_mark_count: Option<i64>,
     include_in_summary: bool,
 ) -> Result<(), String> {
     let _job = crate::audio::inference::claim_job()
@@ -96,6 +101,7 @@ pub async fn delete_pending_recording_notes(
         &recording_id,
         note_count,
         live_answer_count.unwrap_or_default(),
+        task_mark_count.unwrap_or_default(),
         include_in_summary,
     )
     .await
@@ -106,6 +112,7 @@ async fn delete_reviewed(
     recording_id: &str,
     reviewed_count: i64,
     reviewed_answer_count: i64,
+    reviewed_mark_count: i64,
     reviewed_consent: bool,
 ) -> Result<(), String> {
     let valid = recording_id.strip_prefix("meeting-").is_some_and(|text| {
@@ -121,15 +128,13 @@ async fn delete_reviewed(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| STORAGE_ERROR)?;
-    let (saved, count, answer_count, consent): (bool, i64, i64, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM meetings WHERE id = ?),
-                (SELECT COUNT(*) FROM meeting_bookmarks WHERE meeting_id IS NULL AND recording_id = ?),
-                (SELECT COUNT(*) FROM saved_live_answers WHERE meeting_id IS NULL AND recording_id = ?),
-                EXISTS(SELECT 1 FROM recording_summary_bookmarks WHERE recording_id = ?)",
+    let (saved, count, answer_count, mark_count, consent): (bool, i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM meetings WHERE id = ?1),
+                (SELECT COUNT(*) FROM meeting_bookmarks WHERE meeting_id IS NULL AND recording_id = ?1),
+                (SELECT COUNT(*) FROM saved_live_answers WHERE meeting_id IS NULL AND recording_id = ?1),
+                (SELECT COUNT(*) FROM meeting_task_marks WHERE recording_id = ?1),
+                EXISTS(SELECT 1 FROM recording_summary_bookmarks WHERE recording_id = ?1)",
     )
-    .bind(recording_id)
-    .bind(recording_id)
-    .bind(recording_id)
     .bind(recording_id)
     .fetch_one(&mut *tx)
     .await
@@ -137,9 +142,10 @@ async fn delete_reviewed(
     if saved {
         return Err("This recording has already been saved.".into());
     }
-    if (count == 0 && answer_count == 0 && !consent)
+    if (count == 0 && answer_count == 0 && mark_count == 0 && !consent)
         || count != reviewed_count
         || answer_count != reviewed_answer_count
+        || mark_count != reviewed_mark_count
         || consent != reviewed_consent
     {
         return Err(STALE.into());
@@ -162,6 +168,35 @@ mod tests {
     const REMOVE: &str = "meeting-1799fc19-f74b-45da-8a87-dc48704444be";
     const RECOVER: &str = "meeting-75d0a116-a841-47a1-846c-21ef77046114";
     const CONSENT_ONLY: &str = "meeting-439568a4-2125-42a7-9c8d-815bfa81142e";
+    const MARKS_ONLY: &str = "meeting-c3188d38-ef0d-405b-b5fc-db3b990b037e";
+
+    #[tokio::test]
+    async fn marks_only_recordings_can_be_reviewed_and_deleted_with_a_matching_count() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('pending-mark', ?, 4, 'Send the plan')")
+            .bind(MARKS_ONLY).execute(&pool).await.unwrap();
+        let entries = list(&pool, 0).await.unwrap().entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].recording_id, MARKS_ONLY);
+        assert_eq!(entries[0].task_mark_count, 1);
+        assert_eq!(entries[0].note_count, 0);
+        assert_eq!(
+            delete_reviewed(&pool, MARKS_ONLY, 0, 0, 0, false)
+                .await
+                .unwrap_err(),
+            STALE
+        );
+        assert_eq!(list(&pool, 0).await.unwrap().entries.len(), 1);
+        delete_reviewed(&pool, MARKS_ONLY, 0, 0, 1, false)
+            .await
+            .unwrap();
+        assert!(list(&pool, 0).await.unwrap().entries.is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM meeting_task_marks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[tokio::test]
     async fn only_the_reviewed_pending_session_is_removed_and_other_notes_follow_recovery() {
@@ -204,9 +239,11 @@ mod tests {
             .iter()
             .any(|row| row.recording_id == CONSENT_ONLY && row.note_count == 0));
 
-        assert!(delete_reviewed(&pool, "invalid", 1, 0, true).await.is_err());
+        assert!(delete_reviewed(&pool, "invalid", 1, 0, 0, true)
+            .await
+            .is_err());
         assert_eq!(
-            delete_reviewed(&pool, REMOVE, 2, 0, true)
+            delete_reviewed(&pool, REMOVE, 2, 0, 0, true)
                 .await
                 .unwrap_err(),
             STALE
@@ -219,7 +256,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            delete_reviewed(&pool, REMOVE, 1, 0, true)
+            delete_reviewed(&pool, REMOVE, 1, 0, 0, true)
                 .await
                 .unwrap_err(),
             STORAGE_ERROR
@@ -230,8 +267,8 @@ mod tests {
             .await
             .unwrap();
 
-        delete_reviewed(&pool, REMOVE, 1, 0, true).await.unwrap();
-        delete_reviewed(&pool, CONSENT_ONLY, 0, 0, true)
+        delete_reviewed(&pool, REMOVE, 1, 0, 0, true).await.unwrap();
+        delete_reviewed(&pool, CONSENT_ONLY, 0, 0, 0, true)
             .await
             .unwrap();
         let entries = list(&pool, 0).await.unwrap().entries;
@@ -247,7 +284,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            delete_reviewed(&pool, RECOVER, 1, 0, true)
+            delete_reviewed(&pool, RECOVER, 1, 0, 0, true)
                 .await
                 .unwrap_err(),
             "This recording has already been saved."

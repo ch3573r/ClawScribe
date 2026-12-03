@@ -11,7 +11,8 @@ import { Button } from "./ui/button";
 import { SpeakerLabelPopover, SpeakerDot } from "./MeetingDetails/SpeakerLabelPopover";
 import { buildSpeakerCatalog, getSpeakerColor, speakerLabel, type SpeakerDetails } from "@/lib/speaker-labels";
 import { BookmarkPlus, ListTodo, Pencil } from "lucide-react";
-import { selectedTranscriptPassage, type TranscriptPassage } from "@/lib/transcript-passage";
+import { selectedTranscriptPassage, type TaskMark, type TranscriptPassage } from "@/lib/transcript-passage";
+import { TaskMarkBadge } from "./TaskMarkBadge";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
@@ -31,6 +32,8 @@ export interface VirtualizedTranscriptViewProps {
     onBookmarkSegment?: (seconds: number, anchor: HTMLButtonElement) => void;
     onMarkTask?: MarkTask;
     markTaskBusy?: boolean;
+    taskMarksBySegment?: ReadonlyMap<string, readonly TaskMark[]>;
+    onRemoveTaskMark?: (id: string) => void;
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     /** Saved-meeting empty state; recording keeps its live status. */
@@ -108,6 +111,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onSpeakerChange,
     onApplySpeakerToMatching,
     speakerCatalog,
+    speakerColor,
     sourceAttributionEnabled,
     attendeeNames,
     isSpeakerHighlighted,
@@ -119,6 +123,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     markTaskBusy,
     markTaskOpensDialog,
     taskUsesSelection,
+    taskMarks,
+    onRemoveTaskMark,
     originalText,
     highlight,
     isFindCurrent = false,
@@ -131,6 +137,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     markTaskBusy?: boolean;
     markTaskOpensDialog?: boolean;
     taskUsesSelection?: boolean;
+    taskMarks?: readonly TaskMark[];
+    onRemoveTaskMark?: (id: string) => void;
     originalText?: string | null;
     id: string;
     timestamp: number;
@@ -142,7 +150,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence: boolean;
     onSpeakerChange?: (segmentId: string, speaker: string | null) => Promise<void> | void;
     onApplySpeakerToMatching?: (fromSpeaker: string | null | undefined, speaker: string | null) => Promise<number> | number | void;
-    speakerCatalog: readonly SpeakerDetails[];
+    speakerCatalog?: readonly SpeakerDetails[];
+    speakerColor: string;
     sourceAttributionEnabled: boolean;
     attendeeNames?: readonly string[];
     isSpeakerHighlighted: boolean;
@@ -162,6 +171,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const canSeek = Boolean(onSeekToTime && hasTimestamp);
     const canBookmark = Boolean(onBookmark && hasTimestamp);
     const canMarkTask = Boolean(onMarkTask && !isStreaming && text.trim());
+    const markTaskDisabled = markTaskBusy || (!markTaskOpensDialog && Boolean(taskMarks?.length));
     const markTaskLabel = taskUsesSelection ? 'Mark selected text as task' : 'Mark as task';
 
     const seekToSegment = () => {
@@ -197,13 +207,13 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipContent>
                 </Tooltip>
                 <div className="min-w-0 flex-1">
-                    {showSpeakerLabels && onSpeakerChange ? (
+                    {showSpeakerLabels && onSpeakerChange && speakerCatalog ? (
                         <SpeakerLabelPopover segmentId={id} timestamp={formatRecordingTime(timestamp).slice(1, -1)}
                             speaker={speaker} catalog={speakerCatalog} sourceAttributionEnabled={sourceAttributionEnabled} attendeeNames={attendeeNames}
                             onSpeakerChange={onSpeakerChange} onRename={onApplySpeakerToMatching} />
                     ) : showSpeakerLabels && currentSpeaker && (
                         <span className="mb-0.5 inline-flex items-center gap-1.5 rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-foreground">
-                            <SpeakerDot color={getSpeakerColor(speakerCatalog, currentSpeaker)} />{currentSpeaker}
+                            <SpeakerDot color={speakerColor} />{currentSpeaker}
                         </span>
                     )}
                     {isStreaming ? (
@@ -213,6 +223,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     ) : (
                         <p data-passage-text={canMarkTask || undefined} className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
                     )}
+                    {Boolean(taskMarks?.length) && <div className="mt-1 flex flex-wrap gap-1">
+                        {taskMarks?.map(mark => <TaskMarkBadge key={mark.id} mark={mark} onRemove={onRemoveTaskMark} />)}
+                    </div>}
                 </div>
                 {(onEdit || canBookmark || canMarkTask) && <div className="flex shrink-0 items-center gap-1">
                     {onEdit && originalText != null && originalText !== text && <span className="text-xs text-primary">Edited</span>}
@@ -224,12 +237,14 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipTrigger><TooltipContent>Edit segment</TooltipContent></Tooltip>}
                     {canMarkTask && <Tooltip><TooltipTrigger asChild>
                       <Button variant="ghost" size="icon" type="button" aria-label={markTaskLabel}
-                        aria-haspopup={markTaskOpensDialog ? 'dialog' : undefined} disabled={markTaskBusy}
-                        className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100"
+                        aria-haspopup={markTaskOpensDialog ? 'dialog' : undefined} aria-disabled={markTaskDisabled}
+                        className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100 aria-disabled:text-muted-foreground"
                         onMouseDown={event => {
                             // Preserve the transcript selection until the click handler reads it.
                             if (event.button === 0) event.preventDefault();
-                        }} onClick={event => onMarkTask?.(id, event.currentTarget)}><ListTodo className="h-3.5 w-3.5" aria-hidden /></Button>
+                        }} onClick={event => {
+                            if (!markTaskDisabled) onMarkTask?.(id, event.currentTarget);
+                        }}><ListTodo className="h-3.5 w-3.5" aria-hidden /></Button>
                     </TooltipTrigger><TooltipContent>{markTaskLabel}</TooltipContent></Tooltip>}
                 </div>}
             </div>
@@ -242,6 +257,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onBookmarkSegment,
     onMarkTask,
     markTaskBusy,
+    taskMarksBySegment,
+    onRemoveTaskMark,
     speakerSegments,
     sourceAttributionEnabled = false,
     attendeeNames,
@@ -574,6 +591,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         markTaskBusy={markTaskBusy}
                                         markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
+                                        taskMarks={taskMarksBySegment?.get(segment.id)}
+                                        onRemoveTaskMark={onRemoveTaskMark}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
@@ -581,7 +600,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}
-                                        speakerCatalog={speakerCatalog}
+                                        speakerCatalog={showSpeakerLabels && onSpeakerChange ? speakerCatalog : undefined}
+                                        speakerColor={getSpeakerColor(speakerCatalog, segment.speaker)}
                                         sourceAttributionEnabled={sourceAttributionEnabled}
                                         attendeeNames={attendeeNames}
                                         isSpeakerHighlighted={highlightedSpeaker !== undefined && speakerLabel(segment.speaker) === highlightedSpeaker}
@@ -651,6 +671,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         markTaskBusy={markTaskBusy}
                                         markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
+                                        taskMarks={taskMarksBySegment?.get(segment.id)}
+                                        onRemoveTaskMark={onRemoveTaskMark}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
@@ -658,7 +680,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}
-                                        speakerCatalog={speakerCatalog}
+                                        speakerCatalog={showSpeakerLabels && onSpeakerChange ? speakerCatalog : undefined}
+                                        speakerColor={getSpeakerColor(speakerCatalog, segment.speaker)}
                                         sourceAttributionEnabled={sourceAttributionEnabled}
                                         attendeeNames={attendeeNames}
                                         isSpeakerHighlighted={highlightedSpeaker !== undefined && speakerLabel(segment.speaker) === highlightedSpeaker}

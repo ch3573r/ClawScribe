@@ -11,9 +11,9 @@ import { useTranscriptionConfig } from '@/contexts/ConfigContext';
 import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
-import { liveTaskMarkForSegment, type TranscriptPassage } from '@/lib/transcript-passage';
+import { LIVE_TASK_MARK_LIMIT, liveTaskMarkForSegment, taskMarkError, type TaskMark, type TranscriptPassage } from '@/lib/transcript-passage';
 import { addLiveTaskMark, removeLiveTaskMark } from '@/services/meetingActionsService';
 
 /**
@@ -42,7 +42,7 @@ export function TranscriptPanel({
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
   const isStarting = status === RecordingStatus.STARTING;
-  const canMarkTask = isRecording && sessionMode === 'live' && sessionId && !isStopping && !isProcessingStop;
+  const liveSession = isRecording && sessionMode === 'live' && !isStopping && !isProcessingStop ? sessionId : null;
   const savingTask = useRef(false);
   const [markTaskBusy, setMarkTaskBusy] = useState(false);
 
@@ -59,27 +59,93 @@ export function TranscriptPanel({
     [transcripts]
   );
 
-  const markTask = async (segmentId: string, _anchor: HTMLButtonElement, selection?: TranscriptPassage) => {
-    if (!canMarkTask || !sessionId || savingTask.current) return;
-    const mark = liveTaskMarkForSegment(segments, segmentId, selection);
-    if (!mark) return;
+  type SessionMarks = { sessionId: string; entries: { mark: TaskMark; rowIds: readonly string[] }[] };
+  const [marks, setMarks] = useState<SessionMarks | null>(null);
+  const marksRef = useRef<SessionMarks | null>(null);
+  const active = useRef({ sessionId: liveSession, segments });
+  active.current = { sessionId: liveSession, segments };
+  const mounted = useRef(false);
+  const undoToasts = useRef(new Map<string, string>());
+  const removing = useRef(new Set<string>());
+  const taskMarksBySegment = useMemo(() => {
+    const bySegment = new Map<string, TaskMark[]>();
+    if (marks?.sessionId === liveSession) {
+      for (const { mark, rowIds } of marks.entries) {
+        for (const id of rowIds) {
+          const row = bySegment.get(id) ?? [];
+          row.push(mark);
+          bySegment.set(id, row);
+        }
+      }
+    }
+    return bySegment;
+  }, [liveSession, marks]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => () => {
+    for (const [id, owner] of undoToasts.current) {
+      if (owner === liveSession) {
+        toast.dismiss(id);
+        undoToasts.current.delete(id);
+      }
+    }
+  }, [liveSession]);
+
+  const removeTaskMark = useCallback(async (id: string, session = active.current.sessionId) => {
+    if (!session || active.current.sessionId !== session || removing.current.has(id)) return;
+    removing.current.add(id);
+    try {
+      await removeLiveTaskMark(session, id);
+      if (undoToasts.current.delete(id)) toast.dismiss(id);
+      const previous = marksRef.current;
+      if (mounted.current && previous?.sessionId === session) {
+        const next = { sessionId: session, entries: previous.entries.filter(entry => entry.mark.id !== id) };
+        marksRef.current = next;
+        setMarks(next);
+      }
+    } catch (error) {
+      if (mounted.current) toast.error(taskMarkError(error, 'Could not remove the task mark'));
+    } finally {
+      removing.current.delete(id);
+    }
+  }, []);
+
+  const markTask = useCallback(async (segmentId: string, _anchor: HTMLButtonElement, selection?: TranscriptPassage) => {
+    const { sessionId: session, segments: currentSegments } = active.current;
+    if (!session || savingTask.current) return;
+    const passage = liveTaskMarkForSegment(currentSegments, segmentId, selection);
+    if (!passage) return;
+    const previous = marksRef.current;
+    if (previous?.sessionId === session && previous.entries.some(entry => entry.rowIds.some(id => passage.rowIds.includes(id)))) {
+      toast.error('Part of this passage is already marked as a task');
+      return;
+    }
     savingTask.current = true;
     setMarkTaskBusy(true);
     try {
-      const id = await addLiveTaskMark(sessionId, mark);
-      toast.success('Marked as task', { action: {
-        label: 'Undo',
-        onClick: () => {
-          void removeLiveTaskMark(sessionId, id).catch(() => toast.error('Could not undo the task mark'));
-        },
-      } });
-    } catch {
-      toast.error('Could not mark this passage as a task');
+      const mark = await addLiveTaskMark(session, passage.mark);
+      if (!mounted.current || active.current.sessionId !== session) return;
+      const latest = marksRef.current;
+      const next = { sessionId: session, entries: [...(latest?.sessionId === session ? latest.entries : []), { mark, rowIds: passage.rowIds }] };
+      marksRef.current = next;
+      setMarks(next);
+      undoToasts.current.set(mark.id, session);
+      const forgetToast = () => { undoToasts.current.delete(mark.id); };
+      toast.success('Marked as task', {
+        description: next.entries.length === LIVE_TASK_MARK_LIMIT ? `This recording has reached the ${LIVE_TASK_MARK_LIMIT}-task-mark limit.` : undefined,
+        id: mark.id, onAutoClose: forgetToast, onDismiss: forgetToast,
+        action: { label: 'Undo', onClick: () => { void removeTaskMark(mark.id, session); } },
+      });
+    } catch (error) {
+      if (mounted.current) toast.error(taskMarkError(error, 'Could not mark this passage as a task'));
     } finally {
       savingTask.current = false;
-      setMarkTaskBusy(false);
+      if (mounted.current) setMarkTaskBusy(false);
     }
-  };
+  }, [removeTaskMark]);
 
   const header = (
     <div className="flex flex-col gap-2 p-4">
@@ -141,8 +207,10 @@ export function TranscriptPanel({
           isStopping={isStopping}
           enableStreaming={isRecording}
           showConfidence={true}
-          onMarkTask={canMarkTask ? markTask : undefined}
+          onMarkTask={liveSession ? markTask : undefined}
           markTaskBusy={markTaskBusy}
+          taskMarksBySegment={taskMarksBySegment}
+          onRemoveTaskMark={liveSession ? removeTaskMark : undefined}
         />
       )}
     </div>

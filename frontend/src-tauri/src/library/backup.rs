@@ -494,7 +494,11 @@ async fn snapshot_tables_impl(
                 break;
             }
         }
-        tables.insert(table.to_string(), rows);
+        // Older ClawScribe versions reject unknown tables. Omit the optional
+        // marks table if this archive has no saved marks to restore.
+        if *table != "meeting_task_marks" || !rows.is_empty() {
+            tables.insert(table.to_string(), rows);
+        }
     }
     let mut portable = preferences::Portable::default();
     backup_checkpoint(scheduled)?;
@@ -1201,7 +1205,8 @@ fn validate_task_marks(
         if !uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
             || !ids.insert(id)
             || !meetings.contains(meeting)
-            || *count > super::MAX_LIVE_TASK_MARKS
+            // Earlier releases allowed 200 marks; keep those libraries restorable.
+            || *count > 200
             || row.get("recording_id").is_some_and(|id| !id.is_null())
             || chrono::NaiveDateTime::parse_from_str(field("created_at")?, "%Y-%m-%d %H:%M:%S")
                 .is_err()
@@ -2952,11 +2957,13 @@ mod tests {
     #[tokio::test]
     async fn archive_keeps_saved_task_marks_and_omits_pending_ones() {
         let pool = crate::database::transcript_edits::tests::fixture().await;
+        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('pending', 'unsaved', 0, 'Not in the archive')")
+            .execute(&pool).await.unwrap();
+        let (pending_only, _) = snapshot(&pool).await.unwrap();
+        assert!(!pending_only.tables.contains_key("meeting_task_marks"));
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO meeting_task_marks (id, meeting_id, start_seconds, end_seconds, text) VALUES (?, 'review-test', 5, 8, 'Send the report')")
             .bind(&id).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('pending', 'unsaved', 0, 'Not in the archive')")
-            .execute(&pool).await.unwrap();
         let (manifest, folders) = snapshot(&pool).await.unwrap();
         let marks = &manifest.tables["meeting_task_marks"];
         assert_eq!(marks.len(), 1);
@@ -3036,12 +3043,14 @@ mod tests {
         let source = empty_conversation_destination().await;
         let records = tempfile::tempdir().unwrap();
         let (manifest, _) = snapshot_current(&source, records.path()).await.unwrap();
+        assert!(!manifest.tables.contains_key("meeting_task_marks"));
         let covered = manifest
             .tables
             .keys()
             .map(String::as_str)
             .chain(manifest.table_records.keys().map(String::as_str))
             .chain(["calendar_series_templates"]) // only series linked by an archived meeting
+            .chain(["meeting_task_marks"]) // omitted when there are no saved marks
             .chain(archive_follow_through::TABLES.iter().copied())
             .chain(excluded)
             .collect::<std::collections::BTreeSet<_>>();

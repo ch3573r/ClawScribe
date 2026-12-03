@@ -13,9 +13,9 @@ function nodes(node) {
 function setup(invoke) {
   const panelHooks = createHookHarness();
   const viewHooks = createHookHarness();
-  const toasts = { success: [], error: [] };
+  const toasts = { success: [], error: [], dismiss: [] };
   const state = { isRecording: true, isPaused: false, status: 'recording', sessionMode: 'live', sessionId: 'live-session' };
-  const transcripts = [
+  let transcripts = [
     { id: 'early', text: 'Please send the plan.', audio_start_time: 0, audio_end_time: 3 },
     { id: 'later', text: 'To the team tomorrow.', audio_start_time: 5, audio_end_time: 7 },
   ];
@@ -65,6 +65,7 @@ function setup(invoke) {
   };
   return {
     props, state, transcripts, toasts, panel, view,
+    setTranscripts(value) { transcripts = value; },
     select(value) { selection = value; selectionChanged(); },
     unmount() { viewHooks.unmount(); panelHooks.unmount(); },
   };
@@ -99,18 +100,75 @@ test('a live click saves the selected passage without a dialog or model and Undo
     assert.deepEqual(calls, [['add_live_task_mark', {
       sessionId: 'live-session', text: 'send the plan. To the team', startSeconds: 0, endSeconds: 7,
     }]]);
-    assert.equal(taskButton(app.view(), 'Mark selected text as task').props.disabled, true);
+    const busy = taskButton(app.view(), 'Mark selected text as task');
+    assert.equal(busy.props['aria-disabled'], true);
+    assert.equal(busy.props.disabled, undefined, 'The button keeps keyboard focus during the write');
     assert.equal(app.toasts.success.length, 0);
-    add.resolve('task-mark');
+    add.resolve({ id: 'task-mark', start_seconds: 0, end_seconds: 7 });
     await flush();
-    assert.equal(taskButton(app.view(), 'Mark selected text as task').props.disabled, false);
+    const marked = app.view();
+    assert.equal(marked.filter(node => node.type === 'span' && node.props.children === 'Marked as task').length, 2);
+    assert.equal(taskButton(marked, 'Mark selected text as task').props['aria-disabled'], true);
+    taskButton(marked, 'Mark selected text as task').props.onClick(click);
+    assert.equal(calls.length, 1, 'An already marked row does not write again');
     const [[message, { action }]] = app.toasts.success;
     assert.equal(message, 'Marked as task');
     assert.equal(action.label, 'Undo');
     action.onClick();
     await flush();
     assert.deepEqual(calls[1], ['remove_live_task_mark', { sessionId: 'live-session', id: 'task-mark' }]);
+    const undone = app.view();
+    assert.ok(!undone.some(node => node.type === 'span' && node.props.children === 'Marked as task'));
+    assert.equal(taskButton(undone, 'Mark selected text as task').props['aria-disabled'], false);
     assert.deepEqual(app.toasts.error, []);
+  } finally { app.unmount(); }
+});
+
+test('starting Stop dismisses the Undo toast and a delayed save cannot show a new one', async () => {
+  const pending = deferred();
+  const calls = [];
+  const app = setup((command, args) => {
+    calls.push([command, { ...args }]);
+    assert.equal(command, 'add_live_task_mark');
+    return calls.length === 1 ? Promise.resolve({ id: 'first', start_seconds: 0, end_seconds: 3 }) : pending.promise;
+  });
+  try {
+    const handler = app.panel().props.onMarkTask;
+    app.setTranscripts([...app.transcripts, { id: 'new', text: 'Next row', audio_start_time: 8 }]);
+    assert.equal(app.panel().props.onMarkTask, handler, 'New transcript rows do not replace the handler');
+    await handler('early', {});
+    const [[, firstToast]] = app.toasts.success;
+    assert.equal(firstToast.id, 'first');
+    const saving = handler('new', {});
+    assert.equal(calls[1][1].text, 'Next row', 'The stable handler uses the latest rows');
+    app.props.isStopping = true;
+    assert.equal(app.panel().props.onMarkTask, undefined);
+    assert.deepEqual(app.toasts.dismiss, [['first']]);
+    firstToast.action.onClick();
+    pending.resolve({ id: 'late', start_seconds: 8, end_seconds: null });
+    await saving;
+    assert.equal(app.toasts.success.length, 1);
+    assert.equal(calls.length, 2, 'Stale Undo sends no command');
+  } finally { app.unmount(); }
+});
+
+test('live marks cap text at a word boundary and surface only known command errors', async () => {
+  const calls = [];
+  const known = ['A recording can have at most 100 task marks.', 'This recording has ended.'];
+  const app = setup((command, args) => {
+    calls.push([command, { ...args }]);
+    return Promise.reject(known[calls.length - 1]);
+  });
+  try {
+    const handler = app.panel().props.onMarkTask;
+    const prefix = '🙂'.repeat(1998);
+    const selection = { transcriptIds: ['early', 'later'], selectedText: ` ${prefix}\t long word ` };
+    await handler('later', {}, selection);
+    await handler('early', {});
+    assert.equal(calls[0][1].text, prefix);
+    assert.equal(calls[0][1].startSeconds, 0);
+    assert.equal(calls[0][1].endSeconds, 7);
+    assert.deepEqual(app.toasts.error, known.map(message => [message]));
   } finally { app.unmount(); }
 });
 

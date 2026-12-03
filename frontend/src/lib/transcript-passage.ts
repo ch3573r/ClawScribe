@@ -14,20 +14,57 @@ export interface LiveTaskMark {
   endSeconds: number | null;
 }
 
+export const LIVE_TASK_MARK_LIMIT = 100;
+
+export interface TaskMark {
+  id: string;
+  start_seconds: number;
+  end_seconds: number | null;
+}
+
 const usableTime = (seconds?: number): seconds is number =>
   seconds !== undefined && Number.isFinite(seconds) && seconds >= 0 && seconds <= 604800;
+
+/** Mirror the native text cap in Unicode characters, keeping whole words when possible. */
+function cappedTaskText(text: string): string {
+  const clean = text.replace(/[\t\n\r]/g, ' ').replace(/\p{Cc}/gu, '').trim().replace(/\s+/gu, ' ');
+  const chars = Array.from(clean);
+  if (chars.length <= 2000) return clean;
+  const prefix = chars.slice(0, 2000).join('');
+  if (chars[2000] === ' ' || prefix.endsWith(' ')) return prefix.trimEnd();
+  const boundary = prefix.lastIndexOf(' ');
+  return boundary < 0 ? prefix : prefix.slice(0, boundary);
+}
+
+export function taskMarkError(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : error;
+  return message === `A recording can have at most ${LIVE_TASK_MARK_LIMIT} task marks.` ||
+    message === 'This recording has ended.' || message === 'This task mark no longer exists.' ? message : fallback;
+}
+
+/** Offsets are half-open for timed rows so marks don't attach to the next utterance at a shared boundary. */
+export function taskMarkOverlaps(mark: TaskMark, row: Pick<TranscriptSegmentData, 'timestamp' | 'endTime'>): boolean {
+  const start = row.timestamp;
+  if (!Number.isFinite(start) || start < 0) return false;
+  const end = row.endTime !== undefined && Number.isFinite(row.endTime) && row.endTime > start ? row.endTime : start;
+  if (mark.end_seconds === null || mark.end_seconds <= mark.start_seconds) {
+    return start === mark.start_seconds || (start < mark.start_seconds && end > mark.start_seconds);
+  }
+  return start < mark.end_seconds && (start >= mark.start_seconds || end > mark.start_seconds);
+}
 
 export function liveTaskMarkForSegment(
   segments: readonly TranscriptSegmentData[],
   id: string,
   selection?: TranscriptPassage,
-): LiveTaskMark | undefined {
+): { mark: LiveTaskMark; rowIds: readonly string[] } | undefined {
   const row = segments.find(segment => segment.id === id);
   if (!row) return;
 
   let first = row;
   let last = row;
   let text = row.text;
+  let rowIds: readonly string[] = [id];
   if (selection?.selectedText?.trim() && selection.transcriptIds.includes(id)) {
     const start = segments.find(segment => segment.id === selection.transcriptIds[0]);
     const end = segments.find(segment => segment.id === selection.transcriptIds.at(-1));
@@ -35,15 +72,18 @@ export function liveTaskMarkForSegment(
       first = start;
       last = end;
       text = selection.selectedText;
+      rowIds = selection.transcriptIds;
     }
   }
+  text = cappedTaskText(text);
+  if (!text) return;
 
   // Native offsets are relative to recording start. A missing start is not zero;
   // let the backend use the current recording position instead.
   const startSeconds = usableTime(first.timestamp) ? first.timestamp : null;
   const endSeconds = startSeconds !== null && usableTime(last.endTime) && last.endTime >= startSeconds
     ? last.endTime : null;
-  return { text, startSeconds, endSeconds };
+  return { mark: { text, startSeconds, endSeconds }, rowIds };
 }
 
 /** Read only words in segment paragraphs, not timestamps, speaker labels or controls. */
