@@ -3,14 +3,14 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use tauri::Emitter;
 
 use crate::exports::markdown_notes::{
     action_suggestion, parse_action_suggestions, source_key, ActionSuggestion,
 };
 use crate::state::AppState;
-use crate::summary::sources::{self, ResolvedSource, SummarySource};
+use crate::summary::sources::{self, ResolvedSource, SourceOrigin, SummarySource};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -32,7 +32,17 @@ pub struct ReviewedAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<SummarySource>,
+    pub(super) source: Option<SummarySource>,
+}
+
+impl ReviewedAction {
+    pub(super) fn marked_task_source(&self) -> Option<&SummarySource> {
+        self.source.as_ref().filter(|source| {
+            self.legacy_action.is_none()
+                && source.key.len() == 32
+                && source.key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -154,6 +164,13 @@ fn validate(actions: &mut Vec<ReviewedAction>) -> Result<(), String> {
         }
         if action
             .details
+            .as_deref()
+            .is_some_and(|details| details.trim().is_empty())
+        {
+            action.details = None;
+        }
+        if action
+            .details
             .as_ref()
             .is_some_and(|details| details.chars().count() > 4000)
         {
@@ -258,6 +275,7 @@ async fn meeting_actions_overview(
             summary_suggestions(markdown, summary.as_ref()),
             &saved.actions,
             &saved.dismissed,
+            summary.as_ref(),
         )
         .is_empty(),
     })
@@ -370,6 +388,7 @@ async fn save_summary_action_review(
         suggestions.into_iter().take(fallback.len()).collect(),
         &[],
         &[],
+        summary.as_ref(),
     );
     let mut ids = HashSet::new();
     for edit in edits {
@@ -421,34 +440,129 @@ pub(crate) async fn edit_reviewed_meeting_actions(
     Ok(actions)
 }
 
+fn marked_title_key(title: &str) -> String {
+    let line = super::passage_task::task_context_line(title);
+    let text = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text =
+        text.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '!' | ';'));
+    unicase::UniCase::new(text).to_folded_case()
+}
+
+struct SuggestionMatches<'a> {
+    consumed: Vec<bool>,
+    marked: Vec<(&'a str, usize)>,
+}
+
+fn match_suggestions<'a>(
+    suggestions: &[ActionSuggestion],
+    reviewed: impl IntoIterator<Item = &'a ReviewedAction>,
+    dismissed: &[DismissedSuggestion],
+    summary: Option<&serde_json::Value>,
+) -> SuggestionMatches<'a> {
+    // Keep the persisted legacy identity and its one-to-one count unchanged.
+    let mut counts = HashMap::new();
+    let mut marks = Vec::new();
+    for action in reviewed {
+        if let Some(legacy) = &action.legacy_action {
+            *counts.entry(legacy.title_hash.as_str()).or_insert(0usize) += 1;
+        } else if let Some(source) = action.marked_task_source() {
+            marks.push((action, source));
+        }
+    }
+    for row in dismissed {
+        *counts
+            .entry(row.legacy_action.title_hash.as_str())
+            .or_insert(0usize) += 1;
+    }
+    let mut matches = SuggestionMatches {
+        consumed: suggestions
+            .iter()
+            .map(|suggestion| {
+                let hash = super::planner::action_hash(&suggestion.action);
+                if let Some(count) = counts.get_mut(hash.as_str()).filter(|count| **count > 0) {
+                    *count -= 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect(),
+        marked: Vec::new(),
+    };
+    if marks.is_empty() {
+        return matches;
+    }
+
+    let keys: Vec<_> = suggestions
+        .iter()
+        .map(|suggestion| marked_title_key(&suggestion.action.task))
+        .collect();
+    // Prefer known titles across all marks before considering passage overlap.
+    let mut unmatched = Vec::new();
+    for (action, source) in marks {
+        let key = marked_title_key(&action.title);
+        if let Some(index) = keys
+            .iter()
+            .enumerate()
+            .position(|(index, title)| !matches.consumed[index] && !key.is_empty() && *title == key)
+        {
+            matches.consumed[index] = true;
+            matches.marked.push((&action.id, index));
+        } else {
+            unmatched.push((action, source));
+        }
+    }
+    if unmatched.is_empty() {
+        return matches;
+    }
+    let manifest = summary
+        .and_then(|data| sources::sources_in_result(data).ok())
+        .unwrap_or_default();
+    let by_key: HashMap<_, _> = manifest
+        .iter()
+        .filter(|source| source.valid_reference())
+        .map(|source| (source.key.as_str(), source))
+        .collect();
+    for (action, marked_source) in unmatched {
+        let mut overlapping = suggestions
+            .iter()
+            .enumerate()
+            .filter(|(index, suggestion)| {
+                !matches.consumed[*index]
+                    && suggestion
+                        .source_key
+                        .as_deref()
+                        .and_then(|key| by_key.get(key))
+                        .is_some_and(|source| {
+                            std::iter::once(&source.transcript_id)
+                                .chain(&source.transcript_ids)
+                                .any(|id| marked_source.transcript_ids.contains(id))
+                        })
+            });
+        if let Some((index, _)) = overlapping.next() {
+            if overlapping.next().is_none() {
+                matches.consumed[index] = true;
+                matches.marked.push((&action.id, index));
+            }
+        }
+    }
+    matches
+}
+
 pub(super) fn remaining_suggestions(
     suggestions: Vec<ActionSuggestion>,
     reviewed: &[ReviewedAction],
     dismissed: &[DismissedSuggestion],
+    summary: Option<&serde_json::Value>,
 ) -> Vec<ReviewedAction> {
-    // Positions can move on regeneration. Consume each original title once so
-    // a renamed or completed action stays reviewed, including repeated titles.
-    let mut counts = HashMap::new();
-    for legacy in reviewed
-        .iter()
-        .filter_map(|action| action.legacy_action.as_ref())
-        .chain(dismissed.iter().map(|row| &row.legacy_action))
-    {
-        *counts.entry(legacy.title_hash.as_str()).or_insert(0usize) += 1;
-    }
+    let matches = match_suggestions(&suggestions, reviewed, dismissed, summary);
     suggestions
         .into_iter()
-        .filter_map(|suggestion| {
-            let hash = super::planner::action_hash(&suggestion.action);
-            if let Some(remaining) = counts.get_mut(hash.as_str()).filter(|count| **count > 0) {
-                *remaining -= 1;
-                None
-            } else {
-                Some((suggestion, hash))
-            }
-        })
+        .zip(matches.consumed)
+        .filter_map(|(suggestion, consumed)| (!consumed).then_some(suggestion))
         .take(250)
-        .map(|(suggestion, hash)| {
+        .map(|suggestion| {
+            let hash = super::planner::action_hash(&suggestion.action);
             let action = suggestion.action;
             let legacy_action = LegacyAction {
                 title_hash: hash,
@@ -574,14 +688,17 @@ pub async fn suggest_meeting_actions(
     let mut saved = load_saved(pool, &meeting_id).await?.unwrap_or_default();
     let dismissed = dismissed.unwrap_or_default();
     validate_dismissals(&dismissed)?;
+    let suggestions = summary_suggestions(&markdown, summary.as_ref());
     if let Some(reviewed) = reviewed {
         merge_dismissals(&mut saved, &reviewed, dismissed);
+        add_marked_dismissals(&mut saved, &reviewed, &suggestions, summary.as_ref());
         saved.actions = reviewed;
     }
     Ok(remaining_suggestions(
-        summary_suggestions(&markdown, summary.as_ref()),
+        suggestions,
         &saved.actions,
         &saved.dismissed,
+        summary.as_ref(),
     ))
 }
 
@@ -595,7 +712,7 @@ pub async fn resolve_reviewed_action_source(
     resolve_action_source(state.db_manager.pool(), &meeting_id, &action_id, &key).await
 }
 
-async fn resolve_action_source(
+pub(super) async fn resolve_action_source(
     pool: &SqlitePool,
     meeting_id: &str,
     action_id: &str,
@@ -606,8 +723,15 @@ async fn resolve_action_source(
         .unwrap_or_default()
         .into_iter()
         .find(|action| action.id == action_id && action.source_key.as_deref() == Some(key));
-    if let Some(source) = saved.and_then(|action| action.source) {
-        return sources::resolve_passage(pool, meeting_id, source).await;
+    if let Some(action) = saved {
+        let origin = if action.marked_task_source().is_some() {
+            SourceOrigin::MarkedTask
+        } else {
+            SourceOrigin::Summary
+        };
+        if let Some(source) = action.source {
+            return sources::resolve_passage(pool, meeting_id, source, origin).await;
+        }
     }
     let summary = sources::saved_result(pool, meeting_id)
         .await?
@@ -616,7 +740,7 @@ async fn resolve_action_source(
         .into_iter()
         .find(|source| source.key == key)
         .ok_or("This action's original source is no longer available.")?;
-    sources::resolve_passage(pool, meeting_id, source).await
+    sources::resolve_passage(pool, meeting_id, source, SourceOrigin::Summary).await
 }
 
 #[tauri::command]
@@ -671,6 +795,42 @@ fn merge_dismissals(
     );
 }
 
+fn add_marked_dismissals(
+    saved: &mut SavedActions,
+    actions: &[ReviewedAction],
+    suggestions: &[ActionSuggestion],
+    summary: Option<&serde_json::Value>,
+) {
+    let active: HashSet<_> = actions.iter().map(|row| row.id.as_str()).collect();
+    if !saved
+        .actions
+        .iter()
+        .any(|row| !active.contains(row.id.as_str()) && row.marked_task_source().is_some())
+    {
+        return;
+    }
+    // Removed legacy rows are already covered by merge_dismissals. Match both
+    // retained and removed marks so deleting one cannot claim another copy.
+    let reviewed = saved
+        .actions
+        .iter()
+        .filter(|row| active.contains(row.id.as_str()) || row.marked_task_source().is_some());
+    let matches = match_suggestions(suggestions, reviewed, &saved.dismissed, summary);
+    let mut known: HashSet<_> = saved.dismissed.iter().map(|row| row.id.clone()).collect();
+    for (id, index) in matches.marked {
+        if !active.contains(id) && known.insert(id.to_owned()) {
+            let action = &suggestions[index].action;
+            saved.dismissed.push(DismissedSuggestion {
+                id: id.to_owned(),
+                legacy_action: LegacyAction {
+                    id: action.local_action_id.clone(),
+                    title_hash: super::planner::action_hash(action),
+                },
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 async fn save(
     pool: &SqlitePool,
@@ -689,8 +849,75 @@ async fn save_checked(
     expected_revision: Option<&str>,
 ) -> Result<(), String> {
     validate_dismissals(&dismissed)?;
-    // Snapshot the existing evidence and the current generation in the same
-    // transaction. Fields supplied by the editor never replace saved evidence.
+    // Fields supplied by the editor never replace saved evidence.
+    let (mut transaction, mut saved) =
+        begin_action_save(pool, meeting_id, expected_revision).await?;
+    merge_dismissals(&mut saved, &actions, dismissed);
+    validate_dismissals(&saved.dismissed)?;
+    let mut previous: HashMap<_, _> = saved
+        .actions
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    for action in &mut actions {
+        action.source = None;
+        if let Some(original) = previous.remove(action.id.as_str()) {
+            action.source_key.clone_from(&original.source_key);
+            action.source.clone_from(&original.source);
+            action.legacy_action.clone_from(&original.legacy_action);
+        }
+    }
+    validate(&mut actions)?;
+    let removed_mark = previous
+        .values()
+        .any(|row| row.marked_task_source().is_some());
+    let needs_sources = actions
+        .iter()
+        .any(|action| action.source_key.is_some() && action.source.is_none());
+    if needs_sources || removed_mark {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT result FROM summary_processes WHERE meeting_id = ?")
+                .bind(meeting_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|_| "Could not read action sources.")?
+                .flatten();
+        let result: serde_json::Value = raw
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        if removed_mark {
+            let markdown = result
+                .get("markdown")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let suggestions = summary_suggestions(markdown, Some(&result));
+            add_marked_dismissals(&mut saved, &actions, &suggestions, Some(&result));
+        }
+        if needs_sources {
+            let manifest = sources::sources_in_result(&result)?;
+            for action in &mut actions {
+                if action.source.is_none() {
+                    action.source = manifest
+                        .iter()
+                        .find(|source| {
+                            Some(source.key.as_str()) == action.source_key.as_deref()
+                                && source.valid_reference()
+                        })
+                        .cloned();
+                }
+            }
+        }
+    }
+    saved.actions = actions;
+    persist_actions(transaction, meeting_id, saved).await
+}
+
+pub(super) async fn begin_action_save(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<(Transaction<'static, Sqlite>, SavedActions), String> {
+    // Check the revision under the same write lock used to save the actions.
     let mut transaction = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -705,56 +932,24 @@ async fn save_checked(
     if expected_revision.is_some_and(|expected| revision(previous.as_deref()) != expected) {
         return Err("Meeting actions changed. Reload the latest actions before saving.".into());
     }
-    let mut saved = previous
+    let saved = previous
         .as_deref()
         .map(decode_saved)
         .transpose()?
         .unwrap_or_default();
-    merge_dismissals(&mut saved, &actions, dismissed);
+    Ok((transaction, saved))
+}
+
+pub(super) async fn persist_actions(
+    mut transaction: Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    mut saved: SavedActions,
+) -> Result<(), String> {
+    validate(&mut saved.actions)?;
     validate_dismissals(&saved.dismissed)?;
-    let mut previous: HashMap<_, _> = saved
-        .actions
-        .into_iter()
-        .map(|action| (action.id.clone(), action))
-        .collect();
-    for action in &mut actions {
-        action.source = None;
-        if let Some(original) = previous.remove(&action.id) {
-            action.source_key = original.source_key;
-            action.source = original.source;
-            action.legacy_action = original.legacy_action;
-        }
-    }
-    validate(&mut actions)?;
-    if actions
-        .iter()
-        .any(|action| action.source_key.is_some() && action.source.is_none())
-    {
-        let raw: Option<String> =
-            sqlx::query_scalar("SELECT result FROM summary_processes WHERE meeting_id = ?")
-                .bind(meeting_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|_| "Could not read action sources.")?
-                .flatten();
-        let result = raw
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or_default();
-        let manifest = sources::sources_in_result(&result)?;
-        for action in &mut actions {
-            if action.source.is_none() {
-                action.source = manifest
-                    .iter()
-                    .find(|source| {
-                        Some(source.key.as_str()) == action.source_key.as_deref()
-                            && source.valid_reference()
-                    })
-                    .cloned();
-            }
-        }
-    }
     // Keep the existing array shape required by the SQLite column and backups.
-    let stored: Vec<_> = actions
+    let stored: Vec<_> = saved
+        .actions
         .into_iter()
         .map(StoredAction::Reviewed)
         .chain(saved.dismissed.into_iter().map(StoredAction::Dismissed))
@@ -854,7 +1049,8 @@ mod tests {
             .unwrap();
         assert!(overview.has_suggestions);
         assert_eq!(overview.open_count, 0);
-        let mut actions = remaining_suggestions(summary_suggestions(markdown, None), &[], &[]);
+        let mut actions =
+            remaining_suggestions(summary_suggestions(markdown, None), &[], &[], None);
         save(&pool, "review-test", actions.clone(), vec![])
             .await
             .unwrap();
@@ -977,6 +1173,7 @@ mod tests {
             summary_suggestions("## Decisions\nProceed with the project.", Some(&summary)),
             &[],
             &[],
+            Some(&summary),
         );
         assert_eq!(rows[0].source_key.as_deref(), Some(key));
         assert_eq!(rows[0].owner.as_deref(), Some("Dana"));
@@ -1009,6 +1206,7 @@ mod tests {
             summary_suggestions("## Action items\n- Send report\n- Review plan", None),
             &[],
             &[],
+            None,
         );
         assert_eq!(reviewed.len(), 2);
         reviewed[0].title = "Send revised report".into();
@@ -1020,9 +1218,134 @@ mod tests {
             ),
             &reviewed,
             &[],
+            None,
         );
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].title, "Confirm budget");
+    }
+
+    #[tokio::test]
+    async fn marked_task_matches_folded_title_or_one_overlapping_source_and_deletion_dismisses_the_copy(
+    ) {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        let meeting = "review-test";
+        let snapshot = sources::prepare_snapshot(&pool, meeting, String::new(), false)
+            .await
+            .unwrap();
+        let mut source = snapshot
+            .sources
+            .iter()
+            .find(|s| s.transcript_id == "a")
+            .unwrap()
+            .clone();
+        let source_a = source.key.clone();
+        let source_b = &snapshot
+            .sources
+            .iter()
+            .find(|s| s.transcript_id == "b")
+            .unwrap()
+            .key;
+        let id = uuid::Uuid::new_v4();
+        let mut mark = ReviewedAction {
+            id: id.to_string(),
+            title: "Send Maße".into(),
+            owner: None,
+            due_date: None,
+            done: false,
+            source_key: Some(source.key.clone()),
+            legacy_action: None,
+            details: Some(" \t\r\n ".into()),
+            source: Some(source.clone()),
+        };
+        assert!(
+            mark.marked_task_source().is_none(),
+            "A 24-hex summary source is not a mark"
+        );
+        source.key = id.simple().to_string();
+        mark.source_key = Some(source.key.clone());
+        mark.source = Some(source);
+        assert!(mark.marked_task_source().is_some());
+        for form in ["Send  Maße", "SEND MASSE", "Send Maße.", "send Maße!;"] {
+            let suggestions = summary_suggestions(
+                &format!("## Action items\n- {form}\n- Send Maße\n- Confirm budget"),
+                None,
+            );
+            let remaining =
+                remaining_suggestions(suggestions, std::slice::from_ref(&mark), &[], None);
+            assert_eq!(
+                remaining
+                    .iter()
+                    .map(|row| row.title.as_str())
+                    .collect::<Vec<_>>(),
+                ["Send Maße", "Confirm budget"]
+            );
+        }
+        let markdown = format!(
+            "## Action items\n- Send measurements [00:00:00](#clawscribe-source-{source_a})\n- Confirm budget [00:15:00](#clawscribe-source-{source_b})"
+        );
+        let mut summary = json!({"markdown": markdown});
+        sources::attach(&mut summary, &snapshot.sources);
+        let markdown = summary["markdown"].as_str().unwrap();
+        let (tx, mut saved) = begin_action_save(&pool, meeting, None).await.unwrap();
+        mark.title = "Share the plan".into(); // The user renamed it; only the passage matches.
+        saved.actions.push(mark.clone());
+        persist_actions(tx, meeting, saved).await.unwrap();
+        let remaining = |markdown| {
+            remaining_suggestions(
+                summary_suggestions(markdown, Some(&summary)),
+                std::slice::from_ref(&mark),
+                &[],
+                Some(&summary),
+            )
+        };
+        assert_eq!(
+            remaining(markdown)
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Confirm budget"]
+        );
+        let ambiguous =
+            format!("{markdown}\n- Book a room [00:00:00](#clawscribe-source-{source_a})");
+        assert_eq!(
+            remaining(&ambiguous).len(),
+            3,
+            "An ambiguous passage does not suppress either suggestion"
+        );
+        let raw: String = sqlx::query_scalar("SELECT reviewed_actions FROM meetings WHERE id = ?")
+            .bind(meeting)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()[0]
+            .get("details")
+            .is_none());
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (?, 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(meeting).bind(summary.to_string()).execute(&pool).await.unwrap();
+        save(&pool, meeting, vec![], vec![]).await.unwrap();
+        let saved = load_saved(&pool, meeting).await.unwrap().unwrap();
+        assert!(saved.actions.is_empty());
+        assert_eq!(saved.dismissed.len(), 1);
+        assert_eq!(saved.dismissed[0].id, id.to_string());
+        let first = &summary_suggestions(markdown, Some(&summary))[0].action;
+        assert_eq!(saved.dismissed[0].legacy_action.id, first.local_action_id);
+        assert_eq!(
+            saved.dismissed[0].legacy_action.title_hash,
+            super::super::planner::action_hash(first)
+        );
+        let remaining = remaining_suggestions(
+            summary_suggestions(markdown, Some(&summary)),
+            &saved.actions,
+            &saved.dismissed,
+            Some(&summary),
+        );
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Confirm budget"]
+        );
     }
 
     #[test]
@@ -1094,6 +1417,7 @@ mod tests {
             ),
             &[],
             &[],
+            None,
         );
         assert!(actions[0].done);
         assert_eq!(actions[0].source_key.as_deref(), Some("abc123"));
@@ -1114,6 +1438,7 @@ mod tests {
             summary_suggestions("## Aufgaben\n- New action\n- Bericht senden", None),
             &saved.actions,
             &saved.dismissed,
+            None,
         );
         assert_eq!(
             remaining

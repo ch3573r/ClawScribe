@@ -72,7 +72,7 @@ pub(super) fn canonical_endpoint(raw: &str) -> Result<Url, String> {
     Ok(endpoint)
 }
 
-fn is_loopback(endpoint: &Url) -> bool {
+pub(super) fn is_loopback(endpoint: &Url) -> bool {
     match endpoint.host() {
         Some(Host::Domain("localhost")) => true,
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -85,6 +85,28 @@ pub(super) fn direct_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+}
+
+pub(super) fn direct_loopback_client(endpoint: &Url) -> Result<reqwest::ClientBuilder, String> {
+    if !is_loopback(endpoint) {
+        return Err("The summary endpoint is not local.".into());
+    }
+    let client = direct_client();
+    if endpoint.host() != Some(Host::Domain("localhost")) {
+        return Ok(client);
+    }
+    // Keep the local exception local even if the OS resolver is changed.
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let port = endpoint
+        .port_or_known_default()
+        .ok_or("The summary endpoint has no port.")?;
+    Ok(client.resolve_to_addrs(
+        "localhost",
+        &[
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+        ],
+    ))
 }
 
 async fn credential(pool: &SqlitePool, provider: &'static str) -> Result<String, String> {
@@ -119,21 +141,11 @@ impl AutomaticRequest {
                     .filter(|url| !url.is_empty())
                     .unwrap_or("http://localhost:11434");
                 let base = canonical_endpoint(endpoint)?;
-                let mut client = direct_client();
-                if base.host() == Some(Host::Domain("localhost")) {
-                    // Keep the local exception local even if the OS resolver is changed.
-                    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-                    let port = base
-                        .port_or_known_default()
-                        .ok_or("The Ollama endpoint has no port")?;
-                    client = client.resolve_to_addrs(
-                        "localhost",
-                        &[
-                            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
-                            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
-                        ],
-                    );
-                }
+                let client = if is_loopback(&base) {
+                    direct_loopback_client(&base)?
+                } else {
+                    direct_client()
+                };
                 let client = client
                     .build()
                     .map_err(|_| "Could not initialize the Ollama connection")?;

@@ -43,6 +43,7 @@ const TABLES: &[&str] = &[
     "meeting_tags",
     "meeting_bookmarks",
     "meeting_summary_bookmarks",
+    "meeting_task_marks",
     "knowledge_owners",
     "knowledge_requests",
     "knowledge_messages",
@@ -432,9 +433,12 @@ async fn snapshot_tables_impl(
             .iter()
             .filter_map(|c| {
                 let name: String = c.get("name");
-                // Resume authorization belongs to the source profile.
-                (*table != "summary_processes" || name != "automatic_request_fingerprint")
-                    .then(|| format!("'{name}', \"{name}\""))
+                match (*table, name.as_str()) {
+                    // Resume authorization and pending recording IDs stay local.
+                    ("summary_processes", "automatic_request_fingerprint")
+                    | ("meeting_task_marks", "recording_id") => None,
+                    _ => Some(format!("'{name}', \"{name}\"")),
+                }
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -443,6 +447,8 @@ async fn snapshot_tables_impl(
         let ownership = "SELECT a.document_id FROM knowledge_document_attachments a
                          JOIN meetings m ON m.id=a.meeting_id";
         let filter = match *table {
+            // Like pending recording bookmarks, unattached marks aren't saved library data.
+            "meeting_task_marks" => " WHERE meeting_id IS NOT NULL".into(),
             "knowledge_documents" => format!(" WHERE id IN ({ownership})"),
             "knowledge_document_blocks" => format!(" WHERE document_id IN ({ownership})"),
             "knowledge_document_attachments" => {
@@ -488,7 +494,11 @@ async fn snapshot_tables_impl(
                 break;
             }
         }
-        tables.insert(table.to_string(), rows);
+        // Older ClawScribe versions reject unknown tables. Omit the optional
+        // marks table if this archive has no saved marks to restore.
+        if *table != "meeting_task_marks" || !rows.is_empty() {
+            tables.insert(table.to_string(), rows);
+        }
     }
     let mut portable = preferences::Portable::default();
     backup_checkpoint(scheduled)?;
@@ -1024,6 +1034,9 @@ fn unpack_archive(
         }
         validate_reviewed_actions(row)?;
     }
+    if let Some(marks) = manifest.tables.get("meeting_task_marks") {
+        validate_task_marks(marks, &known)?;
+    }
     let documents = archive_documents::validate(&manifest)?;
     if manifest
         .removed_audio
@@ -1165,6 +1178,46 @@ fn unpack_archive(
     }
     archive_documents::extract_originals(&mut zip, &documents, stage.path())?;
     Ok((manifest, stage))
+}
+
+fn validate_task_marks(
+    rows: &[Map<String, Value>],
+    meetings: &HashSet<&str>,
+) -> Result<(), String> {
+    const INVALID: &str = "Invalid archived task mark.";
+    let mut ids = HashSet::new();
+    let mut counts = HashMap::new();
+    for row in rows {
+        let field = |key| row.get(key).and_then(Value::as_str).ok_or(INVALID);
+        let id = field("id")?;
+        let meeting = field("meeting_id")?;
+        let text = field("text")?;
+        let start = row
+            .get("start_seconds")
+            .and_then(Value::as_f64)
+            .ok_or(INVALID)?;
+        let end = match row.get("end_seconds") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_f64().ok_or(INVALID)?),
+        };
+        let count = counts.entry(meeting).or_insert(0);
+        *count += 1;
+        if !uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+            || !ids.insert(id)
+            || !meetings.contains(meeting)
+            // Earlier releases allowed 200 marks; keep those libraries restorable.
+            || *count > 200
+            || row.get("recording_id").is_some_and(|id| !id.is_null())
+            || chrono::NaiveDateTime::parse_from_str(field("created_at")?, "%Y-%m-%d %H:%M:%S")
+                .is_err()
+            || !super::clean_label(text, super::MAX_TASK_MARK_CHARS)
+                .is_ok_and(|clean| clean == text)
+            || super::validate_task_mark_times(start, end).is_err()
+        {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_reviewed_actions(row: &Map<String, Value>) -> Result<(), String> {
@@ -2902,6 +2955,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_keeps_saved_task_marks_and_omits_pending_ones() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('pending', 'unsaved', 0, 'Not in the archive')")
+            .execute(&pool).await.unwrap();
+        let (pending_only, _) = snapshot(&pool).await.unwrap();
+        assert!(!pending_only.tables.contains_key("meeting_task_marks"));
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO meeting_task_marks (id, meeting_id, start_seconds, end_seconds, text) VALUES (?, 'review-test', 5, 8, 'Send the report')")
+            .bind(&id).execute(&pool).await.unwrap();
+        let (manifest, folders) = snapshot(&pool).await.unwrap();
+        let marks = &manifest.tables["meeting_task_marks"];
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0]["id"].as_str(), Some(id.as_str()));
+        assert!(!marks[0].contains_key("recording_id"));
+        let archived_mark = marks[0].clone();
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("marks.zip");
+        write_archive(&archive, manifest, folders).unwrap();
+        let (unpacked, stage) = unpack(&archive, root.path(), &HashSet::new()).unwrap();
+        let destination = empty_conversation_destination().await;
+        import_manifest(&destination, unpacked, stage)
+            .await
+            .unwrap();
+        let row: (String, Option<String>, f64, f64, String) = sqlx::query_as(
+            "SELECT meeting_id, recording_id, start_seconds, end_seconds, text FROM meeting_task_marks WHERE id = ?",
+        ).bind(&id).fetch_one(&destination).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                "review-test".into(),
+                None,
+                5.0,
+                8.0,
+                "Send the report".into()
+            )
+        );
+
+        for (key, value) in [
+            ("meeting_id", Value::from("unknown")),
+            ("start_seconds", Value::from(-1)),
+            ("end_seconds", Value::from(4)),
+            ("recording_id", Value::from("pending")),
+            ("text", Value::from("New\nline")),
+        ] {
+            let mut invalid = archived_mark.clone();
+            invalid.insert(key.into(), value);
+            assert_eq!(
+                validate_task_marks(&[invalid], &HashSet::from(["review-test"])).unwrap_err(),
+                "Invalid archived task mark."
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn archive_policy_accounts_for_every_database_table() {
         // Every new table must be explicitly portable or profile-local.
         let excluded = [
@@ -2936,12 +3043,14 @@ mod tests {
         let source = empty_conversation_destination().await;
         let records = tempfile::tempdir().unwrap();
         let (manifest, _) = snapshot_current(&source, records.path()).await.unwrap();
+        assert!(!manifest.tables.contains_key("meeting_task_marks"));
         let covered = manifest
             .tables
             .keys()
             .map(String::as_str)
             .chain(manifest.table_records.keys().map(String::as_str))
             .chain(["calendar_series_templates"]) // only series linked by an archived meeting
+            .chain(["meeting_task_marks"]) // omitted when there are no saved marks
             .chain(archive_follow_through::TABLES.iter().copied())
             .chain(excluded)
             .collect::<std::collections::BTreeSet<_>>();

@@ -4,24 +4,24 @@
   "sections": [
     {
       "title": "Executive takeaway",
-      "instruction": "Give the main outcome and its stated impact in a short paragraph. Cite the supplied source tags for key claims",
+      "instruction": "Give the main outcome and its stated impact in a short paragraph. Cite the supplied source tags. Write \"None noted.\" without a bullet if no outcome was stated",
       "format": "paragraph"
     },
     {
       "title": "Decisions and impact",
-      "instruction": "List decisions, their business impact, and any stated measures. Distinguish confirmed decisions from proposals and cite the supplied source tags",
+      "instruction": "List decisions, their stated impact, and any stated measures. Keep confirmed decisions separate from proposals. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no decisions were made",
       "format": "list"
     },
     {
       "title": "Risks and escalations",
-      "instruction": "List material risks, blockers, and requests for escalation. State who raised them when the source supports it and preserve their uncertainty",
+      "instruction": "List material risks, blockers, and requests for escalation. Attribute to speakers only when identified and preserve any stated uncertainty. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no risks or escalations were raised",
       "format": "list"
     },
     {
       "title": "Action items",
-      "instruction": "List commitments and leadership follow-ups. Include owners and due dates only when explicitly stated, and copy the supplied source tag beside each task",
+      "instruction": "List commitments and agreed leadership follow-ups. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     }
   ]
 }

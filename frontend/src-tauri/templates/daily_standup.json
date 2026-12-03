@@ -1,39 +1,33 @@
 {
-  "name": "Daily Standup",
-  "description": "Time-boxed daily updates for engineering/product teams.",
+  "name": "Daily standup",
+  "description": "Capture team updates, blockers, and follow-ups from a short daily check-in.",
   "sections": [
     {
-      "title": "Date",
-      "instruction": "YYYY-MM-DD",
-      "format": "string"
-    },
-    {
-      "title": "Attendees",
-      "instruction": "List of participants present",
-      "format": "list"
-    },
-    {
-      "title": "Yesterday",
-      "instruction": "What I completed yesterday (short bullets)",
+      "title": "Team updates",
+      "instruction": "Use one top-level bullet per person with a name or speaker label exactly as supplied. Attribute to speakers only when identified and group unnamed updates under Unattributed. Put completed work since the last standup under Done and planned work under Next as nested bullets. Omit missing Done or Next entries and skip people with no update. Do not repeat blockers or agreed tasks here. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no updates were shared",
       "format": "list",
-      "example_item_format": "| **Owner** | **Completed Work** |\n| --- | --- |"
-    },
-    {
-      "title": "Today",
-      "instruction": "Planned work for today (short bullets)",
-      "format": "list",
-      "example_item_format": "| **Owner** | **Planned Work** |\n| --- | --- |"
+      "item_format": "- Name or speaker label\n  - Done: completed work\n  - Next: planned work"
     },
     {
       "title": "Blockers",
-      "instruction": "Any impediments and owner if known",
-      "format": "list",
-      "item_format": "| **Owner** | **Blocker** | Impact |\n| --- | --- | --- |"
+      "instruction": "List each blocker and, when stated, who is affected and who can unblock it. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no blockers were raised",
+      "format": "list"
     },
     {
-      "title": "Notes",
-      "instruction": "Optional quick notes or announcements",
-      "format": "paragraph"
+      "title": "Action items",
+      "instruction": "List each agreed follow-up once, including tasks arising from blockers or deferred discussions. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
+      "format": "list",
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
+    },
+    {
+      "title": "Decisions",
+      "instruction": "List only confirmed decisions, not proposals. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no decisions were made",
+      "format": "list"
+    },
+    {
+      "title": "Parking lot",
+      "instruction": "List only topics deferred to a separate discussion. Put any agreed follow-up under Action items instead. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no topics were deferred",
+      "format": "list"
     }
   ]
 }

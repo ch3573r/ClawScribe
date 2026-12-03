@@ -244,6 +244,7 @@ async function page(attribution, segments, updatedSegments, { playback, toastErr
   const audio = { currentTime: 0, duration: 600, error: null, isPlaying: false, play() {}, pause() {}, seek() {}, ...playback };
   const { default: PageContent } = loadTsModule(source('app/meeting-details/page-content'), {
     react: hooks.react,
+    'next/navigation': { useRouter: () => ({ push() {} }) },
     'framer-motion': { motion: { div: 'div' } },
     sonner: { toast: { error: toastError } },
     '@/lib/meetingContext': { getMeetingContext: async () => '' },

@@ -1,51 +1,42 @@
 {
-  "name": "Project Sync / Status Update",
-  "description": "Weekly or bi-weekly project status meeting focusing on milestones and risks.",
+  "name": "Project sync / status update",
+  "description": "A project status meeting focused on progress, milestones, and risks.",
   "sections": [
     {
-      "title": "Meeting Date & Time",
-      "instruction": "Date, start/end time, facilitator name",
-      "format": "string"
-    },
-    {
       "title": "Attendees",
-      "instruction": "List attendees and their roles",
+      "instruction": "List user-confirmed attendees if supplied, otherwise speakers named in the transcript. Include a role only when stated. Cite the supplied source tags where available. Write \"None noted.\" without a bullet if no attendees were confirmed or speakers named",
       "format": "list"
     },
     {
-      "title": "Milestones & Status",
-      "instruction": "Current milestones with status and estimated completion date",
-      "format": "list",
-      "item_format": "| **Milestone** | **Status** | **ETA** |\n| --- | --- | --- |"
+      "title": "Milestones and status",
+      "instruction": "Use one bullet per milestone, with status and estimated completion date only when stated. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no milestones were discussed",
+      "format": "list"
     },
     {
-      "title": "Progress Summary",
-      "instruction": "Short paragraph summarizing progress since last sync meeting",
+      "title": "Progress summary",
+      "instruction": "Summarize stated progress since the last sync in one short paragraph. Cite the supplied source tags. Write \"None noted.\" without a bullet if no progress was reported",
       "format": "paragraph"
     },
     {
-      "title": "Top Risks & Mitigations",
-      "instruction": "List top risks with impact level, mitigation plan, and owner",
-      "format": "list",
-      "item_format": "| **Risk** | **Impact** | **Mitigation** | **Owner** |\n| --- | --- | --- | --- |"
+      "title": "Top risks and mitigations",
+      "instruction": "Use one bullet per risk, including its impact, mitigation, and owner only when stated. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no risks were raised",
+      "format": "list"
     },
     {
-      "title": "Key Decisions",
-      "instruction": "Decisions made in this meeting with rationale and timestamp",
-      "format": "list",
-      "item_format": "| **Decision** | **Rationale** | **Timestamp** |\n| --- | --- | --- |"
+      "title": "Key decisions",
+      "instruction": "List confirmed decisions and their stated rationale, keeping proposals separate. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no decisions were made",
+      "format": "list"
     },
     {
-      "title": "Action Items",
-      "instruction": "Tasks with owners, due dates, priority, and status",
+      "title": "Action items",
+      "instruction": "List each agreed task once. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "| **Owner** | **Task** | **Due Date** | **Priority** | **Status** |\n| --- | --- | --- | --- | --- |"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     },
     {
-      "title": "Related Documents",
-      "instruction": "Links to relevant documents, tickets, or designs discussed",
-      "format": "list",
-      "item_format": "| **Document Title** | **URL** | **Type** |\n| --- | --- | --- |"
+      "title": "Related documents",
+      "instruction": "List relevant documents, tickets, or designs mentioned. Include a link only if it appears in the transcript or supplied context. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no documents were mentioned",
+      "format": "list"
     }
   ]
 }

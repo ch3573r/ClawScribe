@@ -28,6 +28,7 @@ pub mod model;
 pub mod ms_auth_state;
 pub mod onenote;
 mod onenote_resume;
+pub(crate) mod passage_task;
 pub mod planner;
 pub mod reqwest_transport;
 mod resolution;

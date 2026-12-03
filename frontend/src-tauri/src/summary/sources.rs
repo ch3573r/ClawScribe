@@ -20,6 +20,20 @@ pub struct SummarySource {
 }
 
 impl SummarySource {
+    pub(crate) fn from_passage(rows: &[Transcript]) -> Option<Self> {
+        let first = rows.first()?;
+        let fingerprint = passage_fingerprint(rows);
+        Some(Self {
+            key: fingerprint[..24].to_string(),
+            transcript_id: first.id.clone(),
+            transcript_ids: rows.iter().map(|row| row.id.clone()).collect(),
+            fingerprint: format!("v2:{fingerprint}"),
+            timestamp: first
+                .audio_start_time
+                .filter(|v| v.is_finite() && *v >= 0.0),
+        })
+    }
+
     pub(crate) fn valid_reference(&self) -> bool {
         let fingerprint = self
             .fingerprint
@@ -102,15 +116,11 @@ fn annotate(rows: Vec<Transcript>, include_speaker_labels: bool) -> (String, Vec
     let mut text = String::new();
     let mut sources = Vec::new();
     for rows in groups {
-        let first = &rows[0];
-        let fingerprint = passage_fingerprint(&rows);
-        let timestamp = first
-            .audio_start_time
-            .filter(|v| v.is_finite() && *v >= 0.0);
+        let source = SummarySource::from_passage(&rows).expect("nonempty passage");
         text.push_str(&format!(
             "\n[S{} {}]\n",
             sources.len() + 1,
-            source_label(timestamp)
+            source_label(source.timestamp)
         ));
         let mut last_speaker = None;
         for row in &rows {
@@ -124,13 +134,7 @@ fn annotate(rows: Vec<Transcript>, include_speaker_labels: bool) -> (String, Vec
             text.push_str(&row.transcript);
             text.push('\n');
         }
-        sources.push(SummarySource {
-            key: fingerprint[..24].to_string(),
-            transcript_id: first.id.clone(),
-            transcript_ids: rows.iter().map(|r| r.id.clone()).collect(),
-            fingerprint: format!("v2:{fingerprint}"),
-            timestamp,
-        });
+        sources.push(source);
     }
     (text, sources)
 }
@@ -451,14 +455,24 @@ pub struct ResolvedSource {
 async fn resolve(pool: &SqlitePool, meeting: &str, key: &str) -> Result<ResolvedSource, String> {
     let source = saved_sources(pool, meeting).await?.into_iter().find(|s| s.key == key)
         .ok_or("This reference was not part of the saved summary. Regenerate the summary to refresh its sources.")?;
-    resolve_passage(pool, meeting, source).await
+    resolve_passage(pool, meeting, source, SourceOrigin::Summary).await
+}
+
+pub(crate) enum SourceOrigin {
+    Summary,
+    MarkedTask,
 }
 
 pub(crate) async fn resolve_passage(
     pool: &SqlitePool,
     meeting: &str,
     source: SummarySource,
+    origin: SourceOrigin,
 ) -> Result<ResolvedSource, String> {
+    let missing = match origin {
+        SourceOrigin::Summary => "The source transcript has been replaced. Regenerate the summary to refresh its references.",
+        SourceOrigin::MarkedTask => "The transcript passage for this task is no longer available.",
+    };
     let mut transaction = pool
         .begin()
         .await
@@ -467,7 +481,7 @@ pub(crate) async fn resolve_passage(
     for id in source.ids() {
         let row: Transcript = sqlx::query_as("SELECT * FROM transcripts WHERE meeting_id = ? AND id = ?")
             .bind(meeting).bind(id).fetch_optional(&mut *transaction).await.map_err(|_| "Could not read the source passage")?
-            .ok_or("The source transcript has been replaced. Regenerate the summary to refresh its references.")?;
+            .ok_or(missing)?;
         rows.push(row);
     }
     let stale = !matches_source(&source, &rows.iter().collect::<Vec<_>>());

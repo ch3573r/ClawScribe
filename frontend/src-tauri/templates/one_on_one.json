@@ -4,23 +4,23 @@
   "sections": [
     {
       "title": "Check-in",
-      "instruction": "Summarize how each person described their current workload and priorities. Attribute views to the speaker and cite the supplied source tags",
+      "instruction": "Summarize the workload and priorities described. Attribute to speakers only when identified. Cite the supplied source tags. Write \"None noted.\" without a bullet if no workload or priorities were discussed",
       "format": "paragraph"
     },
     {
       "title": "Feedback and support",
-      "instruction": "List specific feedback, examples, blockers, and requests for support. Keep feedback separate from commitments and cite the supplied source tag for each point",
+      "instruction": "List specific feedback, examples, blockers, and requests for support. Keep feedback separate from commitments. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no feedback or support needs were raised",
       "format": "list"
     },
     {
       "title": "Action items",
-      "instruction": "List agreed follow-ups. Copy the supplied source tag beside each task and include owners or dates only when explicitly stated",
+      "instruction": "List agreed follow-ups. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     },
     {
       "title": "Topics to revisit",
-      "instruction": "List concerns or questions left open, using only the supplied source tags that support them",
+      "instruction": "List concerns or questions left open. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no topics were left open",
       "format": "list"
     }
   ]

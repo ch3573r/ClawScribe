@@ -143,6 +143,8 @@ mod recording_save_tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("INSERT INTO meeting_task_marks (id, recording_id, start_seconds, text) VALUES ('mark', ?, 43.0, 'Notify the release team')")
+            .bind(id).execute(&pool).await.unwrap();
         let outcome = crate::audio::outcome::RecordingOutcome::default();
         let save = || {
             TranscriptsRepository::save_recording_handoff(
@@ -181,6 +183,12 @@ mod recording_save_tests {
                 .await
                 .unwrap();
         assert_eq!(pending.as_deref(), Some(id));
+        let pending_mark: Option<String> =
+            sqlx::query_scalar("SELECT recording_id FROM meeting_task_marks WHERE id = 'mark'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_mark.as_deref(), Some(id));
         sqlx::query("DROP TRIGGER fail_outcome")
             .execute(&pool)
             .await
@@ -211,10 +219,25 @@ mod recording_save_tests {
         assert_eq!(saved_link, link);
         assert_eq!(source, "recording");
         assert_eq!(duration, 93.5);
-        let context = crate::library::summary_bookmarks::append_context(&pool, id, String::new())
-            .await
-            .unwrap();
+        let context = crate::library::append_meeting_summary_context(
+            &pool,
+            id,
+            String::new(),
+            "standard_meeting",
+        )
+        .await
+        .unwrap();
         assert!(context.contains("[00:00:42] Check the deployment"));
+        assert!(context.ends_with("- [00:00:43] \"Notify the release team\""));
+        let no_tasks = crate::library::append_meeting_summary_context(
+            &pool,
+            id,
+            String::new(),
+            "psychatric_session",
+        )
+        .await
+        .unwrap();
+        assert!(no_tasks.ends_with("- [00:00:42] Check the deployment"));
         assert!(crate::library::calendar::read_snapshot(&pool, id)
             .await
             .unwrap()
@@ -268,9 +291,14 @@ mod recording_save_tests {
                 .unwrap();
         assert_eq!(saved_id, id);
         assert_eq!(
-            crate::library::summary_bookmarks::append_context(&pool, id, "Saved context".into())
-                .await
-                .unwrap(),
+            crate::library::append_meeting_summary_context(
+                &pool,
+                id,
+                "Saved context".into(),
+                "standard_meeting"
+            )
+            .await
+            .unwrap(),
             "Saved context"
         );
     }

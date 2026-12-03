@@ -13,6 +13,7 @@ interface PendingNotes {
   first_note: string | null;
   note_count: number;
   live_answer_count: number;
+  task_mark_count: number;
   include_in_summary: boolean;
 }
 
@@ -22,7 +23,7 @@ interface PendingNotesPage {
 }
 
 function entryName(entry: PendingNotes) {
-  return entry.folder_name || (entry.note_count || entry.live_answer_count ? "Recording with no folder name" : "Summary preference only");
+  return entry.folder_name || (entry.note_count || entry.live_answer_count || entry.task_mark_count ? "Recording with no folder name" : "Summary preference only");
 }
 
 export function PendingRecordingNotes({ disabled }: { disabled: boolean }) {
@@ -59,6 +60,7 @@ export function PendingRecordingNotes({ disabled }: { disabled: boolean }) {
         recordingId: selection.recording_id,
         noteCount: selection.note_count,
         liveAnswerCount: selection.live_answer_count,
+        taskMarkCount: selection.task_mark_count,
         includeInSummary: selection.include_in_summary,
       });
       setSelection(null);
@@ -91,8 +93,8 @@ export function PendingRecordingNotes({ disabled }: { disabled: boolean }) {
           <DialogTitle><span ref={title} tabIndex={-1}>{selection ? "Delete pending notes?" : "Pending recording notes"}</span></DialogTitle>
           <DialogDescription>
             {selection
-              ? "This permanently removes the selected recording’s notes and summary preference. They will be gone even if you recover the recording later. Its recording files stay as they are."
-              : "These notes await recovery. Keep them if their recording folder might have moved or become temporarily unavailable."}
+              ? "This permanently removes the selected recording’s notes, task marks, saved live answers, and summary preference. Its recording files stay as they are."
+              : "These notes and task marks await recovery. Keep them if their recording folder might have moved or become temporarily unavailable."}
           </DialogDescription>
         </DialogHeader>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -100,10 +102,11 @@ export function PendingRecordingNotes({ disabled }: { disabled: boolean }) {
           <>
             <p className="break-words text-sm font-medium" title={selection.recording_id}>{entryName(selection)}</p>
             {selection.first_note && <p className="line-clamp-2 break-words text-sm text-muted-foreground">{selection.first_note}</p>}
+            {selection.task_mark_count > 0 && <p className="text-sm text-muted-foreground">{selection.task_mark_count} task {selection.task_mark_count === 1 ? "mark" : "marks"}</p>}
             <DialogFooter>
               <Button autoFocus variant="outline" disabled={busy} onClick={() => { setSelection(null); setError(""); title.current?.focus(); }}>Cancel</Button>
               <Button variant="destructive" disabled={disabled || busy} onClick={confirm}>
-                {busy ? "Deleting…" : "Delete notes and preference"}
+                {busy ? "Deleting…" : "Delete pending notes"}
               </Button>
             </DialogFooter>
           </>
@@ -117,6 +120,7 @@ export function PendingRecordingNotes({ disabled }: { disabled: boolean }) {
                       <p className="break-words font-medium" title={entry.recording_id}>{entryName(entry)}</p>
                       <p className="text-muted-foreground">{entry.note_count} {entry.note_count === 1 ? "note" : "notes"}{entry.include_in_summary ? " · Summary priorities enabled" : ""}</p>
                       {entry.live_answer_count > 0 && <p className="text-muted-foreground">{entry.live_answer_count} saved live {entry.live_answer_count === 1 ? "answer" : "answers"}</p>}
+                      {entry.task_mark_count > 0 && <p className="text-muted-foreground">{entry.task_mark_count} task {entry.task_mark_count === 1 ? "mark" : "marks"}</p>}
                       {entry.first_note && <p className="line-clamp-2 break-words">{entry.first_note}</p>}
                     </div>
                     <Button variant="outline" size="sm" disabled={disabled} onClick={() => setSelection(entry)}>Review removal</Button>

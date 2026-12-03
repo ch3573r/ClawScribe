@@ -1,32 +1,32 @@
 {
-  "name": "Standard Meeting Notes",
-  "description": "A standard template for general meetings, focusing on key outcomes and actions.",
+  "name": "Standard meeting notes",
+  "description": "General meeting notes focused on key outcomes and actions.",
   "sections": [
     {
       "title": "Summary",
-      "instruction": "Provide a brief, one-paragraph executive summary of the entire meeting.",
+      "instruction": "Give a one-paragraph overview of the meeting and its main outcomes. Cite the supplied source tags. Write \"None noted.\" without a bullet if there is no substantive content to summarize",
       "format": "paragraph"
     },
     {
-      "title": "Key Decisions",
-      "instruction": "List the most important decisions made during the meeting.",
+      "title": "Key decisions",
+      "instruction": "List the most important confirmed decisions. Keep proposals separate from decisions and put unresolved proposals in Discussion highlights. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no decisions were made",
       "format": "list"
     },
     {
-      "title": "Action Items",
-      "instruction": "List every task someone agreed to do or said needs doing, with its owner and due date. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is given. Do not list open questions here.",
+      "title": "Action items",
+      "instruction": "List every task someone agreed to do or said needs doing. Do not list open questions here. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
     },
     {
-      "title": "Open Questions",
-      "instruction": "List questions raised that were left unanswered and points the participants said still need to be found out or clarified.",
+      "title": "Open questions",
+      "instruction": "List questions left unanswered and points participants said still need clarification. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no questions were left open",
       "format": "list"
     },
     {
-      "title": "Discussion Highlights",
-      "instruction": "Summarize the main topics of discussion, key arguments, and important insights.",
-      "format": "paragraph"
+      "title": "Discussion highlights",
+      "instruction": "Summarize the main topics, key arguments, and insights. Mark proposals as proposals and attribute to speakers only when identified. Copy the supplied source tag beside each point. Write \"None noted.\" without a bullet if no substantive topics were discussed",
+      "format": "list"
     }
   ]
 }

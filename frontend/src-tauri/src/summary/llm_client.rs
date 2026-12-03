@@ -732,6 +732,36 @@ pub(crate) async fn resolve_configured_text(
     }
 }
 
+pub(crate) const LOCAL_ONLY_DRAFT_BLOCKED: &str =
+    "Automatic task drafts cannot use the saved provider because its destination is not verified as local.";
+
+/// Only these providers can resolve to a loopback destination; the endpoint is
+/// still checked after resolution. The generic OpenAI-compatible provider can
+/// fall back to the OpenAI key slot, so it always needs an explicit click.
+fn can_be_local(provider: &LLMProvider) -> bool {
+    matches!(
+        provider,
+        LLMProvider::BuiltInAI | LLMProvider::Ollama | LLMProvider::CustomOpenAI
+    )
+}
+
+#[cfg(test)]
+mod local_only_tests {
+    use super::*;
+
+    #[test]
+    fn only_endpoint_providers_can_be_local() {
+        for name in ["codex", "claude-code", "antigravity", "openai", "claude", "groq", "openrouter", "openai-compatible"] {
+            let provider = LLMProvider::from_str(name).unwrap();
+            assert!(!can_be_local(&provider), "{name} must never auto-draft");
+        }
+        for name in ["builtin-ai", "ollama", "custom-openai"] {
+            let provider = LLMProvider::from_str(name).unwrap();
+            assert!(can_be_local(&provider), "{name} may be local");
+        }
+    }
+}
+
 /// A destination that the one-attempt transport can pin to the reviewed request.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct NoteDestination {
@@ -770,6 +800,38 @@ impl ResolvedText {
             allow_unencrypted,
         })
     }
+
+    fn loopback_endpoint(&self) -> Result<Option<url::Url>, String> {
+        if self.provider == LLMProvider::BuiltInAI {
+            return Ok(None);
+        }
+        self.note_destination()
+            .ok()
+            .and_then(|destination| destination.endpoint)
+            .and_then(|endpoint| super::request_config::canonical_endpoint(&endpoint).ok())
+            .filter(super::request_config::is_loopback)
+            .map(Some)
+            .ok_or_else(|| LOCAL_ONLY_DRAFT_BLOCKED.into())
+    }
+}
+
+enum TextDispatch {
+    Configured,
+    Reviewed(
+        NoteDestination,
+        futures_util::future::BoxFuture<'static, Result<(), String>>,
+    ),
+    LocalOnly,
+}
+
+impl TextDispatch {
+    fn for_permission(allow_remote: bool) -> Self {
+        if allow_remote {
+            Self::Configured
+        } else {
+            Self::LocalOnly
+        }
+    }
 }
 
 pub(crate) async fn dispatch_resolved_text(
@@ -778,7 +840,7 @@ pub(crate) async fn dispatch_resolved_text(
     user: String,
     token: &CancellationToken,
 ) -> Result<ConfiguredTextReply, String> {
-    dispatch_text(resolved, system, user, token, None).await
+    dispatch_text(resolved, system, user, token, TextDispatch::Configured).await
 }
 
 pub(crate) async fn dispatch_reviewed_text(
@@ -797,7 +859,7 @@ pub(crate) async fn dispatch_reviewed_text(
         system,
         user,
         token,
-        Some((destination.clone(), preflight)),
+        TextDispatch::Reviewed(destination.clone(), preflight),
     )
     .await
 }
@@ -807,29 +869,31 @@ async fn dispatch_text(
     system: String,
     user: String,
     token: &CancellationToken,
-    reviewed: Option<(
-        NoteDestination,
-        futures_util::future::BoxFuture<'static, Result<(), String>>,
-    )>,
+    dispatch: TextDispatch,
 ) -> Result<ConfiguredTextReply, String> {
     let deadline = resolved.deadline;
     supervise(token, deadline, Duration::from_secs(5), move |token| async move {
-        let reviewed = match reviewed {
-            Some((destination, verify)) => {
+        let (endpoint, single_attempt, local_only) = match dispatch {
+            TextDispatch::Configured => (None, false, false),
+            TextDispatch::Reviewed(destination, verify) => {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => return Err("Answer cancelled".into()),
                     result = verify => result?,
                 }
-                Some(destination)
+                let endpoint = destination.endpoint.as_deref()
+                    .map(super::request_config::canonical_endpoint).transpose()?;
+                (endpoint, true, false)
             }
-            None => None,
+            // Check the frozen execution destination before any provider can send data.
+            TextDispatch::LocalOnly => (resolved.loopback_endpoint()?, true, true),
         };
         let text = match resolved.execution {
             TextExecution::ClaudeCode(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Antigravity(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Compatible(provider) => {
-                let provider = if reviewed.is_some() { provider.into_reviewed()? } else { provider };
+                let provider = if local_only { provider.into_loopback()? }
+                    else if single_attempt { provider.into_reviewed()? } else { provider };
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => return Err("Answer cancelled".into()),
@@ -838,17 +902,19 @@ async fn dispatch_text(
             }
             TextExecution::Codex(provider) => provider.run_text_prompt_cancellable(&format!("{system}\n\n{user}"), &token).await?,
             TextExecution::Generic { api_key, ollama_endpoint, app_data_dir } => {
-                let client = if reviewed.is_some() {
-                    super::request_config::direct_client().http1_only().build()
-                        .map_err(|_| "Cannot initialize reviewed connection")?
+                let client = if single_attempt {
+                    let builder = match (local_only, endpoint.as_ref()) {
+                        (true, Some(url)) => super::request_config::direct_loopback_client(url)?,
+                        _ => super::request_config::direct_client(),
+                    };
+                    builder.http1_only().build().map_err(|_| "Cannot initialize direct connection")?
                 } else {
                     Client::new()
                 };
-                let url = reviewed.as_ref().and_then(|dest| dest.endpoint.as_deref())
-                    .map(super::request_config::canonical_endpoint).transpose()?;
-                let route = reviewed.as_ref().map(|_| SummaryDispatch {
+                // For local-only Ollama, skip the metadata request that would use a general HTTP client.
+                let route = single_attempt.then_some(SummaryDispatch {
                     single_attempt: true,
-                    endpoint: url.as_ref(),
+                    endpoint: endpoint.as_ref(),
                     ollama_context_tokens: Some(resolved.budget.context_tokens),
                     check: None,
                 });
@@ -889,6 +955,7 @@ pub(crate) async fn generate_configured_text<R: tauri::Runtime>(
         model_name,
         system,
         user,
+        true,
         &CancellationToken::new(),
     )
     .await
@@ -901,6 +968,7 @@ pub(crate) async fn generate_configured_text_cancellable<R: tauri::Runtime>(
     model_name: &str,
     system: &str,
     user: &str,
+    allow_remote: bool,
     token: &CancellationToken,
 ) -> Result<ConfiguredTextReply, String> {
     let started = tokio::time::Instant::now();
@@ -908,6 +976,10 @@ pub(crate) async fn generate_configured_text_cancellable<R: tauri::Runtime>(
         return Err("Answer cancelled before configuration".into());
     }
     let provider = LLMProvider::from_str(model)?;
+    // Providers that can never be loopback are refused before any setup runs.
+    if !allow_remote && !can_be_local(&provider) {
+        return Err(LOCAL_ONLY_DRAFT_BLOCKED.into());
+    }
     let environment = TextEnvironment::from_app(app, &provider)?;
     let resolved = resolve_configured_text(
         state.db_manager.pool(),
@@ -918,7 +990,14 @@ pub(crate) async fn generate_configured_text_cancellable<R: tauri::Runtime>(
         token,
     )
     .await?;
-    dispatch_resolved_text(resolved, system.into(), user.into(), token).await
+    dispatch_text(
+        resolved,
+        system.into(),
+        user.into(),
+        token,
+        TextDispatch::for_permission(allow_remote),
+    )
+    .await
 }
 #[cfg(test)]
 mod response_tests {
@@ -982,6 +1061,137 @@ mod response_tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_only_drafts_reject_saved_remote_and_suffixed_localhost_routes() {
+        use crate::database::repositories::setting::SettingsRepository;
+        let pool = config_pool("https://gateway.example.com/v1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = CancellationToken::new();
+        for ollama in [
+            "http://gateway.example.com:11434",
+            "http://server.localhost:11434",
+        ] {
+            SettingsRepository::save_model_config(
+                &pool,
+                "ollama",
+                "test-model",
+                "test-model",
+                Some(ollama),
+            )
+            .await
+            .unwrap();
+            let resolved = resolve_configured_text(
+                &pool,
+                TextEnvironment::local(dir.path().into()),
+                "ollama",
+                "test-model",
+                tokio::time::Instant::now(),
+                &token,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resolved.loopback_endpoint().unwrap_err(),
+                LOCAL_ONLY_DRAFT_BLOCKED
+            );
+            let error = dispatch_text(
+                resolved,
+                "system".into(),
+                "synthetic passage".into(),
+                &token,
+                TextDispatch::for_permission(false),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, LOCAL_ONLY_DRAFT_BLOCKED);
+        }
+        let resolved = resolve_configured_text(
+            &pool,
+            TextEnvironment::local(dir.path().into()),
+            "custom-openai",
+            "test-model",
+            tokio::time::Instant::now(),
+            &token,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.loopback_endpoint().unwrap_err(),
+            LOCAL_ONLY_DRAFT_BLOCKED
+        );
+        let error = dispatch_text(
+            resolved,
+            "system".into(),
+            "synthetic passage".into(),
+            &token,
+            TextDispatch::for_permission(false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LOCAL_ONLY_DRAFT_BLOCKED);
+    }
+
+    #[tokio::test]
+    async fn local_only_text_uses_direct_loopback_transport_without_redirects() {
+        use crate::database::repositories::setting::SettingsRepository;
+        for (provider, path) in [
+            ("ollama", "/api/chat"),
+            ("custom-openai", "/v1/chat/completions"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirected = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+            let pool = config_pool(&format!("{base}/v1")).await;
+            SettingsRepository::save_model_config(
+                &pool,
+                provider,
+                "test-model",
+                "test-model",
+                Some(&base),
+            )
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let token = CancellationToken::new();
+            let resolved = resolve_configured_text(
+                &pool,
+                TextEnvironment::local(dir.path().into()),
+                provider,
+                "test-model",
+                tokio::time::Instant::now(),
+                &token,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resolved.loopback_endpoint().unwrap().unwrap().path(), path);
+            let location = format!("http://{}/redirected", redirected.local_addr().unwrap());
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_test_request(&mut socket).await;
+                assert!(request.starts_with(&format!("POST {path} HTTP/1.1")));
+                assert!(request.contains("synthetic passage"));
+                socket.write_all(format!("HTTP/1.1 307 Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            };
+            let send = dispatch_text(
+                resolved,
+                "system".into(),
+                "synthetic passage".into(),
+                &token,
+                TextDispatch::for_permission(false),
+            );
+            let ((), reply) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, send) })
+                    .await
+                    .unwrap();
+            assert!(reply.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), redirected.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

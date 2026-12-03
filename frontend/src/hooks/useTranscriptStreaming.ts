@@ -46,18 +46,15 @@ export function useTranscriptStreaming(
     return () => clearInterval(timer);
   }, [latestId, latestText, isRecording, enableStreaming]);
 
-  /**
-   * Get the display text for a segment, with streaming effect if applicable
-   */
-  const getDisplayText = (segment: TranscriptSegmentData): string => {
-    if (isRecording && enableStreaming && streamingSegment && segment.id === streamingSegment.id && segment.text === streamingSegment.fullText) {
-      return streamingSegment.visibleText;
-    }
-    return segment.text;
-  };
+  const reveal = streamingSegment?.id === latestId && streamingSegment?.fullText === latestText
+    ? streamingSegment : null;
+  const isRevealing = isRecording && enableStreaming && latestText !== undefined &&
+    latestText.length > INITIAL_CHARS && reveal?.visibleText !== latestText;
 
   return {
-    streamingSegmentId: streamingSegment?.id ?? null,
-    getDisplayText,
+    // A finished reveal is a normal row even if no new segment arrives.
+    streamingSegmentId: isRevealing ? latestId : null,
+    getDisplayText: (segment: TranscriptSegmentData): string =>
+      isRevealing && segment.id === latestId ? reveal?.visibleText ?? segment.text : segment.text,
   };
 }

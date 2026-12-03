@@ -13,7 +13,7 @@ function nodes(root) {
 
 test('reviewed actions edit and save offline with stable IDs and provenance', async () => {
   const harness = createHookHarness();
-  const suggested = { id: 'saved-id', title: 'Bericht senden', owner: null, dueDate: null, done: false, sourceKey: 'abc123', legacyAction: null };
+  const suggested = { id: 'saved-id', title: 'Bericht senden', details: 'Include the dates.', owner: null, dueDate: null, done: false, sourceKey: 'abc123', legacyAction: null };
   let persisted = [];
   let open = true;
   const calls = [];
@@ -24,6 +24,7 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
     '@/components/ui/checkbox': names('Checkbox'),
     '@/components/ui/input': names('Input'),
     '@/components/ui/label': names('Label'),
+    '@/components/ui/textarea': names('Textarea'),
     '@/components/ui/dialog': names('Dialog DialogContent DialogDescription DialogFooter DialogHeader DialogTitle'),
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       calls.push([command, args]);
@@ -49,6 +50,10 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   await flush();
   item('Input', 'action-title-saved-id').props.onChange({ target: { value: 'Bericht morgen senden' } });
   item('Input', 'action-owner-saved-id').props.onChange({ target: { value: 'Dana' } });
+  const details = item('Textarea', 'action-details-saved-id');
+  assert.equal(details.props.value, 'Include the dates.');
+  assert.equal(details.props.maxLength, 4000);
+  details.props.onChange({ target: { value: 'Confirm the dates.\nInclude the agenda.' } });
   item('Input', 'action-date-saved-id').props.onChange({ target: { value: '2026-11-30' } });
   item('Checkbox', 'action-done-saved-id').props.onCheckedChange(true);
   render().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
@@ -66,6 +71,7 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   render();
   await flush();
   assert.equal(item('Input', 'action-title-saved-id').props.value, 'Bericht morgen senden');
+  assert.equal(item('Textarea', 'action-details-saved-id').props.value, 'Confirm the dates.\nInclude the agenda.');
   assert.equal(calls.filter(([command]) => command === 'get_meeting_export_history').length, 2);
   assert.ok(render().some(node => node.type === 'p' && node.props.children?.includes('Planner')));
   assert.deepEqual(calls.filter(([command]) => command !== 'get_meeting_export_history').map(([command]) => command), ['get_reviewed_action_editor', 'suggest_meeting_actions', 'save_reviewed_meeting_actions', 'get_reviewed_action_editor']);

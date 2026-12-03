@@ -79,13 +79,17 @@ const ENGINE_NAMES: Record<string, string> = {
 };
 
 export function endpointHost(endpoint: string | null | undefined): string | null {
-  if (!endpoint) return null;
-  const match = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^:/?#]+)/i.exec(endpoint.trim());
-  return match ? match[1].toLowerCase() : null;
+  if (!endpoint || !/^https?:\/\//i.test(endpoint.trim())) return null;
+  try {
+    return new URL(endpoint.trim()).hostname || null;
+  } catch {
+    return null;
+  }
 }
 
 export function isLoopbackHost(host: string): boolean {
-  return host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || host === "::1" || host === "[::1]";
+  const ipv4Loopback = /^127(?:\.\d{1,3}){3}$/.test(host) && host.split('.').every(octet => Number(octet) <= 255);
+  return host === "localhost" || ipv4Loopback || host === "::1" || host === "[::1]";
 }
 
 export type ProviderKind = "none" | "local" | "remote" | "unknown";

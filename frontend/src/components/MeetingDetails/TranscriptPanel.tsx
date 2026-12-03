@@ -10,6 +10,10 @@ import { findTranscriptMatches, normalizeFindQuery, stepMatch } from '@/lib/tran
 import { TranscriptFind } from './TranscriptFind';
 import { TranscriptCorrections } from './TranscriptCorrections';
 import { MeetingBookmarks } from './MeetingBookmarks';
+import { PassageTaskPopover } from './PassageTaskPopover';
+import { TASK_MARK_MISSING, taskMarkError, taskMarkOverlaps, type TaskMark, type TranscriptPassage } from '@/lib/transcript-passage';
+import { listMeetingTaskMarks, removeMeetingTaskMark } from '@/services/meetingActionsService';
+import { TaskMarkBadge } from '@/components/TaskMarkBadge';
 import { Button } from '@/components/ui/button';
 import type { PlayerBindings } from '@/lib/player-bindings';
 import type { TranscriptTextPatch } from '@/lib/meetingTranscripts';
@@ -68,6 +72,7 @@ interface TranscriptPanelProps {
   findOpenRequest?: number;
   bookmarkRequest?: number;
   onBookmarksChange?: (bookmarks: MeetingBookmark[]) => void;
+  onOpenTask?: (actionId: string) => void;
 }
 
 export function TranscriptPanel({
@@ -115,6 +120,7 @@ export function TranscriptPanel({
   findOpenRequest = 0,
   bookmarkRequest = 0,
   onBookmarksChange,
+  onOpenTask,
 }: TranscriptPanelProps) {
   const getPlaybackTime = playbackClock?.getSnapshot ?? (initialTime === undefined ? undefined : () => initialTime);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -131,6 +137,10 @@ export function TranscriptPanel({
     setBookmarkStart(seconds);
     setBookmarkOpen(true);
   }, []);
+  const [taskSession, setTaskSession] = useState<{ meetingId: string; anchor: HTMLButtonElement; anchorRect: DOMRect; passage: TranscriptPassage } | null>(null);
+  const markTask = useCallback((segmentId: string, anchor: HTMLButtonElement, selection?: TranscriptPassage) => {
+    if (meetingId) setTaskSession({ meetingId, anchor, anchorRect: anchor.getBoundingClientRect(), passage: selection ?? { transcriptIds: [segmentId] } });
+  }, [meetingId]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [findIndex, setFindIndex] = useState(-1);
@@ -174,6 +184,71 @@ export function TranscriptPanel({
     const hydrated = new Map(convertedSegments.map(row => [row.id, row]));
     return completeTimeline.map(row => hydrated.get(row.id) ?? row);
   }, [completeTimeline, convertedSegments]);
+  const [marks, setMarks] = useState<{ meetingId: string; entries: TaskMark[]; error?: boolean } | null>(null);
+  const [marksRevision, refreshMarks] = useState(0);
+  const markMeeting = !isRecording ? meetingId : undefined;
+  const currentMarkMeeting = useRef(markMeeting);
+  currentMarkMeeting.current = markMeeting;
+  const markPanelMounted = useRef(false);
+  const [loadingMarksFor, setLoadingMarksFor] = useState<string>();
+  const loadingMarks = Boolean(markMeeting && loadingMarksFor === markMeeting);
+  useEffect(() => {
+    markPanelMounted.current = true;
+    return () => { markPanelMounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!markMeeting) return;
+    let active = true;
+    const isCurrent = () => active && currentMarkMeeting.current === markMeeting;
+    setLoadingMarksFor(markMeeting);
+    void listMeetingTaskMarks(markMeeting).then(entries => {
+      if (isCurrent()) setMarks({ meetingId: markMeeting, entries });
+    }).catch(() => {
+      if (isCurrent()) setMarks({ meetingId: markMeeting, entries: [], error: true });
+    }).finally(() => {
+      if (isCurrent()) setLoadingMarksFor(undefined);
+    });
+    return () => { active = false; };
+  }, [markMeeting, marksRevision]);
+  const visibleMarks = marks?.meetingId === markMeeting ? marks : null;
+  const { taskMarksBySegment, unmatchedMarks } = useMemo(() => {
+    const taskMarksBySegment = new Map<string, TaskMark[]>();
+    const matched = new Set<string>();
+    for (const row of displayedSegments) {
+      const overlapping = visibleMarks?.entries.filter(mark => taskMarkOverlaps(mark, row));
+      if (overlapping?.length) {
+        taskMarksBySegment.set(row.id, overlapping);
+        overlapping.forEach(mark => matched.add(mark.id));
+      }
+    }
+    return { taskMarksBySegment, unmatchedMarks: visibleMarks?.entries.filter(mark => !matched.has(mark.id)) ?? [] };
+  }, [displayedSegments, visibleMarks]);
+  const removingMarks = useRef(new Set<string>());
+  const [removingIds, setRemovingIds] = useState<ReadonlySet<string>>(new Set());
+  const focusTranscriptPanel = useCallback(() => panelRef.current?.focus({ preventScroll: true }), []);
+  const removeTaskMark = useCallback(async (id: string, onRemoved?: () => void) => {
+    const isCurrent = () => markPanelMounted.current && currentMarkMeeting.current === markMeeting;
+    if (!markMeeting || !isCurrent() || removingMarks.current.has(id)) return;
+    removingMarks.current.add(id);
+    setRemovingIds(new Set(removingMarks.current));
+    try {
+      await removeMeetingTaskMark(markMeeting, id);
+    } catch (error) {
+      const message = taskMarkError(error, 'Could not remove the task mark');
+      if (message !== TASK_MARK_MISSING) {
+        if (isCurrent()) toast.error(message);
+        return;
+      }
+    } finally {
+      removingMarks.current.delete(id);
+      if (markPanelMounted.current) setRemovingIds(new Set(removingMarks.current));
+    }
+    if (!isCurrent()) return;
+    setMarks(previous => previous?.meetingId === markMeeting
+      ? { ...previous, entries: previous.entries.filter(mark => mark.id !== id) } : previous);
+    (onRemoved ?? focusTranscriptPanel)();
+  }, [markMeeting, focusTranscriptPanel]);
+  const transcriptLoaded = !isLoadingTranscript && Boolean(completeTimeline || (!isLoadingMore && !hasMore));
   const editSegment = useCallback((id: string) => {
     const segment = displayedSegments.find(row => row.id === id);
     if (segment) setEditing(segment);
@@ -281,6 +356,14 @@ export function TranscriptPanel({
       {meetingId && <MeetingBookmarks key={meetingId} meetingId={meetingId} focusedBookmark={focusedBookmark} getPlaybackTime={getPlaybackTime}
         initialTime={bookmarkStart} duration={recordingDuration} onSeek={onSeekToTime} addOpen={bookmarkOpen} onAddOpenChange={setBookmarkOpen} onBookmarksChange={onBookmarksChange}
         onReturnFocus={() => (bookmarkAnchor.current?.isConnected ? bookmarkAnchor.current : panelRef.current)?.focus()} />}
+      {meetingId && !isRecording && taskSession?.meetingId === meetingId && <PassageTaskPopover
+        meetingId={meetingId} anchor={taskSession.anchor} anchorRect={taskSession.anchorRect} passage={taskSession.passage}
+        onClose={() => setTaskSession(null)}
+        onReturnFocus={() => (taskSession.anchor.isConnected ? taskSession.anchor : panelRef.current)?.focus()}
+        onAdded={actionId => {
+          setTaskSession(null);
+          toast.success('Task added', { action: onOpenTask ? { label: 'Open', onClick: () => onOpenTask(actionId) } : undefined });
+        }} />}
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
@@ -291,6 +374,30 @@ export function TranscriptPanel({
           highlightedSpeaker={highlightedSpeaker}
           onEditSegment={meetingId && !isRecording ? editSegment : undefined}
           onBookmarkSegment={meetingId && !isRecording ? bookmarkSegment : undefined}
+          onMarkTask={meetingId && !isRecording ? markTask : undefined}
+          onRemoveTaskMark={markMeeting ? removeTaskMark : undefined}
+          taskMarksBySegment={taskMarksBySegment}
+          removingTaskMarks={removingIds}
+          beforeTranscript={visibleMarks?.error ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+              Could not load task marks.
+              <Button type="button" variant="outline" size="sm" disabled={loadingMarks} aria-busy={loadingMarks}
+                onClick={() => {
+                  if (!loadingMarks && markMeeting) {
+                    setLoadingMarksFor(markMeeting);
+                    refreshMarks(value => value + 1);
+                  }
+                }}>Try again</Button>
+            </div>
+          ) : transcriptLoaded && unmatchedMarks.length > 0 ? (
+            <div className="space-y-1 pb-2">
+              <p className="text-xs text-muted-foreground">Task marks without a transcript row</p>
+              <div className="flex flex-wrap gap-1">
+                {unmatchedMarks.map(mark => <TaskMarkBadge key={mark.id} mark={mark} showPreview
+                  busy={removingIds.has(mark.id)} onRemove={removeTaskMark} onRemoved={focusTranscriptPanel} />)}
+              </div>
+            </div>
+          ) : undefined}
           segments={displayedSegments}
           emptyState={emptyState}
           isRecording={isRecording}
