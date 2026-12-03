@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use tauri::Emitter;
 
 use crate::exports::markdown_notes::{
@@ -32,7 +32,7 @@ pub struct ReviewedAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<SummarySource>,
+    pub(super) source: Option<SummarySource>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -595,7 +595,7 @@ pub async fn resolve_reviewed_action_source(
     resolve_action_source(state.db_manager.pool(), &meeting_id, &action_id, &key).await
 }
 
-async fn resolve_action_source(
+pub(super) async fn resolve_action_source(
     pool: &SqlitePool,
     meeting_id: &str,
     action_id: &str,
@@ -689,29 +689,10 @@ async fn save_checked(
     expected_revision: Option<&str>,
 ) -> Result<(), String> {
     validate_dismissals(&dismissed)?;
-    // Snapshot the existing evidence and the current generation in the same
-    // transaction. Fields supplied by the editor never replace saved evidence.
-    let mut transaction = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| "Could not save meeting actions.")?;
-    let previous: Option<String> =
-        sqlx::query_scalar("SELECT reviewed_actions FROM active_meetings WHERE id = ?")
-            .bind(meeting_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|_| "Could not load meeting actions.")?
-            .ok_or("Meeting no longer exists.")?;
-    if expected_revision.is_some_and(|expected| revision(previous.as_deref()) != expected) {
-        return Err("Meeting actions changed. Reload the latest actions before saving.".into());
-    }
-    let mut saved = previous
-        .as_deref()
-        .map(decode_saved)
-        .transpose()?
-        .unwrap_or_default();
+    // Fields supplied by the editor never replace saved evidence.
+    let (mut transaction, mut saved) =
+        begin_action_save(pool, meeting_id, expected_revision).await?;
     merge_dismissals(&mut saved, &actions, dismissed);
-    validate_dismissals(&saved.dismissed)?;
     let mut previous: HashMap<_, _> = saved
         .actions
         .into_iter()
@@ -725,7 +706,6 @@ async fn save_checked(
             action.legacy_action = original.legacy_action;
         }
     }
-    validate(&mut actions)?;
     if actions
         .iter()
         .any(|action| action.source_key.is_some() && action.source.is_none())
@@ -753,8 +733,48 @@ async fn save_checked(
             }
         }
     }
+    saved.actions = actions;
+    persist_actions(transaction, meeting_id, saved).await
+}
+
+pub(super) async fn begin_action_save(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<(Transaction<'static, Sqlite>, SavedActions), String> {
+    // Check the revision under the same write lock used to save the actions.
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| "Could not save meeting actions.")?;
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT reviewed_actions FROM active_meetings WHERE id = ?")
+            .bind(meeting_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| "Could not load meeting actions.")?
+            .ok_or("Meeting no longer exists.")?;
+    if expected_revision.is_some_and(|expected| revision(previous.as_deref()) != expected) {
+        return Err("Meeting actions changed. Reload the latest actions before saving.".into());
+    }
+    let saved = previous
+        .as_deref()
+        .map(decode_saved)
+        .transpose()?
+        .unwrap_or_default();
+    Ok((transaction, saved))
+}
+
+pub(super) async fn persist_actions(
+    mut transaction: Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    mut saved: SavedActions,
+) -> Result<(), String> {
+    validate(&mut saved.actions)?;
+    validate_dismissals(&saved.dismissed)?;
     // Keep the existing array shape required by the SQLite column and backups.
-    let stored: Vec<_> = actions
+    let stored: Vec<_> = saved
+        .actions
         .into_iter()
         .map(StoredAction::Reviewed)
         .chain(saved.dismissed.into_iter().map(StoredAction::Dismissed))

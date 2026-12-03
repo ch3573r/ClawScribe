@@ -10,13 +10,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { Button } from "./ui/button";
 import { SpeakerLabelPopover, SpeakerDot } from "./MeetingDetails/SpeakerLabelPopover";
 import { buildSpeakerCatalog, getSpeakerColor, speakerLabel, type SpeakerDetails } from "@/lib/speaker-labels";
-import { BookmarkPlus, Pencil } from "lucide-react";
+import { BookmarkPlus, ListTodo, Pencil } from "lucide-react";
+import { selectedTranscriptPassage, type TranscriptPassage } from "@/lib/transcript-passage";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 import { splitForHighlight } from "@/lib/transcript-find";
 import { activePlaybackSegment, indexPlaybackRanges } from "@/hooks/transcript-playback";
 import { usePlaybackTime, type PlaybackClock } from "@/hooks/useAudioPlayer";
+
+type MarkTask = (segmentId: string, anchor: HTMLButtonElement, selection?: TranscriptPassage) => void;
 
 export interface VirtualizedTranscriptViewProps {
     speakerSegments?: TranscriptSegmentData[];
@@ -26,6 +29,7 @@ export interface VirtualizedTranscriptViewProps {
     focusedSource?: { id: string; request: number };
     onEditSegment?: (id: string) => void;
     onBookmarkSegment?: (seconds: number, anchor: HTMLButtonElement) => void;
+    onMarkTask?: MarkTask;
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     /** Saved-meeting empty state; recording keeps its live status. */
@@ -110,6 +114,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onSeekToTime,
     onEdit,
     onBookmark,
+    onMarkTask,
+    taskUsesSelection,
     originalText,
     highlight,
     isFindCurrent = false,
@@ -118,6 +124,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     isFindCurrent?: boolean;
     onEdit?: (id: string) => void;
     onBookmark?: (seconds: number, anchor: HTMLButtonElement) => void;
+    onMarkTask?: MarkTask;
+    taskUsesSelection?: boolean;
     originalText?: string | null;
     id: string;
     timestamp: number;
@@ -148,6 +156,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const hasTimestamp = Number.isFinite(timestamp) && timestamp >= 0;
     const canSeek = Boolean(onSeekToTime && hasTimestamp);
     const canBookmark = Boolean(onBookmark && hasTimestamp);
+    const canMarkTask = Boolean(onMarkTask && text.trim());
+    const markTaskLabel = taskUsesSelection ? 'Mark selected text as task' : 'Mark as task';
 
     const seekToSegment = () => {
         if (canSeek) {
@@ -196,10 +206,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
                             <p className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
                         </div>
                     ) : (
-                        <p className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
+                        <p data-passage-text={canMarkTask || undefined} className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
                     )}
                 </div>
-                {(onEdit || canBookmark) && <div className="flex shrink-0 items-center gap-1">
+                {(onEdit || canBookmark || canMarkTask) && <div className="flex shrink-0 items-center gap-1">
                     {onEdit && originalText != null && originalText !== text && <span className="text-xs text-primary">Edited</span>}
                     {canBookmark && <Tooltip><TooltipTrigger asChild>
                       <Button variant="ghost" size="icon" type="button" onClick={event => onBookmark?.(timestamp, event.currentTarget)} className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100" aria-label={`Add bookmark at ${formatRecordingTime(timestamp).slice(1, -1)}`}><BookmarkPlus className="h-3.5 w-3.5" /></Button>
@@ -207,6 +217,14 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     {onEdit && <Tooltip><TooltipTrigger asChild>
                       <Button variant="ghost" size="icon" type="button" onClick={() => onEdit(id)} className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100" aria-label="Edit segment"><Pencil className="h-3.5 w-3.5" /></Button>
                     </TooltipTrigger><TooltipContent>Edit segment</TooltipContent></Tooltip>}
+                    {canMarkTask && <Tooltip><TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon" type="button" aria-label={markTaskLabel} aria-haspopup="dialog"
+                        className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100"
+                        onMouseDown={event => {
+                            // Read the selection before handing focus to the popover.
+                            if (event.button === 0) event.preventDefault();
+                        }} onClick={event => onMarkTask?.(id, event.currentTarget)}><ListTodo className="h-3.5 w-3.5" aria-hidden /></Button>
+                    </TooltipTrigger><TooltipContent>{markTaskLabel}</TooltipContent></Tooltip>}
                 </div>}
             </div>
         </div>
@@ -216,6 +234,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
 export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
     onEditSegment,
     onBookmarkSegment,
+    onMarkTask,
     speakerSegments,
     sourceAttributionEnabled = false,
     attendeeNames,
@@ -255,6 +274,25 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     const headerRef = useRef<HTMLDivElement>(null);
     const leadingRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
+    const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+    const canMarkTasks = Boolean(onMarkTask) && !isRecording;
+    useEffect(() => {
+        const root = contentRef.current;
+        if (!root || !canMarkTasks) return;
+        const update = () => {
+            const next = selectedTranscriptPassage(root)?.transcriptIds ?? [];
+            // selectionchange fires on every caret move app-wide; skip renders when nothing changed.
+            setSelectedTaskIds(previous => previous.length === next.length && previous.every((id, index) => id === next[index]) ? previous : next);
+        };
+        root.ownerDocument.addEventListener('selectionchange', update);
+        update();
+        return () => root.ownerDocument.removeEventListener('selectionchange', update);
+    }, [canMarkTasks]);
+    const markTask = useCallback<MarkTask>((id, anchor) => {
+        const root = contentRef.current;
+        const selection = root ? selectedTranscriptPassage(root) : undefined;
+        onMarkTask?.(id, anchor, selection?.transcriptIds.includes(id) ? selection : undefined);
+    }, [onMarkTask]);
     const [scrollMargin, setScrollMargin] = useState(0);
     const useVirtualization = segments.length >= VIRTUALIZATION_THRESHOLD;
     // Ref for infinite scroll trigger element
@@ -525,6 +563,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         originalText={segment.original_text}
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
+                                        onMarkTask={canMarkTasks ? markTask : undefined}
+                                        taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
@@ -598,6 +638,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         originalText={segment.original_text}
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
+                                        onMarkTask={canMarkTasks ? markTask : undefined}
+                                        taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}

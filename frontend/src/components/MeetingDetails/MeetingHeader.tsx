@@ -29,6 +29,7 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
   emailDraft?: FollowUpEmailDraft | null;
 }) {
   const [actionsOpen, setActionsOpen] = useState(!!initialActionId);
+  const [targetActionId, setTargetActionId] = useState(initialActionId);
   const [seriesOpen, setSeriesOpen] = useState(!!initialSeriesOpen);
   const [emailOpen, setEmailOpen] = useState(false);
   const retainActionFocusRef = useRef(false);
@@ -60,6 +61,7 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
     };
   }, [meeting.id, getMarkdown, disabled]);
   useEffect(() => {
+    setTargetActionId(initialActionId);
     if (initialActionId) setActionsOpen(true);
   }, [initialActionId]);
   useEffect(() => {
@@ -99,7 +101,10 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
         {meeting.folder_path && <DropdownMenuItem onSelect={() => void onOpenFolder()}>Open recording folder</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
-    <ReviewedActions key={meeting.id} open={actionsOpen} onOpenChange={setActionsOpen} meetingId={meeting.id} targetActionId={initialActionId}
+    <ReviewedActions key={meeting.id} open={actionsOpen} onOpenChange={open => {
+      setActionsOpen(open);
+      if (!open) setTargetActionId(null);
+    }} meetingId={meeting.id} targetActionId={targetActionId}
       getMarkdown={getMarkdown} onReturnFocus={() => actionsRef.current?.focus()} />
     {seriesOpen && <SavedSeriesReview meetingId={meeting.id} close={() => { setSeriesOpen(false); overflowRef.current?.focus(); }} />}
     {emailOpen && <FollowUpEmail meetingId={meeting.id} initialDraft={emailDraft} close={() => setEmailOpen(false)} />}

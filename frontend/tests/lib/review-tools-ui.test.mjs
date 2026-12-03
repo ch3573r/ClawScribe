@@ -491,13 +491,14 @@ test('a damaged remembered speed falls back to normal speed', () => {
 // ---------------------------------------------------------------------------
 function panel(initial = {}) {
   const hooks = createHookHarness();
-  const stub = name => () => ({ type: name, props: {} });
+  const toasts = [];
   const { TranscriptPanel } = loadTsModule('src/components/MeetingDetails/TranscriptPanel.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
-    sonner: { toast: { error() {} } },
+    sonner: { toast: { error() {}, success: (label, options) => toasts.push({ label, options }) } },
     '@/components/VirtualizedTranscriptView': { VirtualizedTranscriptView: 'VirtualizedTranscriptView' },
     './TranscriptButtonGroup': { TranscriptButtonGroup: 'TranscriptButtonGroup' },
     './MeetingBookmarks': { MeetingBookmarks: 'MeetingBookmarks' },
+    './PassageTaskPopover': { PassageTaskPopover: 'PassageTaskPopover' },
     './TranscriptCorrections': { TranscriptCorrections: 'TranscriptCorrections' },
     './TranscriptFind': { TranscriptFind: 'TranscriptFind' },
     '@/components/ui/button': { Button: 'button' },
@@ -514,8 +515,30 @@ function panel(initial = {}) {
   const render = () => expand(hooks.render(() => TranscriptPanel(props)));
   const find = nodes => nodes.find(node => node.type === 'TranscriptFind');
   const view = nodes => nodes.find(node => node.type === 'VirtualizedTranscriptView').props;
-  return { rows, reveals, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
+  return { rows, reveals, toasts, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
 }
+
+test('saved transcripts pass a selection to the task popover and offer to open the saved action', () => {
+  const requested = [];
+  const ui = panel({ onOpenTask: id => requested.push(id) });
+  const anchor = { isConnected: true, focus: () => requested.push('focus returned') };
+  const selection = { transcriptIds: ['row-0', 'row-1'], selectedText: 'everyone. The budget' };
+  try {
+    ui.view(ui.render()).onMarkTask('row-1', anchor, selection);
+    const editor = ui.render().find(node => node.type === 'PassageTaskPopover').props;
+    assert.equal(editor.anchor, anchor);
+    assert.equal(editor.passage, selection);
+    editor.onReturnFocus();
+    editor.onAdded('new-action');
+    assert.equal(ui.toasts[0].label, 'Task added');
+    assert.equal(ui.toasts[0].options.action.label, 'Open');
+    ui.toasts[0].options.action.onClick();
+    assert.deepEqual(requested, ['focus returned', 'new-action']);
+    assert.ok(!ui.render().some(node => node.type === 'PassageTaskPopover'));
+    ui.set({ isRecording: true });
+    assert.equal(ui.view(ui.render()).onMarkTask, undefined);
+  } finally { ui.hooks.unmount(); }
+});
 
 test('playback follows a late passage without fetching transcript pages the timeline already contains', () => {
   const rows = Array.from({ length: 206 }, (_, index) => ({

@@ -1,0 +1,156 @@
+'use client';
+
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
+import { Textarea } from '@/components/ui/textarea';
+import { useSummaryConfig } from '@/contexts/ConfigContext';
+import type { TranscriptPassage } from '@/lib/transcript-passage';
+import { addTaskFromPassage, draftTaskFromPassage, type PassageTaskDraft } from '@/services/meetingActionsService';
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+type DraftState = { key: string } & ({ task: PassageTaskDraft } | { error: string });
+
+/** Prefill a hand-written task with the selected words when they fit in a title. */
+function manualDraft(passage: TranscriptPassage): PassageTaskDraft {
+  const selected = passage.selectedText?.split(/\s+/).join(' ').trim() ?? '';
+  return { title: selected.length <= 255 ? selected : '', owner: null, dueDate: null, details: null };
+}
+
+export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onReturnFocus, onAdded }: {
+  meetingId: string;
+  passage: TranscriptPassage;
+  anchor: HTMLButtonElement;
+  onClose: () => void;
+  onReturnFocus: () => void;
+  onAdded: (actionId: string) => void;
+}) {
+  const { modelConfig: { provider, model } } = useSummaryConfig();
+  const configured = Boolean(provider.trim() && model.trim());
+  const anchorRef = useMemo(() => ({ current: anchor }), [anchor]);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [draft, setDraft] = useState<DraftState | null>(null);
+  const [manual, setManual] = useState(() => manualDraft(passage));
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const pendingSave = useRef(false);
+  const mounted = useRef(false);
+  const id = useId();
+  const key = JSON.stringify([provider, model, attempt]);
+  const request = useRef<{ key: string; promise: Promise<PassageTaskDraft> } | null>(null);
+  const current = draft?.key === key ? draft : null;
+  const failed = !configured || Boolean(current && 'error' in current);
+  // Saving does not need the model, so a failed or unavailable draft falls back to manual entry.
+  const task = current && 'task' in current ? current.task : failed ? manual : null;
+  const ready = Boolean(task);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!configured) return;
+    let active = true;
+    // Reuse the request if React replays the effect on mount.
+    if (request.current?.key !== key) {
+      request.current = { key, promise: draftTaskFromPassage(meetingId, passage, provider, model) };
+    }
+    void request.current.promise.then(
+      task => { if (active) setDraft({ key, task }); },
+      error => { if (active) setDraft({ key, error: message(error) }); },
+    );
+    return () => { active = false; };
+  }, [configured, key, meetingId, model, passage, provider]);
+
+  useEffect(() => {
+    const focused = contentRef.current?.ownerDocument.activeElement;
+    if (ready && (focused === cancelRef.current || focused === contentRef.current)) titleRef.current?.focus();
+  }, [ready]);
+
+  function update(patch: Partial<PassageTaskDraft>) {
+    if (current && 'task' in current) {
+      setDraft(previous => previous?.key === key && 'task' in previous
+        ? { key, task: { ...previous.task, ...patch } } : previous);
+    } else {
+      setManual(previous => ({ ...previous, ...patch }));
+    }
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!task?.title.trim() || pendingSave.current) return;
+    pendingSave.current = true;
+    setSaving(true);
+    setSaveError('');
+    try {
+      const actionId = await addTaskFromPassage(meetingId, passage.transcriptIds, task);
+      if (mounted.current) onAdded(actionId);
+    } catch (error) {
+      if (mounted.current) setSaveError(message(error));
+    } finally {
+      pendingSave.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  return <Popover modal open onOpenChange={open => { if (!open && !pendingSave.current) onClose(); }}>
+    <PopoverAnchor virtualRef={anchorRef} />
+    <PopoverContent ref={contentRef} side="right" align="start" collisionPadding={12} aria-labelledby={`${id}-heading`}
+      className="w-80 max-w-[calc(100vw-1.5rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3"
+      onCloseAutoFocus={event => { event.preventDefault(); onReturnFocus(); }}>
+      <h3 id={`${id}-heading`} className="text-sm font-semibold">Mark as task</h3>
+      {!configured && <p role="status" className="text-sm text-muted-foreground">Choose a summary model in Settings to draft tasks automatically, or enter the task yourself.</p>}
+      {configured && !current && <p role="status" className="text-sm text-muted-foreground">Reading the passage…</p>}
+      {current && 'error' in current && <>
+        <p role="alert" className="text-sm text-destructive">{current.error}</p>
+        <p className="text-sm text-muted-foreground">Retry, or enter the task yourself.</p>
+      </>}
+      <form className="space-y-3" onSubmit={event => void submit(event)}>
+        {task && <fieldset disabled={saving} className="space-y-3">
+          <div className="space-y-1">
+            <Label htmlFor={`${id}-title`}>Title</Label>
+            <Input ref={titleRef} id={`${id}-title`} required maxLength={255} value={task.title} onChange={event => update({ title: event.target.value })} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={`${id}-owner`}>Owner</Label>
+              <Input id={`${id}-owner`} maxLength={160} value={task.owner ?? ''} onChange={event => update({ owner: event.target.value || null })} />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={`${id}-date`}>Due date</Label>
+              <Input id={`${id}-date`} type="date" value={task.dueDate ?? ''} onChange={event => update({ dueDate: event.target.value || null })} />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor={`${id}-details`}>Details</Label>
+            <Textarea id={`${id}-details`} maxLength={4000} rows={3} value={task.details ?? ''}
+              onChange={event => update({ details: event.target.value || null })}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }} />
+          </div>
+        </fieldset>}
+        {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
+        <div className="flex justify-end gap-2">
+          <Button ref={cancelRef} type="button" size="sm" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
+          {current && 'error' in current && <Button type="button" size="sm" onClick={() => {
+            cancelRef.current?.focus();
+            setAttempt(value => value + 1);
+          }}>Retry</Button>}
+          {task && <Button type="submit" size="sm" disabled={saving || !task.title.trim()}>{saving ? 'Adding task…' : 'Add task'}</Button>}
+        </div>
+      </form>
+    </PopoverContent>
+  </Popover>;
+}

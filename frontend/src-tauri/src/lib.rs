@@ -1306,6 +1306,8 @@ pub fn run() {
             exports::actions::edit_reviewed_meeting_actions,
             exports::actions::save_previewed_summary_actions,
             exports::actions::save_reviewed_meeting_actions,
+            exports::passage_task::draft_task_from_passage,
+            exports::passage_task::add_task_from_passage,
             exports::commands::export_selected_planner_tasks,
             exports::commands::preview_todo_tasks,
             exports::commands::export_selected_todo_tasks,

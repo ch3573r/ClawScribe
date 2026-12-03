@@ -25,6 +25,7 @@ function panel(overrides = {}) {
     '@/components/VirtualizedTranscriptView': stubs(['VirtualizedTranscriptView']),
     './TranscriptButtonGroup': stubs(['TranscriptButtonGroup']),
     './MeetingBookmarks': stubs(['MeetingBookmarks']),
+    './PassageTaskPopover': stubs(['PassageTaskPopover']),
     './TranscriptCorrections': stubs(['TranscriptCorrections']),
     './TranscriptFind': stubs(['TranscriptFind']),
     sonner: { toast: { error() {} } },

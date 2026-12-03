@@ -1,5 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { MeetingActionsOverview, OpenAction } from "@/lib/meeting-follow-through";
+import type { TranscriptPassage } from "@/lib/transcript-passage";
+
+export interface PassageTaskDraft {
+  title: string;
+  owner: string | null;
+  dueDate: string | null;
+  details: string | null;
+}
+
+export async function draftTaskFromPassage(meetingId: string, passage: TranscriptPassage, model: string, modelName: string): Promise<PassageTaskDraft> {
+  const { due_date, ...draft } = await invoke<Omit<PassageTaskDraft, 'dueDate'> & { due_date: string | null }>('draft_task_from_passage', {
+    meetingId, transcriptIds: passage.transcriptIds, selectedText: passage.selectedText ?? null, model, modelName,
+  });
+  return { ...draft, dueDate: due_date };
+}
+
+export function addTaskFromPassage(meetingId: string, transcriptIds: string[], task: PassageTaskDraft) {
+  // This is an append under the write lock, not a replacement of an editor snapshot.
+  return invoke<string>('add_task_from_passage', { meetingId, transcriptIds, ...task, expectedRevision: null });
+}
 
 type FieldEdit<T> = { from: T; to: T };
 
