@@ -8,7 +8,7 @@ import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Textarea } from '@/components/ui/textarea';
 import { useSummaryConfig } from '@/contexts/ConfigContext';
 import type { TranscriptPassage } from '@/lib/transcript-passage';
-import { addTaskFromPassage, draftTaskFromPassage, type PassageTaskDraft } from '@/services/meetingActionsService';
+import { addTaskFromPassage, cancelPassageTaskDraft, draftTaskFromPassage, type PassageTaskDraft } from '@/services/meetingActionsService';
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -45,7 +45,6 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
   const mounted = useRef(false);
   const id = useId();
   const key = JSON.stringify([provider, model, attempt]);
-  const request = useRef<{ key: string; promise: Promise<PassageTaskDraft> } | null>(null);
   const current = draft?.key === key ? draft : null;
   const failed = !configured || Boolean(current && 'error' in current);
   // Saving does not need the model, so a failed or unavailable draft falls back to manual entry.
@@ -60,15 +59,25 @@ export function PassageTaskPopover({ meetingId, passage, anchor, onClose, onRetu
   useEffect(() => {
     if (!configured) return;
     let active = true;
-    // Reuse the request if React replays the effect on mount.
-    if (request.current?.key !== key) {
-      request.current = { key, promise: draftTaskFromPassage(meetingId, passage, provider, model) };
-    }
-    void request.current.promise.then(
-      task => { if (active) setDraft({ key, task }); },
-      error => { if (active) setDraft({ key, error: message(error) }); },
-    );
-    return () => { active = false; };
+    let pendingId: string | undefined;
+    // Defer starting so React's mount/cleanup replay doesn't invoke the model twice.
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      try {
+        pendingId = globalThis.crypto.randomUUID();
+        const task = await draftTaskFromPassage(meetingId, passage, provider, model, pendingId);
+        if (active) setDraft({ key, task });
+      } catch (error) {
+        if (active) setDraft({ key, error: message(error) });
+      } finally {
+        pendingId = undefined;
+      }
+    });
+    // Also runs before the effect starts the next attempt on Retry.
+    return () => {
+      active = false;
+      if (pendingId) void cancelPassageTaskDraft(pendingId).catch(() => {});
+    };
   }, [configured, key, meetingId, model, passage, provider]);
 
   useEffect(() => {

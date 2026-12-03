@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createHookHarness, deferred, flush } from './hook-harness.mjs';
 import { loadTsModule } from './load-ts-module.mjs';
 
-function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage }) {
+function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft = async () => {} }) {
   const hooks = createHookHarness();
   const added = [];
   const closed = [];
@@ -15,7 +15,7 @@ function setup({ model = 'test-model', draftTaskFromPassage, addTaskFromPassage 
     '@/components/ui/textarea': { Textarea: 'textarea' },
     '@/components/ui/popover': { Popover: 'popover', PopoverAnchor: 'anchor', PopoverContent: 'content' },
     '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: { provider: 'builtin-ai', model } }) },
-    '@/services/meetingActionsService': { draftTaskFromPassage, addTaskFromPassage },
+    '@/services/meetingActionsService': { draftTaskFromPassage, addTaskFromPassage, cancelPassageTaskDraft },
   });
   const props = {
     meetingId: 'meeting', passage: { transcriptIds: ['a', 'b'], selectedText: 'send the plan' }, anchor: {},
@@ -47,6 +47,24 @@ test('an unconfigured summary model does not draft but allows entering the task 
   } finally { view.unmount(); }
 });
 
+test('closing the popover cancels only its pending draft', async () => {
+  const draft = deferred();
+  const calls = [], cancelled = [];
+  const view = setup({
+    draftTaskFromPassage: (...args) => { calls.push(args); return draft.promise; },
+    cancelPassageTaskDraft: async id => { cancelled.push(id); },
+  });
+  view.render();
+  await flush();
+  assert.equal(calls.length, 1);
+  const id = calls[0][4];
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  view.unmount();
+  assert.deepEqual(cancelled, [id]);
+  draft.reject('Task draft cancelled.');
+  await flush();
+});
+
 test('retry drafts from the same selected passage and saves only the edited, confirmed task', async () => {
   const first = deferred(), second = deferred(), save = deferred();
   const drafts = [], saves = [];
@@ -56,13 +74,16 @@ test('retry drafts from the same selected passage and saves only the edited, con
   });
   try {
     assert.equal(view.render().find(node => node.props.role === 'status').props.children, 'Reading the passage…');
+    await flush();
     first.reject('Try the model again.');
     await flush();
     const error = view.render();
     assert.equal(error.find(node => node.props.role === 'alert').props.children, 'Try the model again.');
     error.find(node => node.type === 'button' && node.props.children === 'Retry').props.onClick();
     view.render();
-    assert.deepEqual(drafts, Array(2).fill(['meeting', view.props.passage, 'builtin-ai', 'test-model']));
+    await flush();
+    assert.deepEqual(drafts.map(args => args.slice(0, 4)), Array(2).fill(['meeting', view.props.passage, 'builtin-ai', 'test-model']));
+    assert.notEqual(drafts[0][4], drafts[1][4]);
 
     second.resolve({ title: 'Send the plan', owner: null, dueDate: null, details: null });
     await flush();

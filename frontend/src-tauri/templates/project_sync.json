@@ -1,9 +1,9 @@
 {
-  "name": "Project Sync / Status Update",
+  "name": "Project sync / status update",
   "description": "Weekly or bi-weekly project status meeting focusing on milestones and risks.",
   "sections": [
     {
-      "title": "Meeting Date & Time",
+      "title": "Meeting date and time",
       "instruction": "Date, start/end time, facilitator name",
       "format": "string"
     },
@@ -13,39 +13,39 @@
       "format": "list"
     },
     {
-      "title": "Milestones & Status",
+      "title": "Milestones and status",
       "instruction": "Current milestones with status and estimated completion date",
       "format": "list",
       "item_format": "| **Milestone** | **Status** | **ETA** |\n| --- | --- | --- |"
     },
     {
-      "title": "Progress Summary",
+      "title": "Progress summary",
       "instruction": "Short paragraph summarizing progress since last sync meeting",
       "format": "paragraph"
     },
     {
-      "title": "Top Risks & Mitigations",
+      "title": "Top risks and mitigations",
       "instruction": "List top risks with impact level, mitigation plan, and owner",
       "format": "list",
       "item_format": "| **Risk** | **Impact** | **Mitigation** | **Owner** |\n| --- | --- | --- | --- |"
     },
     {
-      "title": "Key Decisions",
+      "title": "Key decisions",
       "instruction": "Decisions made in this meeting with rationale and timestamp",
       "format": "list",
       "item_format": "| **Decision** | **Rationale** | **Timestamp** |\n| --- | --- | --- |"
     },
     {
-      "title": "Action Items",
-      "instruction": "Tasks with owners, due dates, priority, and status",
+      "title": "Action items",
+      "instruction": "List agreed tasks with explicitly stated owners and due dates. If priority or status was stated, include it in the task sentence. Copy the supplied source tag beside each task",
       "format": "list",
-      "item_format": "| **Owner** | **Task** | **Due Date** | **Priority** | **Status** |\n| --- | --- | --- | --- | --- |"
+      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
     },
     {
-      "title": "Related Documents",
+      "title": "Related documents",
       "instruction": "Links to relevant documents, tickets, or designs discussed",
       "format": "list",
-      "item_format": "| **Document Title** | **URL** | **Type** |\n| --- | --- | --- |"
+      "item_format": "| **Document title** | **URL** | **Type** |\n| --- | --- | --- |"
     }
   ]
 }

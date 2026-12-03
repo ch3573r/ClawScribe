@@ -455,14 +455,24 @@ pub struct ResolvedSource {
 async fn resolve(pool: &SqlitePool, meeting: &str, key: &str) -> Result<ResolvedSource, String> {
     let source = saved_sources(pool, meeting).await?.into_iter().find(|s| s.key == key)
         .ok_or("This reference was not part of the saved summary. Regenerate the summary to refresh its sources.")?;
-    resolve_passage(pool, meeting, source).await
+    resolve_passage(pool, meeting, source, SourceOrigin::Summary).await
+}
+
+pub(crate) enum SourceOrigin {
+    Summary,
+    MarkedTask,
 }
 
 pub(crate) async fn resolve_passage(
     pool: &SqlitePool,
     meeting: &str,
     source: SummarySource,
+    origin: SourceOrigin,
 ) -> Result<ResolvedSource, String> {
+    let missing = match origin {
+        SourceOrigin::Summary => "The source transcript has been replaced. Regenerate the summary to refresh its references.",
+        SourceOrigin::MarkedTask => "The transcript passage for this task is no longer available.",
+    };
     let mut transaction = pool
         .begin()
         .await
@@ -471,7 +481,7 @@ pub(crate) async fn resolve_passage(
     for id in source.ids() {
         let row: Transcript = sqlx::query_as("SELECT * FROM transcripts WHERE meeting_id = ? AND id = ?")
             .bind(meeting).bind(id).fetch_optional(&mut *transaction).await.map_err(|_| "Could not read the source passage")?
-            .ok_or("The source transcript has been replaced. Regenerate the summary to refresh its references.")?;
+            .ok_or(missing)?;
         rows.push(row);
     }
     let stale = !matches_source(&source, &rows.iter().collect::<Vec<_>>());

@@ -117,6 +117,17 @@ test('the saved header shows counted actions, flags suggestions, and restores pi
   assert.equal(dialog.props.open, true);
   dialog.props.onReturnFocus();
   assert.equal(focused, true);
+  props.initialActionId = 'marked-task';
+  props.actionRequest = 'first-request';
+  render();
+  const review = () => render().find(node => node.type === 'reviewed-actions').props;
+  assert.equal(review().targetActionId, 'marked-task');
+  review().onOpenChange(false);
+  assert.equal(review().open, false);
+  props.actionRequest = 'second-request';
+  render();
+  assert.equal(review().open, true);
+  assert.equal(review().targetActionId, 'marked-task');
   status = { openCount: 3, hasSuggestions: false };
   listeners.get('reviewed-actions-changed')({ payload: 'another-meeting' });
   await flush();

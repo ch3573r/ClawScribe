@@ -194,6 +194,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_templates_with_tasks_use_a_heading_the_action_parser_recognizes() {
+        use crate::exports::markdown_notes::parse_action_items;
+
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let ids = ids_in(Some(&directory), true);
+        assert!(ids.iter().any(|id| id == "daily_standup"));
+        for id in ids
+            .iter()
+            .filter(|id| !matches!(id.as_str(), PSYCHIATRIC_ID | "interview"))
+        {
+            let template = validate_and_parse_template(&read_bundled(&directory, id).unwrap())
+                .unwrap_or_else(|error| panic!("Invalid bundled template {id}: {error}"));
+            assert!(
+                template.sections.iter().any(|section| {
+                    !parse_action_items(&format!(
+                        "**{}**\n\n- Send the revised plan",
+                        section.title
+                    ))
+                    .is_empty()
+                }),
+                "Bundled template {id} has no section the action parser recognizes"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_standup_follow_up_tasks_use_the_action_parser() {
+        let template = validate_and_parse_template(defaults::DAILY_STANDUP).unwrap();
+        assert_eq!(
+            template
+                .sections
+                .iter()
+                .map(|section| section.title.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Team updates",
+                "Blockers",
+                "Follow-up tasks",
+                "Decisions",
+                "Parking lot"
+            ]
+        );
+        let items = crate::exports::markdown_notes::parse_action_items(
+            "**Follow-up tasks**\n\n- Confirm the new date. Owner: Dana; Due: 2026-12-07",
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(items[0].due_date.as_deref(), Some("2026-12-07"));
+    }
+
+    #[test]
     fn personal_files_with_new_built_in_ids_still_load_as_overrides() {
         let personal = tempfile::tempdir().unwrap();
         for id in [

@@ -9,11 +9,15 @@ export interface PassageTaskDraft {
   details: string | null;
 }
 
-export async function draftTaskFromPassage(meetingId: string, passage: TranscriptPassage, model: string, modelName: string): Promise<PassageTaskDraft> {
+export async function draftTaskFromPassage(meetingId: string, passage: TranscriptPassage, model: string, modelName: string, requestId: string): Promise<PassageTaskDraft> {
   const { due_date, ...draft } = await invoke<Omit<PassageTaskDraft, 'dueDate'> & { due_date: string | null }>('draft_task_from_passage', {
-    meetingId, transcriptIds: passage.transcriptIds, selectedText: passage.selectedText ?? null, model, modelName,
+    meetingId, transcriptIds: passage.transcriptIds, selectedText: passage.selectedText ?? null, model, modelName, requestId,
   });
   return { ...draft, dueDate: due_date };
+}
+
+export function cancelPassageTaskDraft(requestId: string) {
+  return invoke<void>('cancel_passage_task_draft', { requestId });
 }
 
 export function addTaskFromPassage(meetingId: string, transcriptIds: string[], task: PassageTaskDraft) {

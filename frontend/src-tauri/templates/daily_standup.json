@@ -1,39 +1,32 @@
 {
-  "name": "Daily Standup",
-  "description": "Time-boxed daily updates for engineering/product teams.",
+  "name": "Daily standup",
+  "description": "Capture team updates, blockers, and follow-ups from a short daily check-in.",
   "sections": [
     {
-      "title": "Date",
-      "instruction": "YYYY-MM-DD",
-      "format": "string"
-    },
-    {
-      "title": "Attendees",
-      "instruction": "List of participants present",
+      "title": "Team updates",
+      "instruction": "Group short bullets by person. Summarize what each person finished since the last standup and what they plan to do next. Copy the supplied source tag beside each point. Use bullets, not tables. Leave out missing updates, and omit the section or write \"None\" if no updates were shared",
       "format": "list"
     },
     {
-      "title": "Yesterday",
-      "instruction": "What I completed yesterday (short bullets)",
-      "format": "list",
-      "example_item_format": "| **Owner** | **Completed Work** |\n| --- | --- |"
-    },
-    {
-      "title": "Today",
-      "instruction": "Planned work for today (short bullets)",
-      "format": "list",
-      "example_item_format": "| **Owner** | **Planned Work** |\n| --- | --- |"
-    },
-    {
       "title": "Blockers",
-      "instruction": "Any impediments and owner if known",
-      "format": "list",
-      "item_format": "| **Owner** | **Blocker** | Impact |\n| --- | --- | --- |"
+      "instruction": "List each blocker and, when stated, who is affected and who can unblock it. Copy the supplied source tag beside each blocker. Omit the section or write \"None\" if no blockers were raised",
+      "format": "list"
     },
     {
-      "title": "Notes",
-      "instruction": "Optional quick notes or announcements",
-      "format": "paragraph"
+      "title": "Follow-up tasks",
+      "instruction": "List every agreed follow-up, including those from blockers and side discussions. Include owners and due dates only when stated, and copy the supplied source tag beside each task. Omit the section or write \"None\" without a bullet if no follow-ups were agreed",
+      "format": "list",
+      "item_format": "- Task in one sentence. Owner: name or Unassigned; Due: date or Not specified"
+    },
+    {
+      "title": "Decisions",
+      "instruction": "List only decisions that were made and copy the supplied source tag beside each one. Omit the section or write \"None\" if no decisions were made",
+      "format": "list"
+    },
+    {
+      "title": "Parking lot",
+      "instruction": "List topics deferred to a separate discussion and who agreed to follow up, if stated. Copy the supplied source tag beside each topic. Omit the section or write \"None\" if no topics were deferred",
+      "format": "list"
     }
   ]
 }

@@ -34,10 +34,11 @@ import { getConfirmedAttendeeNames, speakerLabel } from '@/lib/speaker-labels';
 import { useSpeakerLabelVisibility } from '@/hooks/useSpeakerLabelVisibility';
 import { Button } from '@/components/ui/button';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { ChevronLeft } from 'lucide-react';
 import { isActiveSummary, type SummaryJobSnapshot } from '@/lib/summary-job-status';
 import type { SubscribeToSummary } from '@/lib/summary-updates';
-import { SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
+import { meetingActionUrl, SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
 import { getMeetingCalendar, MEETING_SERIES_TEMPLATE_CHANGED } from '@/lib/meetingCalendarStore';
 import { MICROSOFT_CALENDAR_CLEARED } from '@/lib/meetingCalendar';
 
@@ -48,6 +49,7 @@ export default function PageContent({
   fromArchive,
   archiveAction,
   actionId,
+  actionRequest,
   summaryData,
   summaryJob,
   subscribeToSummary,
@@ -76,6 +78,7 @@ export default function PageContent({
   fromArchive?: boolean;
   archiveAction?: string | null;
   actionId?: string | null;
+  actionRequest?: string | null;
   summaryData: MeetingSummary | null;
   summaryJob: SummaryJobSnapshot | null;
   subscribeToSummary: SubscribeToSummary;
@@ -162,8 +165,12 @@ export default function PageContent({
   // Review tools: follow-along, bookmarks on the timeline, and requests raised by keyboard shortcuts.
   const [followPlayback, setFollowPlayback] = useState(true);
   const [bookmarks, setBookmarks] = useState<MeetingBookmark[]>([]);
-  const [requestedAction, setRequestedAction] = useState<{ meetingId: string; actionId: string }>();
-  const openTask = useCallback((actionId: string) => setRequestedAction({ meetingId: meeting.id, actionId }), [meeting.id]);
+  const router = useRouter();
+  const openTask = useCallback((actionId: string) => {
+    const url = meetingActionUrl(meeting.id, actionId, Boolean(fromArchive));
+    // A new request also reopens a dialog closed on this same deep link.
+    router.push(`${url}&actionRequest=${globalThis.crypto.randomUUID()}`);
+  }, [router, meeting.id, fromArchive]);
   const [findOpenRequest, setFindOpenRequest] = useState(0);
   const [summaryFindRequest, setSummaryFindRequest] = useState(0);
   const [bookmarkRequest, setBookmarkRequest] = useState(0);
@@ -438,7 +445,8 @@ export default function PageContent({
       <EvidenceRoute token={evidenceToken} meetingId={meeting.id} audioReady={isAudioReady} audioStatus={audioStatus} audioError={audioPlayer.error} onReveal={revealEvidence} onPlay={playEvidence} />
       {savedSourceToken && <SavedSearchRoute key={savedSourceToken} token={savedSourceToken} meetingId={meeting.id} onBookmark={setFocusedBookmark} onPlay={isAudioReady ? playPassage : undefined} />}
       <MeetingHeader meeting={meeting} title={meetingData.meetingTitle} isEditing={meetingData.isEditingTitle}
-        initialActionId={requestedAction?.meetingId === meeting.id ? requestedAction.actionId : archiveAction === 'actions' ? actionId : null}
+        initialActionId={archiveAction === 'actions' ? actionId : null}
+        actionRequest={archiveAction === 'actions' ? actionRequest : null}
         initialSeriesOpen={archiveAction === 'series'}
         seriesDestination={series?.destination}
         emailDraft={meetingData.details?.email}

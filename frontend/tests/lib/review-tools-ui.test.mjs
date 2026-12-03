@@ -717,6 +717,7 @@ async function meetingPage({ audioReady = true } = {}) {
     '@/components/MeetingAttendance': { SavedMeetingAttendance: 'SavedMeetingAttendance' },
     '@/components/ui/button': { Button: 'button' },
     'next/link': { default: 'a', __esModule: true },
+    'next/navigation': { useRouter: () => ({ push: href => calls.push(['push', href]) }) },
     '@/components/Knowledge/EvidenceRoute': { EvidenceRoute: 'EvidenceRoute' },
     '@/components/MeetingDetails/SpeakerLaneTimeline': { SpeakerLaneTimeline: 'SpeakerLaneTimeline' },
     '@/components/MeetingDetails/SpeakerVoiceOptions': { SpeakerVoiceOptionsProvider: 'SpeakerVoiceOptionsProvider' },
@@ -725,8 +726,29 @@ async function meetingPage({ audioReady = true } = {}) {
     onRevealTranscript: async (id, index) => { calls.push(['reveal', id, index]); } };
   const render = () => expand(hooks.render(() => PageContent(props)));
   render(); await flush(); render();
-  return { calls, audio, document, render, shortcuts: () => shortcuts, restore: () => { console.log = previousLog; globalThis.window = previousWindow; globalThis.document = previousDocument; hooks.unmount(); } };
+  return { calls, audio, document, render, props, shortcuts: () => shortcuts, restore: () => { console.log = previousLog; globalThis.window = previousWindow; globalThis.document = previousDocument; hooks.unmount(); } };
 }
+
+test('the saved-task toast keeps its original meeting and makes each deep link a new request', async () => {
+  const ui = await meetingPage();
+  try {
+    const openTask = ui.render().find(node => node.type === 'TranscriptPanel').props.onOpenTask;
+    ui.props.meeting = { ...ui.props.meeting, id: 'another-meeting' };
+    ui.render();
+    openTask('new-action');
+    openTask('new-action');
+    const urls = ui.calls.map(([, href]) => new URL(href, 'https://example.com'));
+    assert.equal(urls.length, 2);
+    for (const url of urls) {
+      assert.equal(url.pathname, '/meeting-details');
+      assert.equal(url.searchParams.get('id'), 'synthetic-meeting');
+      assert.equal(url.searchParams.get('archiveAction'), 'actions');
+      assert.equal(url.searchParams.get('actionId'), 'new-action');
+      assert.ok(url.searchParams.get('actionRequest'));
+    }
+    assert.notEqual(urls[0].searchParams.get('actionRequest'), urls[1].searchParams.get('actionRequest'));
+  } finally { ui.restore(); }
+});
 
 test('the find shortcut follows summary focus and defaults to the transcript elsewhere', async () => {
   const ui = await meetingPage();

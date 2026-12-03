@@ -17,13 +17,14 @@ import { getMeetingActionsOverview } from '@/services/meetingActionsService';
 import { FollowUpEmail, type FollowUpEmailDraft } from './FollowUpEmail';
 import { SavedSeriesReview } from './SeriesPreparation';
 
-export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFinishEditing, onChange, duration, segmentCount, disabled, getMarkdown, onOpenFolder, attendance, initialActionId, initialSeriesOpen, seriesDestination, emailDraft }: {
+export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFinishEditing, onChange, duration, segmentCount, disabled, getMarkdown, onOpenFolder, attendance, initialActionId, actionRequest, initialSeriesOpen, seriesDestination, emailDraft }: {
   meeting: { id: string; created_at: string; folder_path?: string | null };
   title: string; isEditing: boolean; onStartEditing: () => void; onFinishEditing: () => void;
   onChange: (title: string) => void; duration?: number; segmentCount: number; disabled: boolean;
   getMarkdown: () => Promise<string>; onOpenFolder: () => Promise<void>;
   attendance?: ReactNode;
   initialActionId?: string | null;
+  actionRequest?: string | null;
   initialSeriesOpen?: boolean;
   seriesDestination?: FollowUpDestination | null;
   emailDraft?: FollowUpEmailDraft | null;
@@ -63,7 +64,7 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
   useEffect(() => {
     setTargetActionId(initialActionId);
     if (initialActionId) setActionsOpen(true);
-  }, [initialActionId]);
+  }, [initialActionId, actionRequest]);
   useEffect(() => {
     if (initialSeriesOpen) setSeriesOpen(true);
   }, [initialSeriesOpen]);
@@ -104,7 +105,7 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
     <ReviewedActions key={meeting.id} open={actionsOpen} onOpenChange={open => {
       setActionsOpen(open);
       if (!open) setTargetActionId(null);
-    }} meetingId={meeting.id} targetActionId={targetActionId}
+    }} meetingId={meeting.id} targetActionId={targetActionId} actionRequest={actionRequest}
       getMarkdown={getMarkdown} onReturnFocus={() => actionsRef.current?.focus()} />
     {seriesOpen && <SavedSeriesReview meetingId={meeting.id} close={() => { setSeriesOpen(false); overflowRef.current?.focus(); }} />}
     {emailOpen && <FollowUpEmail meetingId={meeting.id} initialDraft={emailDraft} close={() => setEmailOpen(false)} />}

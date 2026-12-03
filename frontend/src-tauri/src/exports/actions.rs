@@ -10,7 +10,7 @@ use crate::exports::markdown_notes::{
     action_suggestion, parse_action_suggestions, source_key, ActionSuggestion,
 };
 use crate::state::AppState;
-use crate::summary::sources::{self, ResolvedSource, SummarySource};
+use crate::summary::sources::{self, ResolvedSource, SourceOrigin, SummarySource};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +33,12 @@ pub struct ReviewedAction {
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<SummarySource>,
+}
+
+impl ReviewedAction {
+    pub(super) fn marked_task_source(&self) -> Option<&SummarySource> {
+        self.source.as_ref().filter(|_| self.legacy_action.is_none())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -429,12 +435,23 @@ pub(super) fn remaining_suggestions(
     // Positions can move on regeneration. Consume each original title once so
     // a renamed or completed action stays reviewed, including repeated titles.
     let mut counts = HashMap::new();
-    for legacy in reviewed
-        .iter()
-        .filter_map(|action| action.legacy_action.as_ref())
-        .chain(dismissed.iter().map(|row| &row.legacy_action))
-    {
-        *counts.entry(legacy.title_hash.as_str()).or_insert(0usize) += 1;
+    for action in reviewed {
+        let hash = if let Some(legacy) = &action.legacy_action {
+            legacy.title_hash.clone()
+        } else if action.marked_task_source().is_some() {
+            let title = super::passage_task::task_context_line(&action.title);
+            // Normalize the marked title the same way as a rendered suggestion.
+            let Some(suggestion) = action_suggestion(&title, None, None, None) else {
+                continue;
+            };
+            super::planner::action_hash(&suggestion.action)
+        } else {
+            continue;
+        };
+        *counts.entry(hash).or_insert(0usize) += 1;
+    }
+    for row in dismissed {
+        *counts.entry(row.legacy_action.title_hash.clone()).or_insert(0usize) += 1;
     }
     suggestions
         .into_iter()
@@ -606,8 +623,15 @@ pub(super) async fn resolve_action_source(
         .unwrap_or_default()
         .into_iter()
         .find(|action| action.id == action_id && action.source_key.as_deref() == Some(key));
-    if let Some(source) = saved.and_then(|action| action.source) {
-        return sources::resolve_passage(pool, meeting_id, source).await;
+    if let Some(action) = saved {
+        let origin = if action.marked_task_source().is_some() {
+            SourceOrigin::MarkedTask
+        } else {
+            SourceOrigin::Summary
+        };
+        if let Some(source) = action.source {
+            return sources::resolve_passage(pool, meeting_id, source, origin).await;
+        }
     }
     let summary = sources::saved_result(pool, meeting_id)
         .await?
@@ -616,7 +640,7 @@ pub(super) async fn resolve_action_source(
         .into_iter()
         .find(|source| source.key == key)
         .ok_or("This action's original source is no longer available.")?;
-    sources::resolve_passage(pool, meeting_id, source).await
+    sources::resolve_passage(pool, meeting_id, source, SourceOrigin::Summary).await
 }
 
 #[tauri::command]

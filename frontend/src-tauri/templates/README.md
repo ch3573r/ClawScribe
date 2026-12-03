@@ -5,15 +5,14 @@ This directory contains template definitions for meeting summary generation.
 ## Available Templates
 
 ### 1. `daily_standup.json`
-Time-boxed daily updates template designed for engineering/product teams.
+Team updates, blockers, and follow-ups from a short daily check-in.
 
 **Sections:**
-- Date
-- Attendees
-- Yesterday (completed work)
-- Today (planned work)
+- Team updates
 - Blockers
-- Notes
+- Follow-up tasks
+- Decisions
+- Parking lot
 
 ### 2. `standard_meeting.json`
 General-purpose meeting notes template focusing on key outcomes and actions.
@@ -38,7 +37,7 @@ Each template JSON file follows this schema:
       "title": "Section Title",
       "instruction": "Instructions for the LLM on what to extract/include",
       "format": "paragraph|list|string",
-      "item_format": "Optional: Markdown table format for list items"
+      "item_format": "Optional: Markdown bullet or table format for list items"
     }
   ]
 }

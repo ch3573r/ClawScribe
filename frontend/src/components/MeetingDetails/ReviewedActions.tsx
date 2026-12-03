@@ -7,16 +7,19 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import type { ResolvedSummarySource } from "./SummarySources";
 import type { MeetingExportHistory } from "@/services/microsoftExportService";
 
 interface ReviewedAction {
   id: string;
   title: string;
+  details?: string | null;
   owner: string | null;
   dueDate: string | null;
   done: boolean;
   sourceKey: string | null;
+  source?: { key: string };
   legacyAction: { id: string; titleHash: string } | null;
 }
 
@@ -26,13 +29,14 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, onReturnFocus, targetActionId }: {
+export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, onReturnFocus, targetActionId, actionRequest }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   meetingId: string;
   getMarkdown: () => Promise<string>;
   onReturnFocus?: () => void;
   targetActionId?: string | null;
+  actionRequest?: string | null;
 }) {
   const [actions, setActions] = useState<ReviewedAction[]>([]);
   const [dismissed, setDismissed] = useState<DismissedSuggestion[]>([]);
@@ -73,7 +77,7 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
   useEffect(() => {
     if (!open || !loaded || !targetActionId) return;
     document.getElementById(`action-done-${targetActionId}`)?.focus();
-  }, [open, loaded, targetActionId]);
+  }, [open, loaded, targetActionId, actionRequest]);
 
   function update(id: string, patch: Partial<ReviewedAction>) {
     setActions(previous => previous.map(action => action.id === id ? { ...action, ...patch } : action));
@@ -156,6 +160,16 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
           {[...new Set(history.filter(item => item.actionId === action.id && item.status === "succeeded").map(item => item.destination))]
             .map(destination => <p key={destination} className="text-xs text-muted-foreground">Exported to {destination}</p>)}
           <Input id={`action-title-${action.id}`} required maxLength={255} value={action.title} onChange={event => update(action.id, { title: event.target.value })} />
+          <div className="space-y-1">
+            <Label htmlFor={`action-details-${action.id}`}>Details</Label>
+            <Textarea id={`action-details-${action.id}`} rows={2} maxLength={4000} value={action.details ?? ""}
+              onChange={event => update(action.id, { details: event.target.value || null })}
+              onKeyDown={event => {
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }} />
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
               <Label htmlFor={`action-owner-${action.id}`}>Owner</Label>
@@ -173,7 +187,9 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
             <Button type="button" size="sm" variant="ghost" className="ml-auto" aria-label={action.title ? `Remove ${action.title}` : "Remove blank action"} onClick={() => removeAction(action)}>Remove</Button>
           </div>
           {source?.actionId === action.id && <div className="space-y-2">
-            {source.passage.stale && <p role="status" className="text-sm text-muted-foreground">This passage has changed since the action was suggested.</p>}
+            {source.passage.stale && <p role="status" className="text-sm text-muted-foreground">{action.source && !action.legacyAction
+              ? "This passage has changed since the task was marked."
+              : "This passage has changed since the action was suggested."}</p>}
             <blockquote className="whitespace-pre-wrap break-words border-l-2 border-primary pl-3 text-sm">{source.passage.text}</blockquote>
           </div>}
         </fieldset>)}

@@ -198,6 +198,7 @@ function MeetingDetailsContent() {
     fromArchive={fromArchive}
     archiveAction={archiveAction}
     actionId={searchParams.get('actionId')}
+    actionRequest={searchParams.get('actionRequest')}
     summaryData={meetingSummary}
     summaryJob={summaryJob}
     subscribeToSummary={summaryUpdates.subscribe}
