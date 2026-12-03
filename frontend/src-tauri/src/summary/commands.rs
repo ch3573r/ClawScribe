@@ -502,9 +502,8 @@ async fn summary_context_includes_task_marks_even_without_bookmark_consent() {
     assert!(context
         .prompt
         .starts_with("Additional context\n\nMoments the user marked"));
-    assert!(context
-        .prompt
-        .ends_with("- [00:00:23] \"Update the handoff\""));
+    assert!(context.prompt.ends_with("- [00:00:23]"));
+    assert!(!context.prompt.contains("Update the handoff"));
     let context = meeting_summary_context(
         app.handle(),
         &pool,

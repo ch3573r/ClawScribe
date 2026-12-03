@@ -10,7 +10,7 @@ function nodes(node) {
   return [node, ...nodes(node.props.children)];
 }
 
-function setup(invoke) {
+function setup(invoke, listMarks = async () => []) {
   const panelHooks = createHookHarness();
   const viewHooks = createHookHarness();
   const toasts = { success: [], error: [], dismiss: [] };
@@ -22,8 +22,9 @@ function setup(invoke) {
   const { TranscriptPanel } = loadTsModule('src/app/_components/TranscriptPanel.tsx', {
     react: panelHooks.react,
     'sonner': { toast: Object.fromEntries(Object.entries(toasts).map(([key, calls]) => [key, (...args) => calls.push(args)])) },
-    '@tauri-apps/api/core': { invoke },
+    '@tauri-apps/api/core': { invoke: (command, args) => command === 'list_live_task_marks' ? listMarks(args) : invoke(command, args) },
     '@/components/VirtualizedTranscriptView': { VirtualizedTranscriptView: 'transcript-view' },
+    '@/components/TaskMarkBadge': { TaskMarkBadge: 'unmatched-task-mark' },
     '@/components/PermissionWarning': { PermissionWarning: 'permission-warning' },
     '@/components/LiveConversationMetrics': { LiveConversationMetrics: 'live-metrics' },
     '@/components/LiveSourceLanguages': { LiveSourceLanguages: 'live-languages' },
@@ -84,6 +85,7 @@ test('a live click saves the selected passage without a dialog or model and Undo
     assert.fail(`Unexpected command: ${command}`);
   });
   try {
+    app.view(); await flush();
     const initial = app.view();
     assert.equal(initial.filter(node => node.props['aria-label'] === 'Mark as task').length, 1, 'No task button on the revealing row');
     assert.equal(initial.filter(node => node.props['data-passage-text']).length, 1);
@@ -108,8 +110,8 @@ test('a live click saves the selected passage without a dialog or model and Undo
     await flush();
     const marked = app.view();
     assert.equal(marked.filter(node => node.type === 'span' && node.props.children === 'Marked as task').length, 2);
-    assert.equal(taskButton(marked, 'Mark selected text as task').props['aria-disabled'], true);
-    taskButton(marked, 'Mark selected text as task').props.onClick(click);
+    assert.equal(taskButton(marked, 'Already marked as task').props['aria-disabled'], true);
+    taskButton(marked, 'Already marked as task').props.onClick(click);
     assert.equal(calls.length, 1, 'An already marked row does not write again');
     const [[message, { action }]] = app.toasts.success;
     assert.equal(message, 'Marked as task');
@@ -124,6 +126,52 @@ test('a live click saves the selected passage without a dialog or model and Undo
   } finally { app.unmount(); }
 });
 
+test('remounting hydrates the active recording marks, limit, and duplicate guard', async () => {
+  const entries = Array.from({ length: 100 }, (_, index) => ({ id: `mark-${index}`, start_seconds: index === 0 ? 1 : 100 + index, end_seconds: null, text: 'Existing text' }));
+  const sessions = [];
+  const calls = [];
+  const app = setup(async (command, args) => {
+    calls.push([command, { ...args }]);
+    if (command === 'remove_live_task_mark') throw 'This task mark no longer exists.';
+    assert.fail(`Unexpected command ${command}`);
+  }, async args => { sessions.push(args.sessionId); return entries; });
+  try {
+    assert.equal(app.panel().props.markTaskBusy, true);
+    await flush();
+    const transcript = app.panel().props;
+    assert.equal(transcript.taskMarksBySegment.get('early')[0].id, 'mark-0');
+    assert.ok(nodes(transcript.beforeTranscript).some(node => node.props.role === 'status' && node.props.children.join?.('')?.includes('100 task marks')));
+    assert.equal(transcript.markTaskBusy, true);
+    await transcript.onMarkTask('early', {});
+    assert.equal(calls.length, 0, 'Hydrated marks block duplicate writes');
+    let focus = 0;
+    await transcript.onRemoveTaskMark('mark-0', () => focus++);
+    assert.deepEqual(calls, [['remove_live_task_mark', { sessionId: 'live-session', id: 'mark-0' }]]);
+    assert.equal(app.panel().props.taskMarksBySegment.has('early'), false);
+    assert.equal(app.panel().props.markTaskBusy, false);
+    assert.equal(focus, 1);
+    assert.deepEqual(sessions, ['live-session']);
+    assert.deepEqual(app.toasts.error.slice(-1).filter(([message]) => message === 'This task mark no longer exists.'), []);
+  } finally { app.unmount(); }
+});
+
+test('multi-row mark uses outermost usable timestamps, with starts filling missing ends', () => {
+  const { liveTaskMarkForSegment } = loadTsModule('src/lib/transcript-passage');
+  const rows = [
+    { id: 'a', timestamp: NaN, endTime: NaN, text: 'First' },
+    { id: 'b', timestamp: 4, endTime: 19, text: 'Middle' },
+    { id: 'c', timestamp: 2, endTime: 7, text: 'Also selected' },
+    { id: 'd', timestamp: 12, text: 'Last' },
+  ];
+  const selection = { transcriptIds: ['a', 'b', 'c', 'd'], selectedText: 'Selected text' };
+  const mark = () => liveTaskMarkForSegment(rows, 'b', selection).mark;
+  assert.equal(mark().startSeconds, 2);
+  assert.equal(mark().endSeconds, 19);
+  rows[1].endTime = undefined;
+  rows[2].endTime = undefined;
+  assert.equal(mark().endSeconds, 12);
+});
+
 test('starting Stop dismisses the Undo toast and a delayed save cannot show a new one', async () => {
   const pending = deferred();
   const calls = [];
@@ -133,6 +181,7 @@ test('starting Stop dismisses the Undo toast and a delayed save cannot show a ne
     return calls.length === 1 ? Promise.resolve({ id: 'first', start_seconds: 0, end_seconds: 3 }) : pending.promise;
   });
   try {
+    app.panel(); await flush();
     const handler = app.panel().props.onMarkTask;
     app.setTranscripts([...app.transcripts, { id: 'new', text: 'Next row', audio_start_time: 8 }]);
     assert.equal(app.panel().props.onMarkTask, handler, 'New transcript rows do not replace the handler');
@@ -160,6 +209,7 @@ test('live marks cap text at a word boundary and surface only known command erro
     return Promise.reject(known[calls.length - 1]);
   });
   try {
+    app.panel(); await flush();
     const handler = app.panel().props.onMarkTask;
     const prefix = '🙂'.repeat(1998);
     const selection = { transcriptIds: ['early', 'later'], selectedText: ` ${prefix}\t long word ` };
@@ -192,6 +242,7 @@ test('live marking is scoped to a running live session and reports save failures
     app.props.isStopping = true;
     assert.equal(app.panel().props.onMarkTask, undefined);
     app.props.isStopping = false;
+    app.panel(); await flush();
     await app.panel().props.onMarkTask('early', {});
     assert.deepEqual(calls, [['add_live_task_mark', {
       sessionId: 'live-session', text: 'Keep this whole row', startSeconds: null, endSeconds: null,

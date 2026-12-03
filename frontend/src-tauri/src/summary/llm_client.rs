@@ -735,6 +735,35 @@ pub(crate) async fn resolve_configured_text(
 pub(crate) const LOCAL_ONLY_DRAFT_BLOCKED: &str =
     "Automatic task drafts cannot use the saved provider because its destination is not verified as local.";
 
+/// Only these providers can resolve to a loopback destination; the endpoint is
+/// still checked after resolution.
+fn can_be_local(provider: &LLMProvider) -> bool {
+    matches!(
+        provider,
+        LLMProvider::BuiltInAI
+            | LLMProvider::Ollama
+            | LLMProvider::CustomOpenAI
+            | LLMProvider::OpenAICompatible
+    )
+}
+
+#[cfg(test)]
+mod local_only_tests {
+    use super::*;
+
+    #[test]
+    fn only_endpoint_providers_can_be_local() {
+        for name in ["codex", "claude-code", "antigravity", "openai", "claude", "groq", "openrouter"] {
+            let provider = LLMProvider::from_str(name).unwrap();
+            assert!(!can_be_local(&provider), "{name} must never auto-draft");
+        }
+        for name in ["builtin-ai", "ollama", "custom-openai"] {
+            let provider = LLMProvider::from_str(name).unwrap();
+            assert!(can_be_local(&provider), "{name} may be local");
+        }
+    }
+}
+
 /// A destination that the one-attempt transport can pin to the reviewed request.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct NoteDestination {
@@ -949,6 +978,10 @@ pub(crate) async fn generate_configured_text_cancellable<R: tauri::Runtime>(
         return Err("Answer cancelled before configuration".into());
     }
     let provider = LLMProvider::from_str(model)?;
+    // Providers that can never be loopback are refused before any setup runs.
+    if !allow_remote && !can_be_local(&provider) {
+        return Err(LOCAL_ONLY_DRAFT_BLOCKED.into());
+    }
     let environment = TextEnvironment::from_app(app, &provider)?;
     let resolved = resolve_configured_text(
         state.db_manager.pool(),

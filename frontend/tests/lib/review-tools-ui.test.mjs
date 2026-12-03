@@ -489,17 +489,19 @@ test('a damaged remembered speed falls back to normal speed', () => {
 // ---------------------------------------------------------------------------
 // Transcript panel: find flow
 // ---------------------------------------------------------------------------
-function panel(initial = {}, taskMarks = []) {
+function panel(initial = {}, taskMarks = [], markIPC) {
   const hooks = createHookHarness();
   const toasts = [];
+  const errors = [];
   const markCommands = [];
   const { TranscriptPanel } = loadTsModule('src/components/MeetingDetails/TranscriptPanel.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
-    sonner: { toast: { error() {}, success: (label, options) => toasts.push({ label, options }) } },
+    sonner: { toast: { error: message => errors.push(message), success: (label, options) => toasts.push({ label, options }) } },
     '@/components/VirtualizedTranscriptView': { VirtualizedTranscriptView: 'VirtualizedTranscriptView' },
     '@/components/TaskMarkBadge': { TaskMarkBadge: 'TaskMarkBadge' },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       markCommands.push([command, { ...args }]);
+      if (markIPC) return markIPC(command, args);
       if (command === 'list_meeting_task_marks') return taskMarks;
       assert.equal(command, 'remove_meeting_task_mark');
     } },
@@ -522,7 +524,7 @@ function panel(initial = {}, taskMarks = []) {
   const render = () => expand(hooks.render(() => TranscriptPanel(props)));
   const find = nodes => nodes.find(node => node.type === 'TranscriptFind');
   const view = nodes => nodes.find(node => node.type === 'VirtualizedTranscriptView').props;
-  return { rows, reveals, toasts, markCommands, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
+  return { rows, reveals, toasts, errors, markCommands, render, find, view, set: next => { props = { ...props, ...next }; }, hooks };
 }
 
 test('saved transcripts pass a selection to the task popover and offer to open the saved action', () => {
@@ -551,7 +553,7 @@ test('saved transcripts pass a selection to the task popover and offer to open t
 
 test('saved task marks match overlapping rows and remain removable without a loaded row', async () => {
   const mark = { id: 'range', start_seconds: 10, end_seconds: 20 };
-  const outside = { id: 'outside', start_seconds: 999, end_seconds: null };
+  const outside = { id: 'outside', start_seconds: 999, end_seconds: null, text: 'Original live words' };
   const ui = panel({ timelineComplete: true }, [mark, outside]);
   try {
     ui.render(); await flush();
@@ -560,6 +562,7 @@ test('saved task marks match overlapping rows and remain removable without a loa
     assert.equal(props.taskMarksBySegment.get('row-1')[0], mark);
     const badge = expand(props.beforeTranscript).find(node => node.type === 'TaskMarkBadge');
     assert.equal(badge.props.mark, outside);
+    assert.equal(badge.props.showPreview, true);
     await props.onRemoveTaskMark('range');
     await badge.props.onRemove('outside');
     const updated = ui.view(ui.render());
@@ -570,6 +573,69 @@ test('saved task marks match overlapping rows and remain removable without a loa
       ['remove_meeting_task_mark', { meetingId: 'meeting-1', markId: 'range' }],
       ['remove_meeting_task_mark', { meetingId: 'meeting-1', markId: 'outside' }],
     ]);
+  } finally { ui.hooks.unmount(); }
+});
+
+test('unmatched task marks wait for the transcript to finish loading and paging', async () => {
+  const mark = { id: 'outside', start_seconds: 120, end_seconds: null, text: 'Original live words' };
+  const ui = panel({ usePagination: true, isLoadingTranscript: true, hasMore: true }, [mark]);
+  try {
+    ui.render(); await flush();
+    assert.equal(ui.view(ui.render()).beforeTranscript, undefined);
+    ui.set({ isLoadingTranscript: false, isLoadingMore: true });
+    assert.equal(ui.view(ui.render()).beforeTranscript, undefined);
+    ui.set({ isLoadingMore: false });
+    assert.equal(ui.view(ui.render()).beforeTranscript, undefined);
+    ui.set({ hasMore: false });
+    const badge = expand(ui.view(ui.render()).beforeTranscript).find(node => node.type === 'TaskMarkBadge');
+    assert.equal(badge.props.mark.text, 'Original live words');
+    assert.equal(badge.props.showPreview, true);
+  } finally { ui.hooks.unmount(); }
+});
+
+test('saved task mark removal locks repeats, handles missing marks and only reports current errors', async () => {
+  const mark = { id: 'mark', start_seconds: 10, end_seconds: 20, text: 'Original live words' };
+  let removal = deferred();
+  let focused = 0;
+  const ui = panel({ timelineComplete: true }, [], (command, args) => command === 'list_meeting_task_marks'
+    ? (args.meetingId === 'meeting-1' ? [mark] : []) : removal.promise);
+  try {
+    ui.render(); await flush();
+    const props = ui.view(ui.render());
+    const pending = props.onRemoveTaskMark(mark.id, () => focused++);
+    assert.equal(ui.view(ui.render()).removingTaskMarks.has(mark.id), true);
+    await props.onRemoveTaskMark(mark.id);
+    assert.equal(ui.markCommands.filter(([command]) => command === 'remove_meeting_task_mark').length, 1);
+    removal.reject('This task mark no longer exists.');
+    await pending;
+    assert.equal(focused, 1);
+    assert.equal(ui.view(ui.render()).taskMarksBySegment.size, 0);
+    assert.deepEqual(ui.errors, []);
+    ui.set({ meetingId: 'another' }); ui.render(); await flush();
+    ui.set({ meetingId: 'meeting-1' }); ui.render(); await flush();
+    removal = deferred();
+    const late = ui.view(ui.render()).onRemoveTaskMark(mark.id, () => focused++);
+    ui.set({ meetingId: 'another' }); ui.render();
+    removal.reject('Synthetic storage failure');
+    await late;
+    assert.deepEqual(ui.errors, []);
+    assert.equal(focused, 1);
+  } finally { ui.hooks.unmount(); }
+});
+
+test('task mark retry is disabled while the saved list reloads', async () => {
+  const retry = deferred();
+  let reads = 0;
+  const ui = panel({}, [], () => ++reads === 1 ? Promise.reject('Synthetic failure') : retry.promise);
+  const retryButton = () => expand(ui.view(ui.render()).beforeTranscript).find(node => node.type === 'button' && node.props.children === 'Try again');
+  try {
+    ui.render(); await flush();
+    assert.equal(retryButton().props.disabled, false);
+    retryButton().props.onClick();
+    assert.equal(retryButton().props.disabled, true);
+    retry.resolve([]); await flush();
+    assert.equal(retryButton(), undefined);
+    assert.equal(reads, 2);
   } finally { ui.hooks.unmount(); }
 });
 

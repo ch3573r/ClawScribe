@@ -20,7 +20,11 @@ export interface TaskMark {
   id: string;
   start_seconds: number;
   end_seconds: number | null;
+  text: string;
 }
+
+export const TASK_MARK_MISSING = 'This task mark no longer exists.';
+export type RemoveTaskMark = (id: string, onRemoved?: () => void) => void | Promise<void>;
 
 const usableTime = (seconds?: number): seconds is number =>
   seconds !== undefined && Number.isFinite(seconds) && seconds >= 0 && seconds <= 604800;
@@ -39,7 +43,7 @@ function cappedTaskText(text: string): string {
 export function taskMarkError(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : error;
   return message === `A recording can have at most ${LIVE_TASK_MARK_LIMIT} task marks.` ||
-    message === 'This recording has ended.' || message === 'This task mark no longer exists.' ? message : fallback;
+    message === 'This recording has ended.' || message === TASK_MARK_MISSING ? message : fallback;
 }
 
 /** Offsets are half-open for timed rows so marks don't attach to the next utterance at a shared boundary. */
@@ -61,28 +65,25 @@ export function liveTaskMarkForSegment(
   const row = segments.find(segment => segment.id === id);
   if (!row) return;
 
-  let first = row;
-  let last = row;
+  let rows = [row];
   let text = row.text;
-  let rowIds: readonly string[] = [id];
   if (selection?.selectedText?.trim() && selection.transcriptIds.includes(id)) {
-    const start = segments.find(segment => segment.id === selection.transcriptIds[0]);
-    const end = segments.find(segment => segment.id === selection.transcriptIds.at(-1));
-    if (start && end) {
-      first = start;
-      last = end;
+    const selected = selection.transcriptIds.map(id => segments.find(segment => segment.id === id));
+    if (selected.every((segment): segment is TranscriptSegmentData => segment !== undefined)) {
+      rows = selected;
       text = selection.selectedText;
-      rowIds = selection.transcriptIds;
     }
   }
   text = cappedTaskText(text);
   if (!text) return;
 
-  // Native offsets are relative to recording start. A missing start is not zero;
-  // let the backend use the current recording position instead.
-  const startSeconds = usableTime(first.timestamp) ? first.timestamp : null;
-  const endSeconds = startSeconds !== null && usableTime(last.endTime) && last.endTime >= startSeconds
-    ? last.endTime : null;
+  const rowIds = rows.map(segment => segment.id);
+  const starts = rows.map(segment => segment.timestamp).filter(usableTime);
+  const ends = rows.map(segment => segment.endTime).filter(usableTime);
+  // Native offsets are relative to recording start. If none of the rows has a
+  // usable start, let the backend capture the current position instead.
+  const startSeconds = starts.length ? Math.min(...starts) : null;
+  const endSeconds = startSeconds === null ? null : Math.max(...starts, ...ends);
   return { mark: { text, startSeconds, endSeconds }, rowIds };
 }
 

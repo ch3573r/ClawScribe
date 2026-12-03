@@ -11,7 +11,7 @@ import { Button } from "./ui/button";
 import { SpeakerLabelPopover, SpeakerDot } from "./MeetingDetails/SpeakerLabelPopover";
 import { buildSpeakerCatalog, getSpeakerColor, speakerLabel, type SpeakerDetails } from "@/lib/speaker-labels";
 import { BookmarkPlus, ListTodo, Pencil } from "lucide-react";
-import { selectedTranscriptPassage, type TaskMark, type TranscriptPassage } from "@/lib/transcript-passage";
+import { selectedTranscriptPassage, type RemoveTaskMark, type TaskMark, type TranscriptPassage } from "@/lib/transcript-passage";
 import { TaskMarkBadge } from "./TaskMarkBadge";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
@@ -33,7 +33,8 @@ export interface VirtualizedTranscriptViewProps {
     onMarkTask?: MarkTask;
     markTaskBusy?: boolean;
     taskMarksBySegment?: ReadonlyMap<string, readonly TaskMark[]>;
-    onRemoveTaskMark?: (id: string) => void;
+    removingTaskMarks?: ReadonlySet<string>;
+    onRemoveTaskMark?: RemoveTaskMark;
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     /** Saved-meeting empty state; recording keeps its live status. */
@@ -124,7 +125,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
     markTaskOpensDialog,
     taskUsesSelection,
     taskMarks,
+    removingTaskMarks,
     onRemoveTaskMark,
+    onTaskMarkFocusFallback,
     originalText,
     highlight,
     isFindCurrent = false,
@@ -138,7 +141,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
     markTaskOpensDialog?: boolean;
     taskUsesSelection?: boolean;
     taskMarks?: readonly TaskMark[];
-    onRemoveTaskMark?: (id: string) => void;
+    removingTaskMarks?: ReadonlySet<string>;
+    onRemoveTaskMark?: RemoveTaskMark;
+    onTaskMarkFocusFallback: () => void;
     originalText?: string | null;
     id: string;
     timestamp: number;
@@ -171,8 +176,14 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const canSeek = Boolean(onSeekToTime && hasTimestamp);
     const canBookmark = Boolean(onBookmark && hasTimestamp);
     const canMarkTask = Boolean(onMarkTask && !isStreaming && text.trim());
-    const markTaskDisabled = markTaskBusy || (!markTaskOpensDialog && Boolean(taskMarks?.length));
-    const markTaskLabel = taskUsesSelection ? 'Mark selected text as task' : 'Mark as task';
+    const alreadyMarked = !markTaskOpensDialog && Boolean(taskMarks?.length);
+    const markTaskDisabled = markTaskBusy || alreadyMarked;
+    const markTaskLabel = alreadyMarked ? 'Already marked as task' : taskUsesSelection ? 'Mark selected text as task' : 'Mark as task';
+    const markButtonRef = useRef<HTMLButtonElement>(null);
+    const restoreMarkFocus = () => {
+        if (markButtonRef.current?.isConnected) markButtonRef.current.focus({ preventScroll: true });
+        else onTaskMarkFocusFallback();
+    };
 
     const seekToSegment = () => {
         if (canSeek) {
@@ -224,7 +235,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
                         <p data-passage-text={canMarkTask || undefined} className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
                     )}
                     {Boolean(taskMarks?.length) && <div className="mt-1 flex flex-wrap gap-1">
-                        {taskMarks?.map(mark => <TaskMarkBadge key={mark.id} mark={mark} onRemove={onRemoveTaskMark} />)}
+                        {taskMarks?.map(mark => <TaskMarkBadge key={mark.id} mark={mark} busy={removingTaskMarks?.has(mark.id)}
+                            onRemove={onRemoveTaskMark} onRemoved={restoreMarkFocus} />)}
                     </div>}
                 </div>
                 {(onEdit || canBookmark || canMarkTask) && <div className="flex shrink-0 items-center gap-1">
@@ -236,9 +248,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
                       <Button variant="ghost" size="icon" type="button" onClick={() => onEdit(id)} className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100" aria-label="Edit segment"><Pencil className="h-3.5 w-3.5" /></Button>
                     </TooltipTrigger><TooltipContent>Edit segment</TooltipContent></Tooltip>}
                     {canMarkTask && <Tooltip><TooltipTrigger asChild>
-                      <Button variant="ghost" size="icon" type="button" aria-label={markTaskLabel}
+                      <Button ref={markButtonRef} variant="ghost" size="icon" type="button" aria-label={markTaskLabel}
                         aria-haspopup={markTaskOpensDialog ? 'dialog' : undefined} aria-disabled={markTaskDisabled}
-                        className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100 aria-disabled:text-muted-foreground"
+                        className="h-7 w-7 opacity-0 group-hover/segment:opacity-100 group-focus-within/segment:opacity-100 focus-visible:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:text-muted-foreground"
                         onMouseDown={event => {
                             // Preserve the transcript selection until the click handler reads it.
                             if (event.button === 0) event.preventDefault();
@@ -258,6 +270,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onMarkTask,
     markTaskBusy,
     taskMarksBySegment,
+    removingTaskMarks,
     onRemoveTaskMark,
     speakerSegments,
     sourceAttributionEnabled = false,
@@ -295,6 +308,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 }) => {
     const activeTime = usePlaybackTime(playbackClock) ?? initialTime;
     const scrollRef = useRef<HTMLDivElement>(null);
+    const focusTaskTranscript = useCallback(() => scrollRef.current?.focus({ preventScroll: true }), []);
     const headerRef = useRef<HTMLDivElement>(null);
     const leadingRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
@@ -509,7 +523,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 ref={scrollRef}
                 role="region"
                 aria-label="Transcript"
-                tabIndex={liveTranscript ? 0 : undefined}
+                tabIndex={liveTranscript ? 0 : -1}
                 className={`relative min-h-0 flex-1 overflow-y-auto px-4 pt-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${liveTranscript ? 'pb-32' : 'pb-2'}`}
             >
             <div ref={headerRef} className="sticky top-0 z-10 bg-card">
@@ -592,7 +606,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         taskMarks={taskMarksBySegment?.get(segment.id)}
+                                        removingTaskMarks={removingTaskMarks}
                                         onRemoveTaskMark={onRemoveTaskMark}
+                                        onTaskMarkFocusFallback={focusTaskTranscript}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
@@ -672,7 +688,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         markTaskOpensDialog={!isRecording}
                                         taskUsesSelection={canMarkTasks && selectedTaskIds.includes(segment.id)}
                                         taskMarks={taskMarksBySegment?.get(segment.id)}
+                                        removingTaskMarks={removingTaskMarks}
                                         onRemoveTaskMark={onRemoveTaskMark}
+                                        onTaskMarkFocusFallback={focusTaskTranscript}
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}

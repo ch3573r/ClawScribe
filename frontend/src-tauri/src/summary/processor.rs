@@ -264,6 +264,14 @@ fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     )
 }
 
+pub(crate) fn final_report_overhead(system: &str, custom_prompt: &str) -> usize {
+    system.len()
+        + custom_prompt.len()
+        + SUMMARY_GROUNDING_INSTRUCTION.len()
+        + super::context_budget::CONCISE_RETRY.len()
+        + 256
+}
+
 pub(crate) fn build_final_report_system_prompt(
     section_instructions: &str,
     clean_template_markdown: &str,
@@ -421,11 +429,7 @@ pub(crate) async fn generate_meeting_summary(
                 &template.to_section_instructions(),
                 &template.to_markdown_structure(),
             );
-            let overhead = final_system_prompt.len()
-                + custom_prompt.len()
-                + SUMMARY_GROUNDING_INSTRUCTION.len()
-                + super::context_budget::CONCISE_RETRY.len()
-                + 256;
+            let overhead = final_report_overhead(&final_system_prompt, custom_prompt);
             let limits = super::context_budget::resolve(
                 provider,
                 model_name,

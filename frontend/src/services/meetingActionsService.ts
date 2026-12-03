@@ -6,6 +6,10 @@ export async function listMeetingTaskMarks(meetingId: string) {
   return invoke<TaskMark[]>('list_meeting_task_marks', { meetingId });
 }
 
+export async function listLiveTaskMarks(sessionId: string) {
+  return invoke<TaskMark[]>('list_live_task_marks', { sessionId });
+}
+
 export function removeMeetingTaskMark(meetingId: string, markId: string) {
   return invoke<void>('remove_meeting_task_mark', { meetingId, markId });
 }

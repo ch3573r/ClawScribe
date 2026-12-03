@@ -1,21 +1,28 @@
 import { X } from 'lucide-react';
 import { bookmarkTime } from '@/lib/library';
-import type { TaskMark } from '@/lib/transcript-passage';
+import type { RemoveTaskMark, TaskMark } from '@/lib/transcript-passage';
 import { Button } from './ui/button';
-import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 
-export function TaskMarkBadge({ mark, onRemove }: { mark: TaskMark; onRemove?: (id: string) => void }) {
+export function TaskMarkBadge({ mark, busy, showPreview, onRemove, onRemoved }: {
+  mark: TaskMark;
+  busy?: boolean;
+  showPreview?: boolean;
+  onRemove?: RemoveTaskMark;
+  onRemoved?: () => void;
+}) {
   const time = bookmarkTime(mark.start_seconds);
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-muted py-0.5 pl-1.5 pr-1 text-xs text-muted-foreground">
-      <Tooltip><TooltipTrigger asChild><span>Marked as task</span></TooltipTrigger>
-        <TooltipContent>Marked as task at {time}</TooltipContent>
-      </Tooltip>
-      {onRemove && <Tooltip><TooltipTrigger asChild>
-        <Button type="button" variant="ghost" size="icon" className="size-6" aria-label={`Remove task mark at ${time}`} onClick={() => onRemove(mark.id)}>
+    <div className="inline-flex min-w-0 max-w-full flex-col rounded bg-muted py-0.5 pl-1.5 pr-1 text-xs text-muted-foreground">
+      <div className="flex items-center gap-1">
+        <span>Marked as task</span>
+        <span className="tabular-nums">· {time}</span>
+        {onRemove && <Button type="button" variant="ghost" size="icon" className="size-6 aria-disabled:opacity-50"
+          aria-label={`Remove task mark at ${time}`} aria-disabled={busy} aria-busy={busy}
+          onClick={() => { if (!busy) void onRemove(mark.id, onRemoved); }}>
           <X className="size-3.5" aria-hidden />
-        </Button>
-      </TooltipTrigger><TooltipContent>Remove task mark at {time}</TooltipContent></Tooltip>}
-    </span>
+        </Button>}
+      </div>
+      {showPreview && mark.text && <p className="line-clamp-2 break-words pr-1">{mark.text}</p>}
+    </div>
   );
 }

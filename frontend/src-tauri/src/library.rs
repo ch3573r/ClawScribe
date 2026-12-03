@@ -414,11 +414,13 @@ const SAVE_TASK_MARK_ERROR: &str = "Could not mark this passage as a task.";
 const REMOVE_TASK_MARK_ERROR: &str = "Could not remove the task mark.";
 const TASK_MARK_MISSING: &str = "This task mark no longer exists.";
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Serialize, sqlx::FromRow)]
 pub(crate) struct TaskMark {
     id: String,
     start_seconds: f64,
     end_seconds: Option<f64>,
+    text: String,
 }
 
 fn capped_task_mark_text(text: &str) -> Result<String, String> {
@@ -443,7 +445,7 @@ async fn read_meeting_task_marks(
     meeting_id: &str,
 ) -> Result<Vec<TaskMark>, String> {
     sqlx::query_as(
-        "SELECT id, start_seconds, end_seconds FROM meeting_task_marks
+        "SELECT id, start_seconds, end_seconds, text FROM meeting_task_marks
         WHERE meeting_id = (SELECT id FROM active_meetings WHERE id = ?)
         ORDER BY start_seconds, created_at, id",
     )
@@ -459,6 +461,29 @@ pub(crate) async fn list_meeting_task_marks(
     meeting_id: String,
 ) -> Result<Vec<TaskMark>, String> {
     read_meeting_task_marks(state.db_manager.pool(), &meeting_id).await
+}
+
+async fn read_live_task_marks(
+    pool: &SqlitePool,
+    recording_id: &str,
+) -> Result<Vec<TaskMark>, String> {
+    sqlx::query_as(
+        "SELECT id, start_seconds, end_seconds, text FROM meeting_task_marks
+        WHERE recording_id = ? ORDER BY start_seconds, created_at, id",
+    )
+    .bind(recording_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| "Could not load task marks.".into())
+}
+
+#[tauri::command]
+pub(crate) async fn list_live_task_marks(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<TaskMark>, String> {
+    let (recording_id, _, _) = crate::audio::recording_commands::bookmark_position(&session_id)?;
+    read_live_task_marks(state.db_manager.pool(), &recording_id).await
 }
 
 async fn remove_saved_task_mark(
@@ -516,7 +541,7 @@ async fn insert_pending_task_mark(
     .bind(recording_id)
     .bind(start)
     .bind(end)
-    .bind(text)
+    .bind(&text)
     .bind(MAX_LIVE_TASK_MARKS)
     .execute(connection)
     .await
@@ -530,6 +555,7 @@ async fn insert_pending_task_mark(
         id,
         start_seconds: start,
         end_seconds: end,
+        text,
     })
 }
 
@@ -789,7 +815,13 @@ mod live_task_mark_tests {
         .await
         .unwrap();
 
+        let pending = read_live_task_marks(&pool, "two").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "discard");
+        assert_eq!(pending[0].text, "Remove this");
+        assert!(read_live_task_marks(&pool, "one").await.unwrap().is_empty());
         discard_recording_drafts(&pool, "two").await.unwrap();
+        assert!(read_live_task_marks(&pool, "two").await.unwrap().is_empty());
         discard_recording_drafts(&pool, "one").await.unwrap();
         let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT id, meeting_id, recording_id FROM meeting_task_marks ORDER BY id",

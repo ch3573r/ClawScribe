@@ -11,7 +11,7 @@ import { TranscriptFind } from './TranscriptFind';
 import { TranscriptCorrections } from './TranscriptCorrections';
 import { MeetingBookmarks } from './MeetingBookmarks';
 import { PassageTaskPopover } from './PassageTaskPopover';
-import { taskMarkError, taskMarkOverlaps, type TaskMark, type TranscriptPassage } from '@/lib/transcript-passage';
+import { TASK_MARK_MISSING, taskMarkError, taskMarkOverlaps, type TaskMark, type TranscriptPassage } from '@/lib/transcript-passage';
 import { listMeetingTaskMarks, removeMeetingTaskMark } from '@/services/meetingActionsService';
 import { TaskMarkBadge } from '@/components/TaskMarkBadge';
 import { Button } from '@/components/ui/button';
@@ -187,13 +187,26 @@ export function TranscriptPanel({
   const [marks, setMarks] = useState<{ meetingId: string; entries: TaskMark[]; error?: boolean } | null>(null);
   const [marksRevision, refreshMarks] = useState(0);
   const markMeeting = !isRecording ? meetingId : undefined;
+  const currentMarkMeeting = useRef(markMeeting);
+  currentMarkMeeting.current = markMeeting;
+  const markPanelMounted = useRef(false);
+  const [loadingMarksFor, setLoadingMarksFor] = useState<string>();
+  const loadingMarks = Boolean(markMeeting && loadingMarksFor === markMeeting);
+  useEffect(() => {
+    markPanelMounted.current = true;
+    return () => { markPanelMounted.current = false; };
+  }, []);
   useEffect(() => {
     if (!markMeeting) return;
     let active = true;
+    const isCurrent = () => active && currentMarkMeeting.current === markMeeting;
+    setLoadingMarksFor(markMeeting);
     void listMeetingTaskMarks(markMeeting).then(entries => {
-      if (active) setMarks({ meetingId: markMeeting, entries });
+      if (isCurrent()) setMarks({ meetingId: markMeeting, entries });
     }).catch(() => {
-      if (active) setMarks({ meetingId: markMeeting, entries: [], error: true });
+      if (isCurrent()) setMarks({ meetingId: markMeeting, entries: [], error: true });
+    }).finally(() => {
+      if (isCurrent()) setLoadingMarksFor(undefined);
     });
     return () => { active = false; };
   }, [markMeeting, marksRevision]);
@@ -211,19 +224,31 @@ export function TranscriptPanel({
     return { taskMarksBySegment, unmatchedMarks: visibleMarks?.entries.filter(mark => !matched.has(mark.id)) ?? [] };
   }, [displayedSegments, visibleMarks]);
   const removingMarks = useRef(new Set<string>());
-  const removeTaskMark = useCallback(async (id: string) => {
-    if (!markMeeting || removingMarks.current.has(id)) return;
+  const [removingIds, setRemovingIds] = useState<ReadonlySet<string>>(new Set());
+  const focusTranscriptPanel = useCallback(() => panelRef.current?.focus({ preventScroll: true }), []);
+  const removeTaskMark = useCallback(async (id: string, onRemoved?: () => void) => {
+    const isCurrent = () => markPanelMounted.current && currentMarkMeeting.current === markMeeting;
+    if (!markMeeting || !isCurrent() || removingMarks.current.has(id)) return;
     removingMarks.current.add(id);
+    setRemovingIds(new Set(removingMarks.current));
     try {
       await removeMeetingTaskMark(markMeeting, id);
-      setMarks(previous => previous?.meetingId === markMeeting
-        ? { ...previous, entries: previous.entries.filter(mark => mark.id !== id) } : previous);
     } catch (error) {
-      toast.error(taskMarkError(error, 'Could not remove the task mark'));
+      const message = taskMarkError(error, 'Could not remove the task mark');
+      if (message !== TASK_MARK_MISSING) {
+        if (isCurrent()) toast.error(message);
+        return;
+      }
     } finally {
       removingMarks.current.delete(id);
+      if (markPanelMounted.current) setRemovingIds(new Set(removingMarks.current));
     }
-  }, [markMeeting]);
+    if (!isCurrent()) return;
+    setMarks(previous => previous?.meetingId === markMeeting
+      ? { ...previous, entries: previous.entries.filter(mark => mark.id !== id) } : previous);
+    (onRemoved ?? focusTranscriptPanel)();
+  }, [markMeeting, focusTranscriptPanel]);
+  const transcriptLoaded = !isLoadingTranscript && Boolean(completeTimeline || (!isLoadingMore && !hasMore));
   const editSegment = useCallback((id: string) => {
     const segment = displayedSegments.find(row => row.id === id);
     if (segment) setEditing(segment);
@@ -352,16 +377,24 @@ export function TranscriptPanel({
           onMarkTask={meetingId && !isRecording ? markTask : undefined}
           onRemoveTaskMark={markMeeting ? removeTaskMark : undefined}
           taskMarksBySegment={taskMarksBySegment}
+          removingTaskMarks={removingIds}
           beforeTranscript={visibleMarks?.error ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
               Could not load task marks.
-              <Button type="button" variant="outline" size="sm" onClick={() => refreshMarks(value => value + 1)}>Try again</Button>
+              <Button type="button" variant="outline" size="sm" disabled={loadingMarks} aria-busy={loadingMarks}
+                onClick={() => {
+                  if (!loadingMarks && markMeeting) {
+                    setLoadingMarksFor(markMeeting);
+                    refreshMarks(value => value + 1);
+                  }
+                }}>Try again</Button>
             </div>
-          ) : unmatchedMarks.length > 0 ? (
+          ) : transcriptLoaded && unmatchedMarks.length > 0 ? (
             <div className="space-y-1 pb-2">
-              <p className="text-xs text-muted-foreground">Task marks without a loaded row</p>
+              <p className="text-xs text-muted-foreground">Task marks without a transcript row</p>
               <div className="flex flex-wrap gap-1">
-                {unmatchedMarks.map(mark => <TaskMarkBadge key={mark.id} mark={mark} onRemove={removeTaskMark} />)}
+                {unmatchedMarks.map(mark => <TaskMarkBadge key={mark.id} mark={mark} showPreview
+                  busy={removingIds.has(mark.id)} onRemove={removeTaskMark} onRemoved={focusTranscriptPanel} />)}
               </div>
             </div>
           ) : undefined}
