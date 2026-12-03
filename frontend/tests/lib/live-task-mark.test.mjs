@@ -169,7 +169,8 @@ test('multi-row mark uses outermost usable timestamps, with starts filling missi
   assert.equal(mark().endSeconds, 19);
   rows[1].endTime = undefined;
   rows[2].endTime = undefined;
-  assert.equal(mark().endSeconds, 12);
+  // The span must still include the last selected row's start after a reload.
+  assert.ok(mark().endSeconds > 12 && mark().endSeconds < 12.01);
 });
 
 test('starting Stop dismisses the Undo toast and a delayed save cannot show a new one', async () => {

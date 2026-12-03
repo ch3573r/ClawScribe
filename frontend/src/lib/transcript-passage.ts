@@ -83,7 +83,13 @@ export function liveTaskMarkForSegment(
   // Native offsets are relative to recording start. If none of the rows has a
   // usable start, let the backend capture the current position instead.
   const startSeconds = starts.length ? Math.min(...starts) : null;
-  const endSeconds = startSeconds === null ? null : Math.max(...starts, ...ends);
+  let endSeconds = startSeconds === null ? null : Math.max(...starts, ...ends);
+  // Ranges are half-open, so a span that ends at the last row's start would
+  // drop that row after a reload; reach just past it instead.
+  const lastStart = starts.length ? Math.max(...starts) : null;
+  if (endSeconds !== null && lastStart !== null && lastStart > (startSeconds ?? 0) && endSeconds <= lastStart) {
+    endSeconds = Math.min(604800, lastStart + 0.001);
+  }
   return { mark: { text, startSeconds, endSeconds }, rowIds };
 }
 

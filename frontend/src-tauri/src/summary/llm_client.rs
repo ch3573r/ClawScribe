@@ -736,14 +736,12 @@ pub(crate) const LOCAL_ONLY_DRAFT_BLOCKED: &str =
     "Automatic task drafts cannot use the saved provider because its destination is not verified as local.";
 
 /// Only these providers can resolve to a loopback destination; the endpoint is
-/// still checked after resolution.
+/// still checked after resolution. The generic OpenAI-compatible provider can
+/// fall back to the OpenAI key slot, so it always needs an explicit click.
 fn can_be_local(provider: &LLMProvider) -> bool {
     matches!(
         provider,
-        LLMProvider::BuiltInAI
-            | LLMProvider::Ollama
-            | LLMProvider::CustomOpenAI
-            | LLMProvider::OpenAICompatible
+        LLMProvider::BuiltInAI | LLMProvider::Ollama | LLMProvider::CustomOpenAI
     )
 }
 
@@ -753,7 +751,7 @@ mod local_only_tests {
 
     #[test]
     fn only_endpoint_providers_can_be_local() {
-        for name in ["codex", "claude-code", "antigravity", "openai", "claude", "groq", "openrouter"] {
+        for name in ["codex", "claude-code", "antigravity", "openai", "claude", "groq", "openrouter", "openai-compatible"] {
             let provider = LLMProvider::from_str(name).unwrap();
             assert!(!can_be_local(&provider), "{name} must never auto-draft");
         }
