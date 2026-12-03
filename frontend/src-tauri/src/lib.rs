@@ -564,7 +564,13 @@ pub fn get_language_preference_internal() -> Option<String> {
 }
 
 #[tauri::command]
-fn set_native_theme(app: AppHandle, theme: String, accent: Option<String>) -> Result<(), String> {
+fn set_native_theme(
+    app: AppHandle,
+    theme: String,
+    accent: Option<String>,
+    font: Option<String>,
+    custom_font: Option<String>,
+) -> Result<(), String> {
     let native_theme = match theme.as_str() {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
@@ -572,7 +578,7 @@ fn set_native_theme(app: AppHandle, theme: String, accent: Option<String>) -> Re
         other => return Err(format!("Unknown native theme preference: {}", other)),
     };
 
-    floating::set_appearance(theme, accent);
+    floating::set_appearance(theme, accent, font, custom_font);
     app.set_theme(native_theme);
 
     if let Some(window) = app.get_webview_window("main") {
@@ -874,6 +880,7 @@ pub fn run() {
             floating::floating_stop,
             floating::dismiss_floating_controls,
             floating::floating_drag,
+            floating::call_prompt_drag,
             floating::floating_resize,
             floating::floating_open_main,
             floating::floating_controls_visible,

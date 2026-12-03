@@ -76,22 +76,34 @@ test('Next up offers prep for a recurring event and reuses the Teams recording g
 test('the call panel uses the selected appearance and answers only the displayed prompt', async t => {
   const hooks = createHookHarness();
   t.after(hooks.unmount);
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  const keys = new EventTarget();
+  const css = new Map();
+  globalThis.window = Object.assign(keys, { matchMedia: () => new EventTarget() });
+  globalThis.document = { documentElement: {
+    classList: { toggle() {} }, dataset: {},
+    style: { setProperty: css.set.bind(css), removeProperty: css.delete.bind(css) },
+  } };
+  t.after(() => {
+    globalThis.window = previousWindow;
+    globalThis.document = previousDocument;
+  });
   let scheduled;
   t.mock.method(globalThis, 'setTimeout', fn => { scheduled = fn; return 1; });
   t.mock.method(globalThis, 'clearTimeout', () => {});
   let pending = { provider: 'teams', key: 'active-prompt', eventTitle: 'Planning', retry: false };
-  const replies = [], dismissals = [], themes = [], accents = [];
+  let failStart = true;
+  const replies = [], dismissals = [];
   const jsx = (type, props) => ({ type, props });
   const Prompt = loadTsModule('src/pages/call-recording-prompt.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    'next/head': 'Head', '@/components/ui/button': { Button: 'button' },
-    '@/lib/theme': {
-      applyThemePreference: value => themes.push(value),
-      applyAccent: value => accents.push(value),
-      subscribeToSystemTheme: () => () => {}, DEFAULT_ACCENT_ID: 'claw',
-    },
+    'next/head': 'Head', 'lucide-react': { TriangleAlert: 'TriangleAlert' },
+    '@/components/ui/button': { Button: 'button' },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
-      if (command === 'recording_window_appearance') return { theme: 'dark', accent: 'violet' };
+      if (command === 'recording_window_appearance') {
+        return { theme: 'dark', accent: 'violet', font: 'atkinson', custom_font: null };
+      }
       if (command === 'get_pending_call_prompt') return pending;
       if (command === 'dismiss_call_detection_prompt') {
         dismissals.push(args.key);
@@ -100,17 +112,49 @@ test('the call panel uses the selected appearance and answers only the displayed
       }
       assert.equal(command, 'confirm_call_detection_prompt');
       replies.push(args.key);
+      if (failStart) throw new Error('device busy');
       pending = null;
     } },
   }).default;
-  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
-  const button = label => nodes(hooks.render(Prompt)).find(node => node.type === 'button' && node.props.children === label);
+  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [node];
+  const view = () => nodes(hooks.render(Prompt));
+  const button = label => view().find(node => node?.type === 'button' && nodes(node.props.children).includes(label));
+  const press = key => keys.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key }));
   assert.equal(button('Record'), undefined);
   await flush();
-  button('Record').props.onClick();
-  assert.equal(themes.at(-1), 'dark');
-  assert.equal(accents.at(-1), 'violet');
+  assert.ok(button('Record'));
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(css.get('--primary'), '258 78% 64%');
+  assert.equal(css.get('--font-app-sans'), 'var(--font-atkinson), ui-sans-serif, system-ui, sans-serif');
+  // The event is the headline; the question is left to the buttons.
+  assert.ok(view().includes('Planning'));
+  assert.ok(view().includes('Microsoft Teams call · ClawScribe'));
+  const pressWith = (key, fields) => keys.dispatchEvent(Object.defineProperties(
+    Object.assign(new Event('keydown', { cancelable: true }), { key }),
+    Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, { value }]))));
+  // A focused button answers with itself, and modified keys are not shortcuts.
+  assert.equal(pressWith('Enter', { target: { tagName: 'BUTTON' } }), true);
+  assert.equal(pressWith('Enter', { ctrlKey: true }), true);
+  assert.equal(pressWith('Escape', { shiftKey: true }), true);
+  assert.deepEqual(replies, []);
+  assert.deepEqual(dismissals, []);
+  assert.equal(press('Enter'), false);
   assert.deepEqual(replies, ['active-prompt']);
+  await flush();
+  assert.ok(view().find(node => node?.props?.role === 'alert'));
+  assert.ok(view().includes('Planning'));
+  assert.ok(!view().includes('Microsoft Teams call · ClawScribe'));
+  assert.equal(button('Record').props.disabled, false);
+
+  failStart = false;
+  pending = { ...pending, retry: true };
+  scheduled();
+  await flush();
+  assert.ok(view().includes('Recording didn’t start'));
+  assert.ok(button('Try again'));
+  assert.equal(press('Enter'), false);
+  await flush();
+  assert.deepEqual(replies, ['active-prompt', 'active-prompt']);
   scheduled();
   await flush();
   assert.equal(button('Record'), undefined);
@@ -118,14 +162,16 @@ test('the call panel uses the selected appearance and answers only the displayed
   pending = { provider: 'teams', key: 'next-prompt', eventTitle: null, retry: false };
   scheduled();
   await flush();
+  assert.ok(view().includes('Microsoft Teams call'));
+  assert.ok(view().includes('Detected by ClawScribe'));
   const decline = button('Not now');
   assert.equal(decline.props.variant, 'outline');
-  decline.props.onClick();
+  assert.equal(press('Escape'), false);
   decline.props.onClick();
   await flush();
   assert.deepEqual(dismissals, ['next-prompt']);
   assert.equal(button('Not now'), undefined);
-  assert.deepEqual(replies, ['active-prompt']);
+  assert.deepEqual(replies, ['active-prompt', 'active-prompt']);
 });
 
 test('Upcoming opens plain Join independently and binds a double click to one unreviewed invitation', async t => {

@@ -62,7 +62,13 @@ export async function applyNativeThemePreference(preference: ThemePreference): P
 
   try {
     const { invoke } = await import("@tauri-apps/api/core")
-    await invoke("set_native_theme", { theme: preference, accent: getStoredAccentId() })
+    const { font, customFont } = getStoredFontSettings()
+    await invoke("set_native_theme", {
+      theme: preference,
+      accent: getStoredAccentId(),
+      font,
+      customFont: font === "custom" ? customFont || null : null,
+    })
   } catch {
     // Browser previews do not have Tauri's native window API.
   }
@@ -96,6 +102,13 @@ export const bundledFonts = [
 
 export type FontPreference = (typeof bundledFonts)[number]["id"] | "custom"
 export type ReadingFontPreference = FontPreference | "interface"
+
+export interface RecordingWindowAppearance {
+  theme: ThemePreference
+  accent: string | null
+  font: FontPreference | null
+  custom_font: string | null
+}
 
 export const FONT_STORAGE_KEY = "clawscribe.font"
 export const CUSTOM_FONT_STORAGE_KEY = "clawscribe.font.custom"
@@ -157,12 +170,19 @@ export function getStoredFontSettings(): FontSettings {
   }
 }
 
-export function applyFontSettings(settings: FontSettings): void {
+export function applyInterfaceFont(preference: FontPreference, customName = ""): void {
   if (typeof document === "undefined") return
 
   const root = document.documentElement
-  root.dataset.fontPreference = settings.font
-  root.style.setProperty("--font-app-sans", fontStack(settings.font, settings.customFont))
+  root.dataset.fontPreference = preference
+  root.style.setProperty("--font-app-sans", fontStack(preference, customName))
+}
+
+export function applyFontSettings(settings: FontSettings): void {
+  if (typeof document === "undefined") return
+
+  applyInterfaceFont(settings.font, settings.customFont)
+  const root = document.documentElement
   if (settings.readingFont === "interface") root.style.removeProperty("--font-reading")
   else root.style.setProperty("--font-reading", fontStack(settings.readingFont, settings.customReadingFont))
 }
