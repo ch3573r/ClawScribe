@@ -86,6 +86,7 @@ export function loadTsModule(filePath, mocks = {}) {
     CustomEvent: globalThis.CustomEvent,
     AbortController: globalThis.AbortController,
     HTMLElement: globalThis.HTMLElement,
+    NodeFilter: globalThis.NodeFilter,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
     setInterval: globalThis.setInterval,

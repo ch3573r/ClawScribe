@@ -82,3 +82,46 @@ test('BlockNote extension registers exactly one presentation plugin', () => {
   assert.equal(extension.plugins[0].spec.appendTransaction, undefined);
   assert.equal(extension.plugins[0].spec.filterTransaction, undefined);
 });
+
+test('table cells decorate citation timestamps without promoting bold cells to section headings', () => {
+  const tableSchema = new Schema({
+    nodes: {
+      doc: { content: 'block+' },
+      paragraph: { group: 'block', content: 'inline*' },
+      table: { group: 'block', content: 'tableRow+' },
+      tableRow: { content: '(tableHeader | tableCell)+' },
+      tableHeader: { content: 'tableParagraph+' },
+      tableCell: { content: 'tableParagraph+' },
+      tableParagraph: { content: 'inline*' },
+      text: { group: 'inline' },
+    },
+    marks: { bold: {}, link: { attrs: { href: {} } } },
+  });
+  const tp = content => tableSchema.node('tableParagraph', null, content);
+  const th = content => tableSchema.node('tableHeader', null, [tp(content)]);
+  const td = content => tableSchema.node('tableCell', null, [tp(content)]);
+  const doc = tableSchema.node('doc', null, [
+    tableSchema.node('paragraph', null, [tableSchema.text('Action items', [tableSchema.marks.bold.create()])]),
+    tableSchema.node('table', null, [
+      tableSchema.node('tableRow', null, [
+        th([tableSchema.text('Task', [tableSchema.marks.bold.create()])]),
+        th([tableSchema.text('Owner')]),
+        th([tableSchema.text('Due')]),
+      ]),
+      tableSchema.node('tableRow', null, [
+        td([
+          tableSchema.text('Send draft '),
+          tableSchema.text('00:02:37', [tableSchema.marks.link.create({ href: '#clawscribe-source-abc123' })]),
+        ]),
+        td([]),
+        td([]),
+      ]),
+    ]),
+  ]);
+  const decorations = helpers().buildSummaryDecorations(doc).find();
+  const headings = decorations.filter(item => item.type.attrs?.['data-summary-heading'] === 'true');
+  const timestamps = decorations.filter(item => item.type.attrs?.['data-summary-timestamp'] === 'true');
+  assert.equal(headings.length, 1, 'only the Action items paragraph is a section heading, not table header cells');
+  assert.equal(timestamps.length, 1, 'citation timestamp inside a table cell is decorated');
+  assert.equal(doc.textBetween(timestamps[0].from, timestamps[0].to), '00:02:37');
+});

@@ -1348,6 +1348,109 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn marked_task_suppresses_and_dismisses_matching_table_rows() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        let meeting = "review-test";
+        let snapshot = sources::prepare_snapshot(&pool, meeting, String::new(), false)
+            .await
+            .unwrap();
+        let mut source = snapshot
+            .sources
+            .iter()
+            .find(|s| s.transcript_id == "a")
+            .unwrap()
+            .clone();
+        let source_a = source.key.clone();
+        let source_b = &snapshot
+            .sources
+            .iter()
+            .find(|s| s.transcript_id == "b")
+            .unwrap()
+            .key;
+        let id = uuid::Uuid::new_v4();
+        source.key = id.simple().to_string();
+        let mut mark = ReviewedAction {
+            id: id.to_string(),
+            title: "Send Maße".into(),
+            owner: None,
+            due_date: None,
+            done: false,
+            source_key: Some(source.key.clone()),
+            legacy_action: None,
+            details: None,
+            source: Some(source),
+        };
+        let table_by_title = "\
+**Action items**
+
+| Task | Owner | Due |
+| --- | --- | --- |
+| Send  Maße. | Dana | 2026-12-07 |
+| Confirm budget | | |";
+        let remaining_by_title = remaining_suggestions(
+            summary_suggestions(table_by_title, None),
+            std::slice::from_ref(&mark),
+            &[],
+            None,
+        );
+        assert_eq!(
+            remaining_by_title
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Confirm budget"]
+        );
+
+        let table_by_source = format!(
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send measurements [00:00:00](#clawscribe-source-{source_a}) | | |\n| Confirm budget [00:15:00](#clawscribe-source-{source_b}) | Alex | 2026-12-10 |"
+        );
+        let mut summary = json!({"markdown": table_by_source});
+        sources::attach(&mut summary, &snapshot.sources);
+        let markdown = summary["markdown"].as_str().unwrap();
+        let (tx, mut saved) = begin_action_save(&pool, meeting, None).await.unwrap();
+        mark.title = "Share the plan".into();
+        saved.actions.push(mark.clone());
+        persist_actions(tx, meeting, saved).await.unwrap();
+        let remaining_by_source = remaining_suggestions(
+            summary_suggestions(markdown, Some(&summary)),
+            std::slice::from_ref(&mark),
+            &[],
+            Some(&summary),
+        );
+        assert_eq!(
+            remaining_by_source
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Confirm budget"]
+        );
+
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (?, 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(meeting)
+            .bind(summary.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        save(&pool, meeting, vec![], vec![]).await.unwrap();
+        let saved = load_saved(&pool, meeting).await.unwrap().unwrap();
+        assert!(saved.actions.is_empty());
+        assert_eq!(saved.dismissed.len(), 1);
+        let remaining_after_delete = remaining_suggestions(
+            summary_suggestions(markdown, Some(&summary)),
+            &saved.actions,
+            &saved.dismissed,
+            Some(&summary),
+        );
+        assert_eq!(
+            remaining_after_delete
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Confirm budget"]
+        );
+    }
+
     #[test]
     fn edited_notes_do_not_offer_a_removed_rendered_suggestion_before_or_after_saving() {
         let mut original = serde_json::json!({

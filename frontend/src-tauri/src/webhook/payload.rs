@@ -125,13 +125,10 @@ pub(super) fn build(
     include_summary: bool,
     include_transcript: bool,
 ) -> Option<Vec<u8>> {
-    let summary_markdown = content
-        .summary
-        .filter(|_| include_summary)
-        .map(|text| {
-            let text = crate::summary::sources::strip_source_links(&text);
-            crate::summary::sources::expand_tags(&text, &[])
-        })
+    let raw_summary = content.summary.filter(|_| include_summary);
+    let summary_markdown = raw_summary
+        .as_deref()
+        .map(export_text)
         .filter(|text| !text.trim().is_empty());
     let reviewed_actions = content
         .reviewed_actions
@@ -156,14 +153,19 @@ pub(super) fn build(
             .filter(|item| !item.done)
             .map(|item| item.action.clone())
             .collect(),
-        None => summary_markdown
+        None => raw_summary
             .as_deref()
-            .map(crate::exports::markdown_notes::parse_action_items)
+            .map(|text| crate::summary::sources::expand_tags(text, &[]))
+            .map(|text| crate::exports::markdown_notes::parse_action_items(&text))
             .unwrap_or_default()
             .into_iter()
             .map(|item| Action {
-                text: item.task,
-                owner: item.owner,
+                text: export_text(&item.task),
+                owner: item
+                    .owner
+                    .as_deref()
+                    .map(export_text)
+                    .filter(|owner| !owner.trim().is_empty()),
                 due: item.due_date,
             })
             .collect(),

@@ -16,7 +16,8 @@ test('Confluence tables escape cells, preserve inline formatting and normalize r
   assert.ok(markdownToConfluenceHtml(`Before\n${table}\n\nAfter`).includes(`<p>Before</p>\n${expected}\n<p>After</p>`));
   assert.ok(markdownToConfluenceHtml(`- Before\n${table}`).includes(`</li>\n</ul>\n${expected}`));
   assert.ok(markdownToConfluenceHtml('| not a table |').includes('<p>| not a table |</p>'));
-  for (const delimiter of ['| -- |', '| --- | --- |', '| ::--- |']) {
+  assert.ok(markdownToConfluenceHtml('| By |\n| -- |\n| Dana |').includes('<table>'));
+  for (const delimiter of ['| -x- |', '| --- | --- |', '| ::--- |']) {
     assert.ok(!markdownToConfluenceHtml(`| Name |\n${delimiter}`).includes('<table>'));
   }
 });

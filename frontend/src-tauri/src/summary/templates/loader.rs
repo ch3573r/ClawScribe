@@ -196,8 +196,10 @@ mod tests {
     #[test]
     fn bundled_templates_with_tasks_use_a_heading_the_action_parser_recognizes() {
         use crate::exports::markdown_notes::is_action_heading;
-        const TASK_FORMAT: &str =
-            "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified";
+        const TASK_FORMAT: &str = "| Task | Owner | Due |\n| --- | --- | --- |\n| Task in one sentence with its source tag | Name, or leave empty | YYYY-MM-DD, or leave empty |";
+        const EMPTY_CELL_GUIDANCE: &str = "Leave the Owner cell empty when no owner is named and leave the Due cell empty when no date is stated or unambiguously resolvable as YYYY-MM-DD; do not write \"Unassigned\", \"Not specified\", or a dash.";
+        const POST_MEETING_GUIDANCE: &str =
+            "Include only tasks that remain to be done after the meeting, not things done during it.";
 
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
         let ids = ids_in(Some(&directory), true);
@@ -230,11 +232,8 @@ mod tests {
                     section.title
                 );
                 assert!(
-                    section.instruction.contains("source tag")
-                        && section
-                            .instruction
-                            .contains("Write \"None noted.\" without a bullet if"),
-                    "Missing citation or empty-state guidance in {id}/{}",
+                    section.instruction.contains("source tag"),
+                    "Missing citation guidance in {id}/{}",
                     section.title
                 );
                 if is_action_heading(&section.title) {
@@ -243,17 +242,56 @@ mod tests {
                         Some(TASK_FORMAT),
                         "Wrong task format in {id}"
                     );
-                    assert!(section.instruction.contains("Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD"));
+                    assert!(
+                        section.instruction.contains(EMPTY_CELL_GUIDANCE),
+                        "Missing empty-cell guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section.instruction.contains(POST_MEETING_GUIDANCE),
+                        "Missing post-meeting task guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Put the supplied source tag at the end of the Task cell."),
+                        "Missing task-cell source tag guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Write \"None noted.\" without a table if none were agreed"),
+                        "Missing empty-table guidance in {id}/{}",
+                        section.title
+                    );
+                    if id == "standard_meeting" {
+                        assert!(
+                            section
+                                .instruction
+                                .contains("Do not list open questions here."),
+                            "Missing open-questions exclusion in standard_meeting"
+                        );
+                    }
+                } else {
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Write \"None noted.\" without a bullet if"),
+                        "Missing empty-state guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        !section
+                            .item_format
+                            .as_ref()
+                            .or(section.example_item_format.as_ref())
+                            .is_some_and(|format| format.contains('|')),
+                        "Table in non-action section {id}/{}",
+                        section.title
+                    );
                 }
-                assert!(
-                    !section
-                        .item_format
-                        .as_ref()
-                        .or(section.example_item_format.as_ref())
-                        .is_some_and(|format| format.contains('|')),
-                    "Table in {id}/{}",
-                    section.title
-                );
             }
         }
     }
@@ -275,12 +313,23 @@ mod tests {
                 "Parking lot"
             ]
         );
-        let items = crate::exports::markdown_notes::parse_action_items(
+        let bullet_items = crate::exports::markdown_notes::parse_action_items(
             "**Action items**\n\n- Confirm the new date — Owner: Dana; Due: 2026-12-07",
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].owner.as_deref(), Some("Dana"));
-        assert_eq!(items[0].due_date.as_deref(), Some("2026-12-07"));
+        assert_eq!(bullet_items.len(), 1);
+        assert_eq!(bullet_items[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(bullet_items[0].due_date.as_deref(), Some("2026-12-07"));
+
+        let table_items = crate::exports::markdown_notes::parse_action_items(
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Confirm the new date [00:01:05](#clawscribe-source-abc123) | Dana | 2026-12-07 |\n| Share release checklist | | |",
+        );
+        assert_eq!(table_items.len(), 2);
+        assert_eq!(table_items[0].task, "Confirm the new date");
+        assert_eq!(table_items[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(table_items[0].due_date.as_deref(), Some("2026-12-07"));
+        assert_eq!(table_items[1].task, "Share release checklist");
+        assert_eq!(table_items[1].owner, None);
+        assert_eq!(table_items[1].due_date, None);
     }
 
     #[test]

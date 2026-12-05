@@ -60,7 +60,7 @@ function splitTableRow(line: string): string[] {
 function isTableDelimiter(line: string | undefined, columns: number): boolean {
   if (line === undefined) return false;
   const cells = splitTableRow(line);
-  return cells.length === columns && cells.every(cell => /^:?-{3,}:?$/.test(cell));
+  return cells.length === columns && cells.every(cell => /^:?-+:?$/.test(cell));
 }
 
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(?:\[( |x|X)\]\s+)?(.+)$/;

@@ -321,7 +321,9 @@ pub(super) fn is_table_delimiter(line: &str, columns: usize) -> bool {
         && cells.iter().all(|cell| {
             let dashes = cell.strip_prefix(':').unwrap_or(cell);
             let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
-            dashes.len() >= 3 && dashes.chars().all(|ch| ch == '-')
+            // The summary editor writes a delimiter as wide as its column, so
+            // a two-letter header over empty cells gives two hyphens.
+            !dashes.is_empty() && dashes.chars().all(|ch| ch == '-')
         })
 }
 
@@ -856,7 +858,7 @@ mod tests {
     fn pipe_lines_without_a_valid_delimiter_stay_paragraphs() {
         for markdown in [
             "| not a table |",
-            "| Name |\n| -- |",
+            "| Name |\n| -x- |",
             "| Name |\n| --- | --- |",
         ] {
             let blocks = parse_markdown_blocks(markdown);
@@ -882,6 +884,30 @@ mod tests {
             .unwrap();
         assert!(xml.contains("(00:12:34)"));
         assert!(!xml.contains("clawscribe-source"));
+    }
+
+    #[test]
+    fn docx_renders_action_table_with_empty_cells_escaped_pipe_and_citation_time() {
+        let bytes = build_meeting_docx(
+            "Notes",
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send A \\| B [00:02:37](#clawscribe-source-abc123) | | |\n| Confirm budget | Dana | 2026-12-07 |",
+            None,
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert_eq!(xml.matches("<w:tbl>").count(), 1);
+        assert_eq!(xml.matches("<w:tr>").count(), 3);
+        assert_eq!(xml.matches("<w:tc>").count(), 9);
+        assert!(xml.contains("Send A | B (00:02:37)"));
+        assert!(!xml.contains("clawscribe-source"));
+        let mut reader = quick_xml::Reader::from_str(&xml);
+        while reader.read_event().unwrap() != quick_xml::events::Event::Eof {}
     }
 
     #[test]
