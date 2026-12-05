@@ -676,10 +676,23 @@ async fn withheld_titles(
     Ok(titles)
 }
 
-/// Replaces every case-insensitive match of a withheld title. Letters are
-/// compared by their Unicode lowercase form, so "ÜBERGABE" hides "Übergabe".
+/// Case-insensitive form of one letter: Unicode lowercase, plus the two cases
+/// where upper and lower case differ in length or shape ("ß"/"SS", final sigma).
+fn fold_letter(letter: char) -> impl Iterator<Item = char> {
+    letter.to_lowercase().flat_map(|lower| {
+        let (first, second) = match lower {
+            'ß' => ('s', Some('s')),
+            'ς' => ('σ', None),
+            other => (other, None),
+        };
+        std::iter::once(first).chain(second)
+    })
+}
+
+/// Replaces every case-insensitive match of a withheld title, so "ÜBERGABE"
+/// hides "Übergabe" and "STRASSE" hides "Straße".
 fn redact_title(text: &str, title: &str) -> String {
-    let needle: Vec<char> = title.chars().flat_map(char::to_lowercase).collect();
+    let needle: Vec<char> = title.chars().flat_map(fold_letter).collect();
     if needle.is_empty() {
         return text.to_owned();
     }
@@ -699,14 +712,14 @@ fn redact_title(text: &str, title: &str) -> String {
     redacted
 }
 
-/// Byte length of the prefix of `text` whose lowercase form equals `needle`.
+/// Byte length of the prefix of `text` whose folded form equals `needle`.
 fn lowercase_prefix_len(text: &str, needle: &[char]) -> Option<usize> {
     let mut matched = 0;
     for (index, letter) in text.char_indices() {
         if matched == needle.len() {
             return Some(index);
         }
-        for lower in letter.to_lowercase() {
+        for lower in fold_letter(letter) {
             if needle.get(matched) != Some(&lower) {
                 return None;
             }
@@ -814,6 +827,20 @@ pub(crate) mod tests {
         assert_eq!(redact_title("äö ÉTÉ", "été"), "äö Untitled meeting");
         assert_eq!(redact_title("ÉTÉ ß", "été"), "Untitled meeting ß");
         assert_eq!(redact_title("unchanged", ""), "unchanged");
+        // Upper case of "ß" is "SS" (or "ẞ"); a final sigma has its own lower case.
+        for quoted in ["GROSSKUNDE", "GROẞKUNDE", "großkunde", "Grosskunde"] {
+            assert_eq!(
+                redact_title(&format!("Zu {quoted} offen"), "Großkunde"),
+                "Zu Untitled meeting offen"
+            );
+        }
+        assert_eq!(
+            redact_title("Zu Großkunde offen", "GROSSKUNDE"),
+            "Zu Untitled meeting offen"
+        );
+        assert_eq!(redact_title("ΟΔΥΣΣΕΎΣ!", "Οδυσσεύς"), "Untitled meeting!");
+        // A title ending inside the two letters of a folded "ß" is not a match.
+        assert_eq!(redact_title("Maß halten", "Mas"), "Maß halten");
     }
     #[test]
     fn meeting_and_library_request_boundaries_remain_separate() {

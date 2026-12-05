@@ -25,10 +25,8 @@ static GRAPH_CLIENT_NO_REDIRECTS: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("failed to create reqwest client")
 });
 
-/// Upper bound for a server-requested wait. Graph throttling windows are
-/// minutes at most; anything longer fails the attempt as throttled instead.
-const MAX_RETRY_AFTER_SECS: u64 = 600;
-
+/// Seconds the server asks to wait, from delta-seconds or an HTTP-date. The
+/// client decides whether the wait is short enough to sit out.
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
@@ -38,22 +36,16 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     if value.is_empty() {
         return None;
     }
-    value
-        .parse::<u64>()
-        .ok()
-        .or_else(|| {
-            chrono::DateTime::parse_from_rfc2822(value)
-                .ok()
-                .map(|date| {
-                    date.with_timezone(&chrono::Utc)
-                        .signed_duration_since(chrono::Utc::now())
-                        .num_seconds()
-                        .max(0) as u64
-                })
-        })
-        // A header value (or a skewed local clock against an HTTP-date) must
-        // not be able to park an export behind an effectively endless sleep.
-        .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECS))
+    value.parse::<u64>().ok().or_else(|| {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|date| {
+                date.with_timezone(&chrono::Utc)
+                    .signed_duration_since(chrono::Utc::now())
+                    .num_seconds()
+                    .max(0) as u64
+            })
+    })
 }
 
 pub struct ReqwestGraphTransport {
@@ -226,16 +218,23 @@ mod tests {
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-date"));
         assert_eq!(parse_retry_after(&headers), None);
 
-        // Oversized values and far-future dates are bounded, never slept in full.
+        // Oversized values and far-future dates parse without overflow; the
+        // client refuses to wait that long.
+        let limit = crate::exports::client::MAX_RETRY_AFTER_SECS;
         headers.insert(
             RETRY_AFTER,
             HeaderValue::from_static("18446744073709551615"),
         );
-        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(parse_retry_after(&headers), Some(u64::MAX));
         headers.insert(
             RETRY_AFTER,
             HeaderValue::from_static("31 Dec 9999 23:59:59 GMT"),
         );
-        assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER_SECS));
+        assert!(parse_retry_after(&headers).is_some_and(|seconds| seconds > limit));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551616"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

@@ -291,6 +291,15 @@ impl DatabaseManager {
             )
             .into());
         }
+        // Opening would otherwise create an empty database and report a
+        // successful import, which blocks every later attempt.
+        if !Path::new(legacy_db_path).is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Legacy database not found",
+            )
+            .into());
+        }
         if !app_data_dir.exists() {
             fs::create_dir_all(app_data_dir).map_err(sqlx::Error::Io)?;
         }
@@ -1392,6 +1401,22 @@ mod tests {
         DatabaseManager::reconcile_line_ending_checksums(&pool, &migrator)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_import_of_a_missing_file_fails_without_creating_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("meeting_minutes.db");
+
+        let result = DatabaseManager::import_legacy_database_in_dir(
+            dir.path(),
+            missing.to_str().unwrap(),
+            false,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!database_exists(dir.path()).unwrap());
     }
 
     #[tokio::test]

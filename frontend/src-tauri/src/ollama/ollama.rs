@@ -27,10 +27,9 @@ static OLLAMA_PULL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 
 pub(crate) fn normalize_endpoint(endpoint: Option<&str>) -> String {
     endpoint
-        .map(str::trim)
+        .map(|url| url.trim().trim_end_matches('/'))
         .filter(|url| !url.is_empty())
         .unwrap_or(DEFAULT_OLLAMA_ENDPOINT)
-        .trim_end_matches('/')
         .to_owned()
 }
 
@@ -322,8 +321,10 @@ async fn pull_model(
     endpoint: Option<&str>,
     emit: impl Fn(&str, serde_json::Value),
 ) -> Result<(), String> {
+    // Validate what the user entered: normalising first would turn "///" into
+    // the default endpoint or an empty base URL.
+    validate_endpoint_url(endpoint.unwrap_or_default()).map_err(|error| error.to_string())?;
     let base_url = normalize_endpoint(endpoint);
-    validate_endpoint_url(&base_url).map_err(|error| error.to_string())?;
     let _download = ModelDownload::acquire(model_name)?;
 
     let result = download_model(model_name, &base_url, |progress| {
@@ -690,5 +691,18 @@ mod tests {
             normalize_endpoint(Some(" http://gateway.local:11434// ")),
             "http://gateway.local:11434"
         );
+        assert_eq!(normalize_endpoint(Some(" /// ")), DEFAULT_OLLAMA_ENDPOINT);
+    }
+
+    #[tokio::test]
+    async fn pull_rejects_an_endpoint_without_a_scheme_before_any_request() {
+        for endpoint in ["///", "gateway.local:11434"] {
+            let error = pull_model("fixture-model", Some(endpoint), |_, _| {
+                panic!("no download event for a rejected endpoint")
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("http://"), "unexpected error: {error}");
+        }
     }
 }
