@@ -253,17 +253,23 @@ pub(crate) fn parse_action_suggestions(markdown: &str) -> Vec<ActionSuggestion> 
                 let status = column(STATUS_HEADERS);
                 let mut owner = column(OWNER_HEADERS);
                 let mut due = column(DUE_HEADERS);
+                let free = |index: usize, taken: [Option<usize>; 3]| {
+                    !taken.contains(&Some(index))
+                        && !OTHER_HEADERS.contains(&headers[index].as_str())
+                };
                 // A translated or reworded header row still heads the
                 // template's Task | Owner | Due table, so fall back to the
-                // column order instead of dropping every task.
+                // column order instead of dropping every task. Columns that
+                // are clearly something else (a number, a priority, notes)
+                // are never read as task, owner or date.
                 let task = column(TASK_HEADERS).or_else(|| {
-                    (0..headers.len()).find(|index| ![owner, due, status].contains(&Some(*index)))
+                    (0..headers.len()).find(|index| free(*index, [owner, due, status]))
                 });
                 if headers.len() == 3 && task == Some(0) {
-                    if owner.is_none() && ![due, status].contains(&Some(1)) {
+                    if owner.is_none() && free(1, [task, due, status]) {
                         owner = Some(1);
                     }
-                    if due.is_none() && ![owner, status].contains(&Some(2)) {
+                    if due.is_none() && free(2, [task, owner, status]) {
                         due = Some(2);
                     }
                 }
@@ -283,7 +289,7 @@ pub(crate) fn parse_action_suggestions(markdown: &str) -> Vec<ActionSuggestion> 
                     };
                     if let Some(text) = cell(task) {
                         if let Some(mut item) =
-                            action_suggestion(text, cell(owner), cell(due), cell(status))
+                            table_action_suggestion(text, cell(owner), cell(due), cell(status))
                         {
                             if item.source_key.is_none() {
                                 item.source_key = row.iter().find_map(|text| source_key(text));
@@ -311,29 +317,51 @@ pub(super) fn source_key(text: &str) -> Option<String> {
         .map(|captures| captures[1].to_owned())
 }
 
+/// A task written as one line: a bullet, or a structured item. An owner or due
+/// date may sit in the text, where it is read and cut from the title.
 pub(super) fn action_suggestion(
     text: &str,
     owner: Option<&str>,
     due: Option<&str>,
     status: Option<&str>,
 ) -> Option<ActionSuggestion> {
+    suggestion(text, owner, due, status, false)
+}
+
+/// A task from a table row. Where the table has an owner or due column, that
+/// cell decides, also when it is empty, and the Task cell is kept whole.
+pub(super) fn table_action_suggestion(
+    text: &str,
+    owner: Option<&str>,
+    due: Option<&str>,
+    status: Option<&str>,
+) -> Option<ActionSuggestion> {
+    suggestion(text, owner, due, status, true)
+}
+
+fn suggestion(
+    text: &str,
+    owner: Option<&str>,
+    due: Option<&str>,
+    status: Option<&str>,
+    columns_decide: bool,
+) -> Option<ActionSuggestion> {
     let without_sources = SOURCE_LINK.replace_all(text, "");
-    // An owner or due column carries that value. Only a line without one (a
-    // bullet) keeps it inline, where it is read and cut from the title.
-    let task = clean_task_text(&without_sources, owner.is_none(), due.is_none());
+    let inline_owner = !(columns_decide && owner.is_some());
+    let inline_due = !(columns_decide && due.is_some());
+    let task = clean_task_text(&without_sources, inline_owner, inline_due);
     if task.is_empty() || matches!(task.as_str(), "-" | "–" | "—") {
         return None;
     }
-    let owner = match owner {
-        Some(cell) => {
-            let name = SOURCE_LINK.replace_all(cell, "");
-            let name = name.trim();
-            (!is_owner_placeholder(name)).then(|| name.to_owned())
-        }
-        None => MENTION
-            .captures(&without_sources)
-            .map(|c| c[1].to_owned())
-            .or_else(|| extract_labeled_owner(&without_sources)),
+    let owner = owner
+        .map(|cell| SOURCE_LINK.replace_all(cell, "").trim().to_owned())
+        .filter(|name| !is_owner_placeholder(name));
+    let owner = if inline_owner {
+        owner
+            .or_else(|| MENTION.captures(&without_sources).map(|c| c[1].to_owned()))
+            .or_else(|| extract_labeled_owner(&without_sources))
+    } else {
+        owner
     };
     let due_date = ISO_DATE
         .captures(due.unwrap_or(&without_sources))
@@ -378,6 +406,10 @@ const TASK_HEADERS: &[&str] = &[
     "to-do",
     "todo",
     "follow-up",
+    "item",
+    "deliverable",
+    "work item",
+    "description",
     "aufgabe",
     "aufgaben",
     "aktion",
@@ -482,6 +514,52 @@ const DUE_HEADERS: &[&str] = &[
     "기한",
 ];
 const STATUS_HEADERS: &[&str] = &["status", "state", "estado", "statut", "stato"];
+/// Headers of columns that are never the task, the owner or the due date.
+const OTHER_HEADERS: &[&str] = &[
+    "#",
+    "no",
+    "no.",
+    "nr",
+    "nr.",
+    "id",
+    "pos",
+    "pos.",
+    "priority",
+    "prio",
+    "notes",
+    "note",
+    "comment",
+    "comments",
+    "remarks",
+    "details",
+    "description",
+    "source",
+    "sources",
+    "reference",
+    "references",
+    "timestamp",
+    "time",
+    "type",
+    "category",
+    "impact",
+    "success metric",
+    "priorität",
+    "notiz",
+    "notizen",
+    "bemerkung",
+    "bemerkungen",
+    "kommentar",
+    "quelle",
+    "kategorie",
+    "typ",
+    "priorité",
+    "remarques",
+    "commentaire",
+    "prioridad",
+    "prioridade",
+    "priorità",
+    "notas",
+];
 
 static OWNER_LABEL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(?:owner|assigned to|verantwortlich|zuständig|responsable|responsável|responsabile)\s*:").unwrap()
@@ -515,8 +593,6 @@ fn is_owner_placeholder(value: &str) -> bool {
                 | "nobody"
                 | "nicht zugewiesen"
                 | "nicht angegeben"
-                | "k. a"
-                | "k.a"
                 | "offen"
                 | "unbekannt"
                 | "niemand"
@@ -1034,5 +1110,50 @@ Separately, the team also reviewed the budget and noted:
         assert_eq!(bullets[1].task, "Confirm scope.");
         assert_eq!(bullets[1].owner.as_deref(), Some("Platform team"));
         assert_eq!(bullets[1].due_date.as_deref(), Some("2026-12-08"));
+    }
+
+    #[test]
+    fn column_order_never_turns_another_column_into_owner_due_or_task() {
+        let parse = |table: &str| super::parse_action_items(&format!("## Action items\n{table}"));
+        let actions = parse(
+            "| Task | Priority | Due |\n| --- | --- | --- |\n| Ship patch | High | 2026-12-07 |",
+        );
+        assert_eq!(actions[0].owner, None);
+        assert_eq!(actions[0].due_date.as_deref(), Some("2026-12-07"));
+        let actions = parse("| Task | Owner | Notes |\n| --- | --- | --- |\n| Ship patch | Dana | agreed 2026-12-07 |");
+        assert_eq!(actions[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(actions[0].due_date, None);
+        let actions = parse("| # | Deliverable | Owner | Due |\n| --- | --- | --- | --- |\n| 1 | Send the plan | Dana | 2026-12-07 |");
+        assert_eq!(actions[0].task, "Send the plan");
+        assert_eq!(actions[0].owner.as_deref(), Some("Dana"));
+        let actions = parse("| Team member | Deliverable | Due date |\n| --- | --- | --- |\n| Dana | Send the plan | 2026-12-07 |");
+        assert_eq!(actions[0].task, "Send the plan");
+        assert_eq!(actions[0].owner, None);
+        let actions = parse(
+            "| Nr. | Aufgabenbeschreibung | Wer |\n| --- | --- | --- |\n| 1 | Plan senden | Dana |",
+        );
+        assert_eq!(actions[0].task, "Plan senden");
+        assert_eq!(actions[0].owner.as_deref(), Some("Dana"));
+        // A translated template table whose headers are only partly known.
+        let actions = parse("| Aufgabe | Verantwortliche Person | Bis wann |\n| --- | --- | --- |\n| Plan senden | Dana | 2026-12-07 |");
+        assert_eq!(actions[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(actions[0].due_date.as_deref(), Some("2026-12-07"));
+    }
+
+    #[test]
+    fn a_line_of_dashes_without_a_pipe_is_not_a_table_delimiter() {
+        for markdown in ["| Note |\n-", "| Note |\n--", "| Note |\n---"] {
+            assert!(
+                !markdown_to_xhtml(markdown).contains("<table>"),
+                "{markdown}"
+            );
+        }
+        assert!(markdown_to_xhtml("| Note |\n| - |\n| Dana |").contains("<table>"));
+        assert!(super::parse_action_items("## Action items\nReview A |\n-\n").is_empty());
+        let placeholders = super::parse_action_items(
+            "## Action items\n| Task | Owner | Due |\n| - | - | - |\n| Ask finance | -- | |\n| Send draft | K. A. | |",
+        );
+        assert_eq!(placeholders[0].owner, None);
+        assert_eq!(placeholders[1].owner.as_deref(), Some("K. A."));
     }
 }

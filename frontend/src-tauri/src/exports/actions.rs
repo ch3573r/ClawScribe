@@ -7,7 +7,8 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use tauri::Emitter;
 
 use crate::exports::markdown_notes::{
-    action_suggestion, parse_action_suggestions, source_key, ActionSuggestion,
+    action_suggestion, parse_action_suggestions, source_key, table_action_suggestion,
+    ActionSuggestion,
 };
 use crate::state::AppState;
 use crate::summary::sources::{self, ResolvedSource, SourceOrigin, SummarySource};
@@ -619,15 +620,43 @@ pub(super) fn summary_suggestions(
             .source_key
             .or_else(|| text("source_timestamp").and_then(source_key));
         let hash = super::planner::action_hash(&suggestion.action);
-        if let Some(index) = seen.get_mut(&hash).and_then(Vec::pop) {
+        // A table row keeps its whole Task cell as the title, while a bullet
+        // has an inline owner or date cut from it. Match either form. A row
+        // that is already shown is completed only from this item's own owner
+        // and due fields, never from text inside the task.
+        let as_row = table_action_suggestion(
+            task,
+            Some(text("owner").unwrap_or_default()),
+            Some(text("due_date").unwrap_or_default()),
+            None,
+        );
+        let row_hash = as_row
+            .as_ref()
+            .map(|row| super::planner::action_hash(&row.action))
+            .filter(|row_hash| *row_hash != hash);
+        let shown = seen.get_mut(&hash).and_then(Vec::pop).or_else(|| {
+            row_hash
+                .as_ref()
+                .and_then(|row_hash| seen.get_mut(row_hash).and_then(Vec::pop))
+        });
+        if let Some(index) = shown {
+            let fields = as_row.map(|row| row.action);
             let rendered = &mut suggestions[index];
             rendered.source_key = rendered.source_key.take().or(suggestion.source_key);
-            rendered.action.owner = rendered.action.owner.take().or(suggestion.action.owner);
+            rendered.action.owner = rendered
+                .action
+                .owner
+                .take()
+                .or_else(|| fields.as_ref().and_then(|fields| fields.owner.clone()));
             rendered.action.due_date = rendered
                 .action
                 .due_date
                 .take()
-                .or(suggestion.action.due_date);
+                .or_else(|| fields.and_then(|fields| fields.due_date));
+        } else if row_hash.as_ref().is_some_and(|row_hash| {
+            seen.contains_key(row_hash) || previously_rendered.contains(row_hash)
+        }) {
+            // Already shown, or removed by the user, as a table row.
         } else if !seen.contains_key(&hash) && !previously_rendered.contains(&hash) {
             suggestion.action.local_action_id = format!("action-{}", suggestions.len() + 1);
             suggestions.push(suggestion);
@@ -664,13 +693,20 @@ pub(crate) fn prune_removed_summary_actions(
         .and_then(serde_json::Value::as_array_mut)
     {
         rows.retain(|row| {
-            row.get("task")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|task| action_suggestion(task, None, None, None))
-                .is_none_or(|suggestion| {
+            let Some(task) = row.get("task").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            // The summary may have shown this task as a bullet or as a table
+            // row, and the two give different titles when the text carries an
+            // inline owner or date.
+            let removed = |suggestion: Option<ActionSuggestion>| {
+                suggestion.is_some_and(|suggestion| {
                     let hash = super::planner::action_hash(&suggestion.action);
-                    !before.contains(&hash) || after.contains(&hash)
+                    before.contains(&hash) && !after.contains(&hash)
                 })
+            };
+            !removed(action_suggestion(task, None, None, None))
+                && !removed(table_action_suggestion(task, Some(""), Some(""), None))
         });
     }
 }
@@ -1549,6 +1585,83 @@ mod tests {
                 .map(|row| row.title.as_str())
                 .collect::<Vec<_>>(),
             ["New action"]
+        );
+    }
+
+    #[test]
+    fn structured_items_match_table_rows_whose_task_text_holds_an_owner_or_date() {
+        let table = "## Action items\n| Task | Owner | Due |\n| --- | --- | --- |\n| Confirm product owner: Platform team | | |\n| Send invoice to billing@contoso.example | | |\n| Review Q1 log (2026-01-01) | Dana | |";
+        let summary = serde_json::json!({
+            "markdown": table,
+            "structured_meeting_output": {"action_items": [
+                {"task": "Confirm product owner: Platform team", "owner": null, "due_date": null},
+                {"task": "Send invoice to billing@contoso.example", "owner": null, "due_date": null},
+                {"task": "Review Q1 log (2026-01-01)", "owner": "Dana", "due_date": null}
+            ]}
+        });
+        let rows: Vec<_> = summary_suggestions(table, Some(&summary))
+            .into_iter()
+            .map(|suggestion| {
+                (
+                    suggestion.action.task,
+                    suggestion.action.owner,
+                    suggestion.action.due_date,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Confirm product owner: Platform team".to_owned(),
+                    None,
+                    None
+                ),
+                (
+                    "Send invoice to billing@contoso.example".to_owned(),
+                    None,
+                    None
+                ),
+                (
+                    "Review Q1 log (2026-01-01)".to_owned(),
+                    Some("Dana".to_owned()),
+                    None
+                ),
+            ]
+        );
+        // The same items as bullets keep the owner and date read from the line.
+        let bullets =
+            "## Action items\n- Confirm product owner: Platform team\n- Review Q1 log (2026-01-01)";
+        // An item the table showed before and the bullets no longer list was
+        // removed by the user and is not offered again.
+        assert_eq!(summary_suggestions(bullets, Some(&summary)).len(), 2);
+        let unsaved = serde_json::json!({
+            "structured_meeting_output": summary["structured_meeting_output"].clone()
+        });
+        let rows = summary_suggestions(bullets, Some(&unsaved));
+        assert_eq!(rows.len(), 3, "the invoice item is added once");
+        assert_eq!(rows[0].action.task, "Confirm product");
+        assert_eq!(rows[0].action.owner.as_deref(), Some("Platform team"));
+    }
+
+    #[test]
+    fn deleting_a_table_row_also_removes_its_structured_item() {
+        let before = "## Action items\n| Task | Owner | Due |\n| --- | --- | --- |\n| Confirm product owner: Platform team | Dana | 2026-12-07 |\n| Keep this | | |";
+        let after =
+            "## Action items\n| Task | Owner | Due |\n| --- | --- | --- |\n| Keep this | | |";
+        let items = serde_json::json!([
+            {"task": "Confirm product owner: Platform team"},
+            {"task": "Keep this"}
+        ]);
+        let previous = serde_json::json!({"markdown": before});
+        let mut edited = serde_json::json!({
+            "markdown": after,
+            "structured_meeting_output": {"action_items": items}
+        });
+        prune_removed_summary_actions(&previous, &mut edited);
+        assert_eq!(
+            edited["structured_meeting_output"]["action_items"],
+            serde_json::json!([{"task": "Keep this"}])
         );
     }
 }

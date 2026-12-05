@@ -317,7 +317,9 @@ pub(super) fn split_table_row(line: &str) -> Vec<String> {
 
 pub(super) fn is_table_delimiter(line: &str, columns: usize) -> bool {
     let cells = split_table_row(line);
-    cells.len() == columns
+    // Without a pipe this is a rule or a list marker, not a delimiter row.
+    line.contains('|')
+        && cells.len() == columns
         && cells.iter().all(|cell| {
             let dashes = cell.strip_prefix(':').unwrap_or(cell);
             let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
