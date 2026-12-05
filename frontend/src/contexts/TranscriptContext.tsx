@@ -54,7 +54,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const transcriptsRef = useRef<Transcript[]>([]);
   const seenSequences = useRef(new Set<number>());
   const initializingCache = useRef<{ id: string; task: Promise<void> } | null>(null);
-  const pendingCacheFlush = useRef<{ id: string; task: Promise<void> } | null>(null);
+  // Recovery-cache writes still in flight, per recording. Two recordings can
+  // overlap here: one is being saved while the next has already started.
+  const pendingCacheFlushes = useRef(new Map<string, Promise<void>>());
   const producer = useRef<{ sessionId: string; cacheId: string | null } | null>(null);
   const titledSession = useRef<string | null>(null);
   const retiredSession = useRef<string | null>(null);
@@ -122,9 +124,15 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       pendingCacheWrites.clear();
       for (const [cacheId, updates] of batches) {
         if (updates.length === 0) continue;
-        const task = indexedDBService.saveTranscriptBatch(cacheId, updates)
+        const write = indexedDBService.saveTranscriptBatch(cacheId, updates)
           .catch(() => console.warn('Could not update the transcript recovery cache.'));
-        pendingCacheFlush.current = { id: cacheId, task };
+        const flushes = pendingCacheFlushes.current;
+        const earlier = flushes.get(cacheId);
+        const task = earlier ? Promise.all([earlier, write]).then(() => undefined) : write;
+        flushes.set(cacheId, task);
+        void task.then(() => {
+          if (flushes.get(cacheId) === task) flushes.delete(cacheId);
+        });
       }
     };
 
@@ -285,8 +293,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   const markMeetingAsSaved = useCallback(async (id?: string | null) => {
     if (!id) return;
+    // Rows still waiting for the next batch would otherwise be written after
+    // the entry is removed and stay behind as orphans.
+    finalFlushRef.current?.();
     if (initializingCache.current?.id === id) await initializingCache.current.task;
-    if (pendingCacheFlush.current?.id === id) await pendingCacheFlush.current.task;
+    await pendingCacheFlushes.current.get(id);
     // The cache is disposable after the exact session commits in SQLite.
     await indexedDBService.markMeetingSaved(id);
     setCurrentMeetingId(current => current === id ? null : current);

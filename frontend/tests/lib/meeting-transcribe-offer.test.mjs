@@ -134,7 +134,6 @@ function transcriptView(props = {}) {
     react: { ...hooks.react, memo: fn => fn, useReducer: () => [0, () => {}] },
     '@tanstack/react-virtual': { useVirtualizer: () => ({}) },
     '@/hooks/useAutoScroll': { useAutoScroll: () => ({ autoScroll: false, scrollToBottom() {} }) },
-    '@/hooks/useTranscriptStreaming': { useTranscriptStreaming: () => ({ streamingSegmentId: null, getDisplayText: segment => segment.text }) },
     'framer-motion': { motion: { div: 'div' }, AnimatePresence: 'Fragment' },
     './ConfidenceIndicator': stubs(['ConfidenceIndicator']),
     './RecordingStatusBar': stubs(['RecordingStatusBar']),

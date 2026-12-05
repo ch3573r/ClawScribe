@@ -123,6 +123,7 @@ const StreamingTranscriptText = memo(function StreamingTranscriptText({
         let cancelled = false;
         let rafId: number | null = null;
         let timerId: ReturnType<typeof setTimeout> | null = null;
+        let deadlineId: ReturnType<typeof setTimeout> | null = null;
         const useRaf = typeof requestAnimationFrame === 'function';
         const nowMs = () => (useRaf && typeof performance !== 'undefined' ? performance.now() : Date.now());
         const startedAt = nowMs();
@@ -137,6 +138,8 @@ const StreamingTranscriptText = memo(function StreamingTranscriptText({
                 : Math.min(text.length, initial + Math.max(1, Math.ceil(remaining * progress)));
             setVisibleCount(nextCount);
             if (nextCount >= text.length) {
+                cancelled = true;
+                if (deadlineId !== null) clearTimeout(deadlineId);
                 onCompleteRef.current();
                 return;
             }
@@ -152,6 +155,11 @@ const StreamingTranscriptText = memo(function StreamingTranscriptText({
         };
 
         schedule();
+        // Animation frames stop while the window is minimised or covered. A
+        // timer still fires there, so the row finishes and can be marked.
+        if (useRaf) {
+            deadlineId = setTimeout(() => step(nowMs()), STREAM_DURATION_MS + 50);
+        }
         return () => {
             cancelled = true;
             if (rafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -159,6 +167,9 @@ const StreamingTranscriptText = memo(function StreamingTranscriptText({
             }
             if (timerId !== null) {
                 clearTimeout(timerId);
+            }
+            if (deadlineId !== null) {
+                clearTimeout(deadlineId);
             }
         };
     }, [text]);
@@ -192,6 +203,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker,
     showSpeakerLabels,
     streamReveal,
+    onRevealSettled,
     showConfidence,
     onSpeakerChange,
     onApplySpeakerToMatching,
@@ -236,6 +248,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker?: string;
     showSpeakerLabels: boolean;
     streamReveal: boolean;
+    onRevealSettled?: (id: string, text: string) => void;
     showConfidence: boolean;
     onSpeakerChange?: (segmentId: string, speaker: string | null) => Promise<void> | void;
     onApplySpeakerToMatching?: (fromSpeaker: string | null | undefined, speaker: string | null) => Promise<number> | number | void;
@@ -252,7 +265,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     const [revealedText, setRevealedText] = useState<string | null>(null);
     const handleStreamComplete = useCallback(() => {
         setRevealedText(text);
-    }, [text]);
+        onRevealSettled?.(id, text);
+    }, [id, text, onRevealSettled]);
     const isStreaming =
         streamReveal &&
         text.length > STREAM_INITIAL_CHARS &&
@@ -533,6 +547,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         isRecording && enableStreaming && segments.length > 0
             ? segments[segments.length - 1].id
             : null;
+    // A virtualized row loses its own state when it scrolls out of view. Keep
+    // the finished reveal here so scrolling back does not replay it.
+    const settledRevealRef = useRef<{ id: string; text: string } | null>(null);
+    const markRevealSettled = useCallback((id: string, text: string) => {
+        settledRevealRef.current = { id, text };
+    }, []);
+    const needsReveal = (segment: { id: string; text: string }) =>
+        latestStreamingId === segment.id &&
+        !(settledRevealRef.current?.id === segment.id && settledRevealRef.current.text === segment.text);
 
     // Infinite scroll: IntersectionObserver to trigger loading more
     useEffect(() => {
@@ -668,7 +691,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                     >
                         {virtualizer.getVirtualItems().map((virtualRow) => {
                             const segment = segments[virtualRow.index];
-                            const streamReveal = latestStreamingId === segment.id;
+                            const streamReveal = needsReveal(segment);
 
                             return (
                                 <div
@@ -704,6 +727,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
                                         streamReveal={streamReveal}
+                                        onRevealSettled={markRevealSettled}
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}
@@ -756,7 +780,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 <>
                     <div>
                         {segments.map((segment) => {
-                            const streamReveal = latestStreamingId === segment.id;
+                            const streamReveal = needsReveal(segment);
 
                             return (
                                 <motion.div
@@ -786,6 +810,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
                                         streamReveal={streamReveal}
+                                        onRevealSettled={markRevealSettled}
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}

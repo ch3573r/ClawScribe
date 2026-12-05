@@ -83,7 +83,7 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
       </div>
     </div>
     {attendance}
-    <Button ref={actionsRef} variant="outline" className="shrink-0 rounded-full" aria-haspopup="dialog"
+    <Button ref={actionsRef} variant="outline" className="shrink-0" aria-haspopup="dialog"
       aria-label={meetingActionsLabel(overview)} onClick={() => setActionsOpen(true)}>
       <ListTodo aria-hidden />{overview ? `Actions (${overview.openCount})` : 'Actions'}
       {overview?.hasSuggestions && <span aria-hidden className="h-2 w-2 rounded-full bg-primary" />}

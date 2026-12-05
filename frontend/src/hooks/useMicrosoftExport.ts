@@ -45,6 +45,10 @@ export function useMicrosoftExport() {
   const bucketsRevisionRef = useRef(0);
   const todoListsRevisionRef = useRef(0);
   const calendarRevisionRef = useRef(0);
+  // Counts sign-ins, sign-outs and account switches seen by this instance.
+  const authEpochRef = useRef(0);
+  // The plan whose buckets are loaded or loading.
+  const bucketsPlanRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -82,6 +86,7 @@ export function useMicrosoftExport() {
           setError(event.payload.error);
         }
         // Invalidate any in-flight discovery reads from the previous auth state.
+        authEpochRef.current++;
         notebooksRevisionRef.current++;
         plansRevisionRef.current++;
         bucketsRevisionRef.current++;
@@ -167,6 +172,7 @@ export function useMicrosoftExport() {
     // Invalidate old click handlers and pending calendar reads immediately, including
     // when the core ends the session but removing its stored credential later fails.
     clearMicrosoftCalendarLinks();
+    authEpochRef.current++;
     statusRevisionRef.current++;
     notebooksRevisionRef.current++;
     plansRevisionRef.current++;
@@ -250,6 +256,7 @@ export function useMicrosoftExport() {
 
   const loadBuckets = useCallback(async (planId: string) => {
     const revision = ++bucketsRevisionRef.current;
+    bucketsPlanRef.current = planId;
     setLoadingBuckets(true);
     try {
       const list = await microsoftExportService.listBuckets(planId);
@@ -318,22 +325,24 @@ export function useMicrosoftExport() {
   }, []);
 
   // Create a notebook, fold it into the list, and return it so the caller can
-  // select it. Returns null on failure (error surfaced via `error`).
+  // select it. Returns null on failure (error surfaced via `error`), and also
+  // when the account changed or the view closed meanwhile: the caller saves the
+  // result as an export destination, which must not outlive that account.
   const createNotebook = useCallback(
     async (displayName: string): Promise<NotebookInfo | null> => {
-      const revision = notebooksRevisionRef.current;
+      const epoch = authEpochRef.current;
+      const current = () => mountedRef.current && epoch === authEpochRef.current;
       setError(null);
       try {
         const nb = await microsoftExportService.createNotebook(displayName);
-        if (mountedRef.current && revision === notebooksRevisionRef.current) {
-          setNotebooks((prev) =>
-            prev.some((n) => n.id === nb.id) ? prev : [...prev, nb],
-          );
-          setOneNoteNotebookListingLimited(false);
-        }
+        if (!current()) return null;
+        setNotebooks((prev) =>
+          prev.some((n) => n.id === nb.id) ? prev : [...prev, nb],
+        );
+        setOneNoteNotebookListingLimited(false);
         return nb;
       } catch (e) {
-        if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+        if (current()) setError(e instanceof Error ? e.message : String(e));
         return null;
       }
     },
@@ -342,18 +351,21 @@ export function useMicrosoftExport() {
 
   const createBucket = useCallback(
     async (planId: string, name: string): Promise<BucketInfo | null> => {
-      const revision = bucketsRevisionRef.current;
+      const epoch = authEpochRef.current;
+      const plan = bucketsPlanRef.current;
+      // Also stale once another plan is selected: its bucket list is shown now.
+      const current = () =>
+        mountedRef.current && epoch === authEpochRef.current && plan === bucketsPlanRef.current;
       setError(null);
       try {
         const bucket = await microsoftExportService.createBucket(planId, name);
-        if (mountedRef.current && revision === bucketsRevisionRef.current) {
-          setBuckets((prev) =>
-            prev.some((b) => b.id === bucket.id) ? prev : [...prev, bucket],
-          );
-        }
+        if (!current()) return null;
+        setBuckets((prev) =>
+          prev.some((b) => b.id === bucket.id) ? prev : [...prev, bucket],
+        );
         return bucket;
       } catch (e) {
-        if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+        if (current()) setError(e instanceof Error ? e.message : String(e));
         return null;
       }
     },
@@ -362,18 +374,18 @@ export function useMicrosoftExport() {
 
   const createToDoList = useCallback(
     async (displayName: string): Promise<ToDoListInfo | null> => {
-      const revision = todoListsRevisionRef.current;
+      const epoch = authEpochRef.current;
+      const current = () => mountedRef.current && epoch === authEpochRef.current;
       setError(null);
       try {
         const list = await microsoftExportService.createToDoList(displayName);
-        if (mountedRef.current && revision === todoListsRevisionRef.current) {
-          setToDoLists((prev) =>
-            prev.some((existing) => existing.id === list.id) ? prev : [...prev, list],
-          );
-        }
+        if (!current()) return null;
+        setToDoLists((prev) =>
+          prev.some((existing) => existing.id === list.id) ? prev : [...prev, list],
+        );
         return list;
       } catch (e) {
-        if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+        if (current()) setError(e instanceof Error ? e.message : String(e));
         return null;
       }
     },

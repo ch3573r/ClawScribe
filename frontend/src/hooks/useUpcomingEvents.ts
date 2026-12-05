@@ -149,6 +149,8 @@ function attachSharedPolling(): () => void {
         inflight = null;
         lastChecked = 0;
         if (event.payload?.state === "connected") {
+          // The account may have changed; its events replace the old ones.
+          publish({ available: currentSnapshot.available, events: [] });
           void refreshMicrosoftCalendar({ force: true });
         } else {
           publish(emptySnapshot);
@@ -193,6 +195,9 @@ function acquireMicrosoftCalendarPolling(): () => void {
     if (activeMounts === 0 && teardownSharedPolling) {
       teardownSharedPolling();
       teardownSharedPolling = null;
+      // Nothing hears a sign-out or account change from here on, so the next
+      // view must not start from these events or from a read still in flight.
+      clearMicrosoftCalendarState();
     }
   };
 }

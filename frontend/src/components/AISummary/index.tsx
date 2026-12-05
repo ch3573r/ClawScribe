@@ -454,7 +454,9 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
           if (content) void copyBlocks(content);
         }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedBlocks.length <= 1 || hasNativeSelection) {
+        // Typing in a title or block field edits that field. Blocks handle a
+        // multi-block delete themselves; here it is for the hidden input.
+        if (selectedBlocks.length <= 1 || isEditableInput) {
           return;
         }
         e.preventDefault();
