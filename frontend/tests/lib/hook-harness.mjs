@@ -28,6 +28,7 @@ export function createHookHarness() {
       }
     },
     createContext: () => ({ Provider: 'Provider' }),
+    memo: component => component,
   };
   return {
     react,

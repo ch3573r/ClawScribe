@@ -3,7 +3,7 @@ pub mod monitor;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
-use sysinfo::System;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.65;
 const PROCESS_SIGNAL_CONFIDENCE: f32 = 0.30;
@@ -138,11 +138,14 @@ pub fn get_teams_detection_config() -> TeamsDetectionConfig {
 }
 
 #[tauri::command]
-pub fn get_teams_detection_status(
+pub async fn get_teams_detection_status(
     config: Option<TeamsDetectionConfig>,
     include_diagnostics: bool,
-) -> TeamsDetectionStatus {
-    detect_teams_meeting(config.unwrap_or_default(), include_diagnostics)
+) -> Result<TeamsDetectionStatus, String> {
+    let config = config.unwrap_or_default();
+    tokio::task::spawn_blocking(move || detect_teams_meeting(config, include_diagnostics))
+        .await
+        .map_err(|_| "Teams meeting detection task failed".to_string())
 }
 
 fn detect_teams_meeting(
@@ -530,8 +533,14 @@ fn normalize_threshold(threshold: f32) -> f32 {
 }
 
 fn list_processes() -> Vec<ProcessSnapshot> {
-    let mut system = System::new_all();
-    system.refresh_all();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
     system
         .processes()
         .iter()
@@ -1274,5 +1283,20 @@ mod tests {
         assert_eq!(status.next_recommended_action, TeamsDetectionAction::Idle);
         assert_eq!(status.diagnostics.process_count, 0);
         assert!(!status.recording_safety.automatic_recording_allowed);
+    }
+
+    #[tokio::test]
+    async fn async_teams_detection_status_runs_via_spawn_blocking() {
+        let status = get_teams_detection_status(
+            Some(TeamsDetectionConfig {
+                enabled: false,
+                ..TeamsDetectionConfig::default()
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!status.detected);
+        assert!(!status.enabled);
     }
 }

@@ -10,7 +10,7 @@ const LiveAssistanceContext = createContext<ReturnType<typeof createLiveAssistan
 
 /** Mounted once in RootLayout, outside route and panel lifetimes. */
 export function LiveAssistanceProvider({ children }: { children: ReactNode }) {
-  const { status, subscribeLifecycle } = useRecordingState();
+  const { status, sessionMode, subscribeLifecycle } = useRecordingState();
   const { modelConfig } = useSummaryConfig();
   const [owner] = useState(() => createLiveAssistanceStore({
     service: knowledgeService,
@@ -24,6 +24,7 @@ export function LiveAssistanceProvider({ children }: { children: ReactNode }) {
     return () => { unsubscribe(); disconnect(); };
   }, [owner, subscribeLifecycle]);
   useEffect(() => { owner.setRecording(status); }, [owner, status]);
+  useEffect(() => { owner.setRecordingMode(sessionMode); }, [owner, sessionMode]);
   useEffect(() => {
     owner.configureProvider(modelConfig.provider, modelConfig.provider === 'custom-openai'
       ? modelConfig.customOpenAIModel || modelConfig.model : modelConfig.model);

@@ -12,21 +12,30 @@ import { indexedDBService } from '@/services/indexedDBService';
 import { insertLiveTranscripts } from './live-transcript-order';
 import { copyPlainText } from '@/lib/copy-plain-text';
 
-interface TranscriptContextType {
-  transcripts: Transcript[];
-  transcriptsRef: MutableRefObject<Transcript[]>
+export interface TranscriptActionsContextType {
+  transcriptsRef: MutableRefObject<Transcript[]>;
   addTranscript: (update: TranscriptUpdate) => void;
   copyTranscript: () => Promise<void>;
   flushBuffer: () => void;
-  meetingTitle: string;
   setMeetingTitle: (title: string) => void;
   setActiveRecordingTitle: (sessionId: string, title: string) => void;
   clearTranscripts: () => void;
-  currentMeetingId: string | null;
   markMeetingAsSaved: (id?: string | null) => Promise<void>;
 }
 
+export interface TranscriptMetaContextType extends TranscriptActionsContextType {
+  meetingTitle: string;
+  currentMeetingId: string | null;
+  hasTranscripts: boolean;
+}
+
+interface TranscriptContextType extends TranscriptMetaContextType {
+  transcripts: Transcript[];
+}
+
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
+const TranscriptMetaContext = createContext<TranscriptMetaContextType | undefined>(undefined);
+const TranscriptActionsContext = createContext<TranscriptActionsContextType | undefined>(undefined);
 
 type TranscriptEvent = TranscriptUpdate & { session_id?: string | null };
 type RecordingTitleChanged = { session_id: string; title: string };
@@ -45,6 +54,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const transcriptsRef = useRef<Transcript[]>([]);
   const seenSequences = useRef(new Set<number>());
   const initializingCache = useRef<{ id: string; task: Promise<void> } | null>(null);
+  const pendingCacheFlush = useRef<{ id: string; task: Promise<void> } | null>(null);
   const producer = useRef<{ sessionId: string; cacheId: string | null } | null>(null);
   const titledSession = useRef<string | null>(null);
   const retiredSession = useRef<string | null>(null);
@@ -102,14 +112,30 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     let lastGeneration: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const pending = new Map<number, Transcript>();
+    const pendingCacheWrites = new Map<string, TranscriptUpdate[]>();
     let early: TranscriptEvent[] = [];
     const unlisteners: (() => void)[] = [];
+
+    const flushCacheWrites = () => {
+      if (pendingCacheWrites.size === 0) return;
+      const batches = Array.from(pendingCacheWrites.entries());
+      pendingCacheWrites.clear();
+      for (const [cacheId, updates] of batches) {
+        if (updates.length === 0) continue;
+        const task = indexedDBService.saveTranscriptBatch(cacheId, updates)
+          .catch(() => console.warn('Could not update the transcript recovery cache.'));
+        pendingCacheFlush.current = { id: cacheId, task };
+      }
+    };
 
     const flush = () => {
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
-      appendTranscripts(Array.from(pending.values()));
-      pending.clear();
+      if (pending.size > 0) {
+        appendTranscripts(Array.from(pending.values()));
+        pending.clear();
+      }
+      flushCacheWrites();
     };
     finalFlushRef.current = flush;
 
@@ -117,8 +143,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       if (pending.has(update.sequence_id) || seenSequences.current.has(update.sequence_id)) return;
       pending.set(update.sequence_id, toTranscript(update));
       if (owner.cacheId) {
-        void indexedDBService.saveTranscript(owner.cacheId, update)
-          .catch(() => console.warn('Could not update the transcript recovery cache.'));
+        const batch = pendingCacheWrites.get(owner.cacheId);
+        if (batch) batch.push(update);
+        else pendingCacheWrites.set(owner.cacheId, [update]);
       }
       if (timer === undefined) timer = setTimeout(flush, 10);
     };
@@ -127,6 +154,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       if (producer.current?.sessionId !== id) {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
+        flushCacheWrites();
         pending.clear();
         seenSequences.current.clear();
         retiredSession.current = producer.current?.sessionId ?? retiredSession.current;
@@ -188,6 +216,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
       if (timer !== undefined) clearTimeout(timer);
+      flushCacheWrites();
       finalFlushRef.current = null;
       adoptSession.current = null;
       listenerReady.current = null;
@@ -248,15 +277,16 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
     };
 
-    const fullTranscript = transcripts
+    const fullTranscript = transcriptsRef.current
       .map(t => `${formatTime(t.audio_start_time)} ${t.text}`)
       .join('\n');
     await copyPlainText(fullTranscript, 'Transcript copied to clipboard', 'Could not copy the transcript');
-  }, [transcripts]);
+  }, []);
 
   const markMeetingAsSaved = useCallback(async (id?: string | null) => {
     if (!id) return;
     if (initializingCache.current?.id === id) await initializingCache.current.task;
+    if (pendingCacheFlush.current?.id === id) await pendingCacheFlush.current.task;
     // The cache is disposable after the exact session commits in SQLite.
     await indexedDBService.markMeetingSaved(id);
     setCurrentMeetingId(current => current === id ? null : current);
@@ -265,23 +295,38 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const value = useMemo<TranscriptContextType>(() => ({
-    transcripts,
+  const hasTranscripts = transcripts.length > 0;
+
+  const actionsValue = useMemo<TranscriptActionsContextType>(() => ({
     transcriptsRef,
     addTranscript,
     copyTranscript,
     flushBuffer,
-    meetingTitle,
     setMeetingTitle,
     setActiveRecordingTitle,
     clearTranscripts,
-    currentMeetingId,
     markMeetingAsSaved,
-  }), [transcripts, addTranscript, copyTranscript, flushBuffer, meetingTitle, setActiveRecordingTitle, clearTranscripts, currentMeetingId, markMeetingAsSaved]);
+  }), [addTranscript, copyTranscript, flushBuffer, setActiveRecordingTitle, clearTranscripts, markMeetingAsSaved]);
+
+  const metaValue = useMemo<TranscriptMetaContextType>(() => ({
+    ...actionsValue,
+    meetingTitle,
+    currentMeetingId,
+    hasTranscripts,
+  }), [actionsValue, meetingTitle, currentMeetingId, hasTranscripts]);
+
+  const value = useMemo<TranscriptContextType>(() => ({
+    ...metaValue,
+    transcripts,
+  }), [metaValue, transcripts]);
 
   return (
     <TranscriptContext.Provider value={value}>
-      {children}
+      <TranscriptMetaContext.Provider value={metaValue}>
+        <TranscriptActionsContext.Provider value={actionsValue}>
+          {children}
+        </TranscriptActionsContext.Provider>
+      </TranscriptMetaContext.Provider>
     </TranscriptContext.Provider>
   );
 }
@@ -290,6 +335,22 @@ export function useTranscripts() {
   const context = useContext(TranscriptContext);
   if (context === undefined) {
     throw new Error('useTranscripts must be used within a TranscriptProvider');
+  }
+  return context;
+}
+
+export function useTranscriptMeta() {
+  const context = useContext(TranscriptMetaContext);
+  if (context === undefined) {
+    throw new Error('useTranscriptMeta must be used within a TranscriptProvider');
+  }
+  return context;
+}
+
+export function useTranscriptActions() {
+  const context = useContext(TranscriptActionsContext);
+  if (context === undefined) {
+    throw new Error('useTranscriptActions must be used within a TranscriptProvider');
   }
   return context;
 }

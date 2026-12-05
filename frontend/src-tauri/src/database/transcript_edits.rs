@@ -194,7 +194,7 @@ pub(crate) async fn assert_editable(
 }
 
 async fn apply(pool: &SqlitePool, meeting: &str, changes: &[Change]) -> Result<(), String> {
-    let mut tx = pool.begin().await.map_err(error)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(error)?;
     assert_editable(&mut tx, meeting).await?;
     if changes.is_empty() {
         return Ok(());
@@ -227,7 +227,7 @@ async fn apply(pool: &SqlitePool, meeting: &str, changes: &[Change]) -> Result<(
 }
 
 async fn undo(pool: &SqlitePool, meeting: &str) -> Result<Vec<Change>, String> {
-    let mut tx = pool.begin().await.map_err(error)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(error)?;
     assert_editable(&mut tx, meeting).await?;
     let batch: Option<(String, String)> = sqlx::query_as("SELECT id, changes_json FROM transcript_edit_batches WHERE meeting_id = ? AND undone = 0 ORDER BY rowid DESC LIMIT 1")
         .bind(meeting).fetch_optional(&mut *tx).await.map_err(error)?;
@@ -266,7 +266,7 @@ pub(crate) async fn restore_previous(
     roots: &[PathBuf],
 ) -> Result<usize, String> {
     let files = file_provenance(pool, meeting, roots).await;
-    let mut tx = pool.begin().await.map_err(error)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(error)?;
     assert_editable(&mut tx, meeting).await?;
     let revision: Option<(String, Option<String>)> = sqlx::query_as("SELECT transcripts_json, provenance_json FROM transcript_revisions WHERE meeting_id = ? ORDER BY rowid DESC LIMIT 1")
         .bind(meeting).fetch_optional(&mut *tx).await.map_err(error)?;

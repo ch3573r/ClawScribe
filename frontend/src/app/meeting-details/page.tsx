@@ -1,6 +1,6 @@
 "use client"
 import { useSidebar } from "@/components/Sidebar/SidebarProvider";
-import { useState, useEffect, useCallback, useMemo, Suspense } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, Suspense } from "react";
 import type { MeetingDetails as MeetingDetailsData, MeetingSummary } from "@/types";
 import { readMeetingSummary } from '@/lib/meeting-summary';
 import PageContent from "./page-content";
@@ -26,7 +26,7 @@ function MeetingDetailsContent() {
   const evidenceToken = searchParams.get('evidence');
   const fromArchive = searchParams.get('from') === 'archive';
   const archiveAction = searchParams.get('archiveAction');
-  const { setCurrentMeeting, refetchMeetings } = useSidebar();
+  const { currentMeeting, setCurrentMeeting, refetchMeetings } = useSidebar();
   const router = useRouter();
   const [meetingDetails, setMeetingDetails] = useState<MeetingDetailsData | null>(null);
   const [{ snapshot: summaryJob, content: meetingSummary }, setSummaryView] = useState(emptySummaryView);
@@ -87,29 +87,32 @@ function MeetingDetailsContent() {
     error: transcriptError,
   } = usePaginatedTranscripts({ meetingId: meetingId || '' });
 
+  const currentMeetingTitle =
+    metadata && currentMeeting?.id === metadata.id ? currentMeeting.title : undefined;
+
   // Sync meeting metadata from pagination hook to meeting details state
+  const syncedMetadata = useRef<typeof metadata>(null);
   useEffect(() => {
-    if (metadata && (metadata.id !== meetingId || meetingId === 'intro-call')) {
+    if (!metadata || metadata.id !== meetingId || meetingId === 'intro-call') {
       // If invalid meeting ID, don't sync
       return;
     }
 
-    if (metadata) {
-
-      // Build meeting details from metadata and paginated transcripts
-      setMeetingDetails({
-        id: metadata.id,
-        title: metadata.title,
-        created_at: metadata.created_at,
-        updated_at: metadata.updated_at,
-        transcripts: transcripts, // Paginated transcripts from hook
-        folder_path: metadata.folder_path, // For retranscription feature
-      });
-
-      // Sync with sidebar context
-      setCurrentMeeting({ id: metadata.id, title: metadata.title });
-    }
-  }, [metadata, transcripts, meetingId, setCurrentMeeting]);
+    // Metadata read from the database is authoritative once per load. Later runs
+    // come from transcript pagination or edits and must keep a title that was
+    // renamed since, instead of reverting to the loaded one.
+    const loaded = syncedMetadata.current !== metadata;
+    syncedMetadata.current = metadata;
+    if (loaded) setCurrentMeeting({ id: metadata.id, title: metadata.title });
+    setMeetingDetails((prev) => ({
+      id: metadata.id,
+      title: loaded || prev?.id !== metadata.id ? metadata.title : currentMeetingTitle ?? prev.title,
+      created_at: metadata.created_at,
+      updated_at: metadata.updated_at,
+      transcripts: transcripts, // Paginated transcripts from hook
+      folder_path: metadata.folder_path, // For retranscription feature
+    }));
+  }, [metadata, transcripts, meetingId, currentMeetingTitle, setCurrentMeeting]);
 
   // Handle transcript loading errors
   useEffect(() => {

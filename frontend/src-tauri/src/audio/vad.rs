@@ -86,23 +86,27 @@ impl VadResampler {
         }
     }
 
-    /// Resample `samples` to 16 kHz. A trailing partial frame is buffered across
-    /// calls, so chunked streaming input resamples with energy preserved.
-    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// Resample `samples` to 16 kHz, appending directly into `output`. A
+    /// trailing partial frame is buffered across calls, so chunked streaming
+    /// input resamples with energy preserved.
+    fn process_into(&mut self, samples: &[f32], output: &mut Vec<f32>) {
         if self.input_rate == VAD_SAMPLE_RATE {
-            return samples.to_vec();
+            output.extend_from_slice(samples);
+            return;
         }
 
         if self.resampler.is_none() {
-            return legacy_downsample(samples, self.input_rate);
+            output.extend_from_slice(&legacy_downsample(samples, self.input_rate));
+            return;
         }
 
         self.input_samples += samples.len() as u64;
         self.input_buffer.extend_from_slice(samples);
-        let mut output = Vec::new();
+        let start_len = output.len();
         let resampler = self.resampler.as_mut().expect("checked above");
-        while self.input_buffer.len() >= VAD_RESAMPLE_CHUNK {
-            let frame: Vec<f32> = self.input_buffer.drain(0..VAD_RESAMPLE_CHUNK).collect();
+        let mut consumed = 0;
+        for frame in self.input_buffer.chunks_exact(VAD_RESAMPLE_CHUNK) {
+            consumed += frame.len();
             match resampler.process(&[frame], None) {
                 Ok(mut waves) => {
                     if let Some(channel) = waves.pop() {
@@ -115,7 +119,16 @@ impl VadResampler {
                 }
             }
         }
-        self.output_samples += output.len() as u64;
+        if consumed > 0 {
+            self.input_buffer.drain(..consumed);
+        }
+        self.output_samples += (output.len() - start_len) as u64;
+    }
+
+    #[cfg(test)]
+    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut output = Vec::new();
+        self.process_into(samples, &mut output);
         output
     }
 
@@ -347,20 +360,82 @@ impl ContinuousVadProcessor {
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
-        // Resample to 16kHz for the VAD (rubato sinc, energy-preserving).
-        let resampled_audio = self.resampler.process(samples);
+        if self.resampler.input_rate == VAD_SAMPLE_RATE {
+            return self.process_16k_samples(samples);
+        }
 
-        self.buffer.extend_from_slice(&resampled_audio);
+        // Resample to 16kHz directly into the frame buffer (rubato sinc, energy-preserving).
+        self.resampler.process_into(samples, &mut self.buffer);
         self.process_buffered_frames()
+    }
+
+    fn process_16k_samples(&mut self, mut samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+        // On a model error only the failing frame is dropped. The unprocessed
+        // rest of this call stays buffered so the sample clock keeps its place,
+        // matching the buffered (resampled) path.
+        let mut completed_segments = Vec::new();
+        if self.buffer.len() >= self.chunk_size {
+            match self.process_buffered_frames() {
+                Ok(segments) => completed_segments.extend(segments),
+                Err(err) => {
+                    self.buffer.extend_from_slice(samples);
+                    return Err(err);
+                }
+            }
+        }
+
+        if !self.buffer.is_empty() {
+            let needed = self.chunk_size - self.buffer.len();
+            if samples.len() < needed {
+                self.buffer.extend_from_slice(samples);
+                return Ok(completed_segments);
+            }
+            let (head, tail) = samples.split_at(needed);
+            let mut chunk = Vec::with_capacity(self.chunk_size);
+            chunk.extend_from_slice(&self.buffer);
+            chunk.extend_from_slice(head);
+            self.buffer.clear();
+            samples = tail;
+
+            if let Err(err) = self.process_chunk(chunk) {
+                self.buffer.extend_from_slice(samples);
+                return Err(err);
+            }
+            while let Some(segment) = self.speech_segments.pop_front() {
+                completed_segments.push(segment);
+            }
+        }
+
+        while samples.len() >= self.chunk_size {
+            let (chunk, rest) = samples.split_at(self.chunk_size);
+            samples = rest;
+            if let Err(err) = self.process_chunk(chunk.to_vec()) {
+                self.buffer.extend_from_slice(samples);
+                return Err(err);
+            }
+            while let Some(segment) = self.speech_segments.pop_front() {
+                completed_segments.push(segment);
+            }
+        }
+        self.buffer.extend_from_slice(samples);
+
+        Ok(completed_segments)
     }
 
     fn process_buffered_frames(&mut self) -> Result<Vec<SpeechSegment>> {
         let mut completed_segments = Vec::new();
+        let mut consumed = 0;
+        let mut result = Ok(());
 
-        // Process complete 30ms chunks (480 samples at 16kHz)
-        while self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
+        // Process complete 30ms chunks (480 samples at 16kHz) and drain once at
+        // the end to avoid O(N^2) memmoves on large buffers.
+        while self.buffer.len() - consumed >= self.chunk_size {
+            let chunk = self.buffer[consumed..consumed + self.chunk_size].to_vec();
+            consumed += self.chunk_size;
+            if let Err(err) = self.process_chunk(chunk) {
+                result = Err(err);
+                break;
+            }
 
             // Extract any completed speech segments
             while let Some(segment) = self.speech_segments.pop_front() {
@@ -368,6 +443,11 @@ impl ContinuousVadProcessor {
             }
         }
 
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+        }
+
+        result?;
         Ok(completed_segments)
     }
 
@@ -390,16 +470,14 @@ impl ContinuousVadProcessor {
 
         // Process any remaining buffered audio
         if !self.buffer.is_empty() {
-            let remaining = self.buffer.clone();
-            self.buffer.clear();
+            let mut padded_chunk = std::mem::take(&mut self.buffer);
 
             // Pad to chunk size if needed
-            let mut padded_chunk = remaining;
             if padded_chunk.len() < self.chunk_size {
                 padded_chunk.resize(self.chunk_size, 0.0);
             }
 
-            self.process_chunk(&padded_chunk)?;
+            self.process_chunk(padded_chunk)?;
         }
 
         if let Some(speech) = self.speech.take().filter(|speech| speech.confirmed) {
@@ -423,25 +501,35 @@ impl ContinuousVadProcessor {
         Ok(completed_segments)
     }
 
-    fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+    fn process_chunk(&mut self, chunk: Vec<f32>) -> Result<()> {
         // Use the pinned model and its recurrent state without the session's
         // audio buffer. Its SpeechEnd still indexes the original start after
         // take_until moves the buffer, so it cannot trim an active utterance.
         #[cfg(debug_assertions)]
-        self.session.validate_input(chunk)?;
-        let output = self.session.forward(chunk.to_vec())?;
-        let probability = *output
-            .try_extract_array::<f32>()?
-            .first()
-            .ok_or_else(|| anyhow!("Silero returned no speech probability"))?;
+        self.session.validate_input(&chunk)?;
+        let chunk_len = chunk.len();
+        let pcm_prev_len = self.pcm.len();
+        self.pcm.extend_from_slice(&chunk);
+        let probability = match self.session.forward(chunk).and_then(|output| {
+            output
+                .try_extract_array::<f32>()?
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow!("Silero returned no speech probability"))
+        }) {
+            Ok(probability) => probability,
+            Err(err) => {
+                self.pcm.truncate(pcm_prev_len);
+                return Err(err);
+            }
+        };
 
         let config = *self.session.config_mut();
         let frame_start = self.processed_samples;
-        self.processed_samples += chunk.len();
-        self.pcm.extend_from_slice(chunk);
+        self.processed_samples += chunk_len;
         let quiet = probability < config.negative_speech_threshold;
         if quiet {
-            self.silent_samples += chunk.len();
+            self.silent_samples += chunk_len;
         } else {
             self.silent_samples = 0;
         }
@@ -1494,5 +1582,106 @@ mod tests {
                 duration_ms
             );
         }
+    }
+
+    #[test]
+    fn resampler_multi_chunk_matches_single_call_and_preserves_remainder() {
+        // Length deliberately leaves a non-zero remainder mod VAD_RESAMPLE_CHUNK (512).
+        let signal = sine(660.0, 48_000, 48_000 + 777);
+
+        let mut single = VadResampler::new(48_000);
+        let mut expected = single.process(&signal);
+        expected.extend(single.flush().unwrap());
+
+        let mut streamed = VadResampler::new(48_000);
+        let mut actual = Vec::new();
+        let chunk_sizes = [137usize, 1_500, 511, 2_053, 64, 4_097];
+        let mut offset = 0;
+        let mut size_idx = 0;
+        while offset < signal.len() {
+            let len = chunk_sizes[size_idx % chunk_sizes.len()].min(signal.len() - offset);
+            actual.extend(streamed.process(&signal[offset..offset + len]));
+            offset += len;
+            size_idx += 1;
+        }
+        assert_eq!(streamed.input_buffer.len(), signal.len() % VAD_RESAMPLE_CHUNK);
+        actual.extend(streamed.flush().unwrap());
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn vad_processor_chunked_16k_and_48k_match_single_call_with_remainders() {
+        let mut speech_16k: Vec<f32> = vec![0.0; ms_to_samples(600)];
+        speech_16k.extend(repeating_voice());
+        speech_16k.extend(vec![0.0; ms_to_samples(800)]);
+        speech_16k.extend(repeating_voice());
+        // Trim to leave a non-zero remainder mod 480.
+        let aligned_len = speech_16k.len() - (speech_16k.len() % 480);
+        speech_16k.truncate(aligned_len - 480 + 173);
+        assert_eq!(speech_16k.len() % 480, 173);
+
+        let mut single_16k = ContinuousVadProcessor::new(16_000, 400).unwrap();
+        let mut expected_16k = single_16k.process_audio(&speech_16k).unwrap();
+        expected_16k.extend(single_16k.flush().unwrap());
+        assert!(!expected_16k.is_empty());
+
+        let mut chunked_16k = ContinuousVadProcessor::new(16_000, 400).unwrap();
+        let mut actual_16k = Vec::new();
+        let sizes_16k = [113usize, 200, 997, 2_000, 480, 71];
+        let mut offset = 0;
+        let mut size_idx = 0;
+        while offset < speech_16k.len() {
+            let len = sizes_16k[size_idx % sizes_16k.len()].min(speech_16k.len() - offset);
+            actual_16k.extend(
+                chunked_16k
+                    .process_audio(&speech_16k[offset..offset + len])
+                    .unwrap(),
+            );
+            offset += len;
+            size_idx += 1;
+        }
+        actual_16k.extend(chunked_16k.flush().unwrap());
+        assert_segments_match(&actual_16k, &expected_16k);
+
+        // Linearly upsample to 48 kHz and trim to leave a remainder mod 512.
+        let mut speech_48k: Vec<f32> = speech_16k
+            .windows(2)
+            .flat_map(|pair| {
+                let [first, next] = [pair[0], pair[1]];
+                [
+                    first,
+                    first + (next - first) / 3.0,
+                    first + (next - first) * (2.0 / 3.0),
+                ]
+            })
+            .collect();
+        let rem_48k = speech_48k.len() % VAD_RESAMPLE_CHUNK;
+        if rem_48k == 0 {
+            speech_48k.truncate(speech_48k.len() - 123);
+        }
+
+        let mut single_48k = ContinuousVadProcessor::new(48_000, 400).unwrap();
+        let mut expected_48k = single_48k.process_audio(&speech_48k).unwrap();
+        expected_48k.extend(single_48k.flush().unwrap());
+        assert!(!expected_48k.is_empty());
+
+        let mut chunked_48k = ContinuousVadProcessor::new(48_000, 400).unwrap();
+        let mut actual_48k = Vec::new();
+        let sizes_48k = [317usize, 1_500, 511, 2_400];
+        let mut offset = 0;
+        let mut size_idx = 0;
+        while offset < speech_48k.len() {
+            let len = sizes_48k[size_idx % sizes_48k.len()].min(speech_48k.len() - offset);
+            actual_48k.extend(
+                chunked_48k
+                    .process_audio(&speech_48k[offset..offset + len])
+                    .unwrap(),
+            );
+            offset += len;
+            size_idx += 1;
+        }
+        actual_48k.extend(chunked_48k.flush().unwrap());
+        assert_segments_match(&actual_48k, &expected_48k);
     }
 }

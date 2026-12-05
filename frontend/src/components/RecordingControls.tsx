@@ -1,7 +1,7 @@
 'use client';
 
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Play, Pause, Square, Mic, AlertCircle, X, PictureInPicture2 } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -189,6 +189,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     }
   }, [isRecording, isPaused, isResuming, isRecordingDisabled]);
 
+  const onTranscriptionErrorRef = useRef(onTranscriptionError);
+  onTranscriptionErrorRef.current = onTranscriptionError;
+
   useEffect(() => {
     const unsubscribes: (() => void)[] = [];
     let disposed = false;
@@ -203,14 +206,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             console.error("Transcription error received:");
             const errorMessage = event.payload as string;
 
-
             setIsProcessing(false);
-            if (onTranscriptionError) {
-              onTranscriptionError(errorMessage);
-            }
+            onTranscriptionErrorRef.current?.(errorMessage);
           },
         );
-        if (disposed) return transcriptErrorUnsubscribe();
+        if (disposed) {
+          transcriptErrorUnsubscribe();
+          return;
+        }
         unsubscribes.push(transcriptErrorUnsubscribe);
 
         // Transcription error listener - handles structured error objects with actionable flag
@@ -227,7 +230,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           },
         );
 
-        if (disposed) return transcriptionErrorUnsubscribe();
+        if (disposed) {
+          transcriptionErrorUnsubscribe();
+          return;
+        }
         unsubscribes.push(transcriptionErrorUnsubscribe);
       } catch {
         console.error("Failed to set up recording event listeners:");
@@ -240,7 +246,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       disposed = true;
       unsubscribes.forEach(unsubscribe => unsubscribe());
     };
-  }, [onTranscriptionError]);
+  }, []);
 
   const isDashboard = variant === 'dashboard';
   const controlsClassName = isDashboard

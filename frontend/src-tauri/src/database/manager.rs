@@ -275,20 +275,36 @@ impl DatabaseManager {
         let app_data_dir = app_handle
             .path()
             .app_data_dir()
-            .expect("failed to get app data dir");
+            .map_err(std::io::Error::other)?;
+        Self::import_legacy_database_in_dir(&app_data_dir, legacy_db_path, true).await
+    }
 
+    async fn import_legacy_database_in_dir(
+        app_data_dir: &Path,
+        legacy_db_path: &str,
+        migrate_credentials: bool,
+    ) -> Result<Self> {
+        if database_exists(app_data_dir)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Database already exists",
+            )
+            .into());
+        }
         if !app_data_dir.exists() {
-            fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
+            fs::create_dir_all(app_data_dir).map_err(sqlx::Error::Io)?;
         }
 
-        // Copy legacy database to app data directory as meeting_minutes.db
-        let target_legacy_path = app_data_dir.join("meeting_minutes.db");
-        log::info!("Copying legacy database to current storage");
-
-        snapshot_database(Path::new(legacy_db_path), &target_legacy_path).await?;
-
-        // Now use the standard initialization which will detect and migrate the legacy db
-        Self::new_from_app_handle(app_handle).await
+        let tauri_db_path = app_data_dir
+            .join(DATABASE_FILENAME)
+            .to_string_lossy()
+            .to_string();
+        log::info!("Importing legacy database into current storage");
+        if migrate_credentials {
+            Self::new(&tauri_db_path, legacy_db_path).await
+        } else {
+            Self::new_isolated(&tauri_db_path, legacy_db_path).await
+        }
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -610,11 +626,28 @@ fn prune_expired_snapshots(database: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn paths_refer_to_same_file(source: &Path, target: &Path) -> bool {
+    if source == target {
+        return true;
+    }
+    match (fs::canonicalize(source), fs::canonicalize(target)) {
+        (Ok(src), Ok(dst)) => src == dst,
+        _ => false,
+    }
+}
+
 /// A SQLite snapshot includes committed WAL pages even when another reader
 /// prevents a complete checkpoint. Never copy only the main database file. The
 /// source is opened read-only and is never created, checkpointed or modified:
 /// it may be a database the app does not own.
 async fn snapshot_database(source: &Path, target: &Path) -> Result<()> {
+    if paths_refer_to_same_file(source, target) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Snapshot source and target paths must differ",
+        )
+        .into());
+    }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -625,20 +658,21 @@ async fn snapshot_database(source: &Path, target: &Path) -> Result<()> {
                 .busy_timeout(Duration::from_secs(5)),
         )
         .await?;
-    let result = async {
-        let staged = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))
-            .map_err(sqlx::Error::Io)?
-            .into_temp_path();
-        sqlx::query("VACUUM INTO ?")
-            .bind(staged.to_string_lossy().as_ref())
-            .execute(&pool)
-            .await?;
-        std::fs::rename(&staged, target).map_err(sqlx::Error::Io)?;
-        Ok(())
-    }
-    .await;
+    let staged = match tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new("."))) {
+        Ok(file) => file.into_temp_path(),
+        Err(error) => {
+            pool.close().await;
+            return Err(sqlx::Error::Io(error));
+        }
+    };
+    let vacuum = sqlx::query("VACUUM INTO ?")
+        .bind(staged.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await;
     pool.close().await;
-    result
+    vacuum?;
+    std::fs::rename(&staged, target).map_err(sqlx::Error::Io)?;
+    Ok(())
 }
 
 /// SHA-384 checksums of the migration SQL under both line-ending
@@ -1358,5 +1392,82 @@ mod tests {
         DatabaseManager::reconcile_line_ending_checksums(&pool, &migrator)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_import_preserves_wal_source_and_snapshot_rejects_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("meeting_minutes.db");
+        let legacy_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&legacy)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE meetings (
+                 id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             )",
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at)
+             VALUES ('legacy-1', 'Legacy WAL meeting', '2026-01-01', '2026-01-01')",
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+
+        assert!(snapshot_database(&legacy, &legacy).await.is_err());
+        assert!(
+            snapshot_database(&legacy, &dir.path().join(".").join("meeting_minutes.db"))
+                .await
+                .is_err()
+        );
+
+        let legacy_bytes_before = fs::read(&legacy).unwrap();
+        let legacy_mtime_before = fs::metadata(&legacy).unwrap().modified().unwrap();
+
+        let imported = DatabaseManager::import_legacy_database_in_dir(
+            dir.path(),
+            legacy.to_str().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = 'legacy-1'")
+            .fetch_one(imported.pool())
+            .await
+            .unwrap();
+        assert_eq!(title, "Legacy WAL meeting");
+        assert!(dir.path().join(DATABASE_FILENAME).is_file());
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes_before);
+        assert_eq!(
+            fs::metadata(&legacy).unwrap().modified().unwrap(),
+            legacy_mtime_before
+        );
+        assert!(
+            DatabaseManager::import_legacy_database_in_dir(
+                dir.path(),
+                legacy.to_str().unwrap(),
+                false,
+            )
+            .await
+            .is_err(),
+            "Legacy import must refuse once meeting_minutes.sqlite already exists"
+        );
+
+        imported.cleanup().await.unwrap();
+        legacy_pool.close().await;
     }
 }

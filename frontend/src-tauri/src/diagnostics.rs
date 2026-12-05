@@ -165,7 +165,13 @@ pub(crate) async fn get_diagnostics_snapshot<R: Runtime>(
         }
     };
 
-    let teams = Some(get_teams_detection_status(None, false));
+    let teams = match get_teams_detection_status(None, false).await {
+        Ok(status) => Some(status),
+        Err(error) => {
+            errors.push(format!("teams: {error}"));
+            None
+        }
+    };
     let codex = match codex_check_installation(app.clone()).await {
         Ok(status) => Some(status),
         Err(error) => {

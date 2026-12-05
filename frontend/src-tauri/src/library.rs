@@ -116,7 +116,7 @@ pub async fn set_meeting_tags(
     let mut tx = state
         .db_manager
         .pool()
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| "Could not save tags.")?;
     let exists: bool =

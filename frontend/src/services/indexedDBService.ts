@@ -28,7 +28,7 @@ export interface StoredTranscript extends Omit<Transcript, 'id'> {
 
 export type TranscriptPreview = Pick<StoredTranscript, 'text' | 'timestamp' | 'audio_start_time'>;
 
-class IndexedDBService {
+export class IndexedDBService {
   private db: IDBDatabase | null = null;
   private readonly DB_NAME = 'MeetilyRecoveryDB';
   private readonly DB_VERSION = 1;
@@ -53,12 +53,28 @@ class IndexedDBService {
         const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
         request.onerror = () => {
+          this.initPromise = null;
           console.error('Failed to open IndexedDB:', request.error);
           reject(request.error);
         };
 
         request.onsuccess = () => {
-          this.db = request.result;
+          const db = request.result;
+          db.onclose = () => {
+            if (this.db === db) {
+              this.db = null;
+              this.initPromise = null;
+            }
+          };
+          db.onversionchange = () => {
+            if (this.db === db) {
+              this.db = null;
+              this.initPromise = null;
+            }
+            db.close();
+          };
+          this.db = db;
+          this.initPromise = null;
           resolve();
         };
 
@@ -88,7 +104,13 @@ class IndexedDBService {
       }
     });
 
-    return this.initPromise;
+    // A failed open must not be cached, or every later cache write fails for the session.
+    // This also covers a synchronous throw, where the assignment above happens after the reject.
+    const opening = this.initPromise;
+    opening.catch(() => {
+      if (this.initPromise === opening) this.initPromise = null;
+    });
+    return opening;
   }
 
   // Meeting operations
@@ -252,42 +274,48 @@ class IndexedDBService {
    * Save a transcript segment
    */
   async saveTranscript(meetingId: string, transcript: TranscriptUpdate): Promise<void> {
+    return this.saveTranscriptBatch(meetingId, [transcript]);
+  }
+
+  /**
+   * Save multiple transcript segments and update meeting metadata in a single transaction
+   */
+  async saveTranscriptBatch(meetingId: string, updates: readonly TranscriptUpdate[]): Promise<void> {
+    if (updates.length === 0) return;
+
     try {
       if (!this.db) await this.init();
 
-      const storedTranscript: StoredTranscript = {
-        ...transcript,
-        meetingId,
-        storedAt: Date.now()
-      };
-
+      const now = Date.now();
       const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
       const transcriptsStore = transaction.objectStore('transcripts');
       const meetingsStore = transaction.objectStore('meetings');
 
-      // Save transcript
       await new Promise<void>((resolve, reject) => {
-        const request = transcriptsStore.add(storedTranscript);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
 
-      // Update meeting metadata
-      const meeting = await new Promise<MeetingMetadata | null>((resolve, reject) => {
-        const request = meetingsStore.get(meetingId);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-      });
+        for (const transcript of updates) {
+          const storedTranscript: StoredTranscript = {
+            ...transcript,
+            meetingId,
+            storedAt: now
+          };
+          transcriptsStore.add(storedTranscript);
+        }
 
-      if (meeting) {
-        meeting.lastUpdated = Date.now();
-        meeting.transcriptCount += 1;
-        await new Promise<void>((resolve, reject) => {
-          const request = meetingsStore.put(meeting);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      }
+        const getRequest = meetingsStore.get(meetingId);
+        getRequest.onsuccess = () => {
+          const meeting = getRequest.result as MeetingMetadata | undefined;
+          if (meeting) {
+            meeting.lastUpdated = Date.now();
+            meeting.transcriptCount += updates.length;
+            meetingsStore.put(meeting);
+          }
+        };
+        getRequest.onerror = () => reject(getRequest.error);
+      });
     } catch (error) {
       console.warn('Failed to save transcript to IndexedDB:', error);
       // Fail silently - don't interrupt recording

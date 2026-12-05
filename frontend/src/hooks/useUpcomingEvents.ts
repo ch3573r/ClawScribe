@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useICalendar } from "@/hooks/useICalendar";
 import { useNextCalendarChoice } from "@/hooks/usePendingCalendar";
 import {
@@ -14,6 +15,187 @@ import {
 } from "@/services/microsoftExportService";
 
 const CALENDAR_REFRESH_MS = 5 * 60 * 1000;
+const CALENDAR_FRESH_MS = 60 * 1000;
+
+interface MicrosoftCalendarSnapshot {
+  events: CalendarEvent[];
+  available: boolean;
+}
+
+const emptySnapshot: MicrosoftCalendarSnapshot = {
+  events: [],
+  available: false,
+};
+
+let currentSnapshot: MicrosoftCalendarSnapshot = emptySnapshot;
+let generation = 0;
+let lastChecked = 0;
+let inflight: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+let activeMounts = 0;
+let teardownSharedPolling: (() => void) | null = null;
+
+function publish(next: MicrosoftCalendarSnapshot) {
+  if (
+    currentSnapshot.available === next.available &&
+    (currentSnapshot.events === next.events ||
+      (currentSnapshot.events.length === 0 && next.events.length === 0))
+  ) {
+    return;
+  }
+  currentSnapshot = next;
+  listeners.forEach((listener) => listener());
+}
+
+function getMicrosoftCalendarSnapshot(): MicrosoftCalendarSnapshot {
+  return currentSnapshot;
+}
+
+function getMicrosoftCalendarServerSnapshot(): MicrosoftCalendarSnapshot {
+  return emptySnapshot;
+}
+
+function subscribeMicrosoftCalendar(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function clearMicrosoftCalendarState() {
+  generation++;
+  inflight = null;
+  lastChecked = 0;
+  publish(emptySnapshot);
+}
+
+function refreshMicrosoftCalendar(options: { force?: boolean; ttlMs?: number } = {}): Promise<void> {
+  const { force = false, ttlMs = CALENDAR_FRESH_MS } = options;
+  if (inflight) return inflight;
+  if (!force && lastChecked > 0 && Date.now() - lastChecked < ttlMs) {
+    return Promise.resolve();
+  }
+  const version = generation;
+  const pending = (async () => {
+    try {
+      const connection = await microsoftExportService.connectionStatus();
+      if (version !== generation) return;
+      if (connection.state !== "connected" || connection.unavailableExports?.includes("Calendar lookup")) {
+        // The status check is local and cheap. Keep checking on focus so a newly
+        // granted permission or sign-in shows the calendar at once.
+        lastChecked = 0;
+        publish(emptySnapshot);
+        return;
+      }
+      publish({ available: true, events: currentSnapshot.events });
+      const now = new Date();
+      const end = new Date(now);
+      end.setDate(now.getDate() + 7);
+      const list = await microsoftExportService.listCalendarEvents(
+        now.toISOString(),
+        end.toISOString(),
+      );
+      if (version !== generation) return;
+      // Only a successful read is fresh; focus and remounts reuse it for a minute.
+      lastChecked = Date.now();
+      publish({ available: true, events: list });
+    } catch {
+      if (version !== generation) return;
+      lastChecked = 0;
+      publish({ available: currentSnapshot.available, events: [] });
+    }
+  })().finally(() => {
+    if (inflight === pending) {
+      inflight = null;
+    }
+  });
+  inflight = pending;
+  return pending;
+}
+
+function attachSharedPolling(): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  const onFocus = () => {
+    void refreshMicrosoftCalendar();
+  };
+  const onVisibility = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      void refreshMicrosoftCalendar();
+    }
+  };
+  const onSignOut = () => {
+    clearMicrosoftCalendarState();
+  };
+  const interval = window.setInterval(() => {
+    void refreshMicrosoftCalendar({ force: true });
+  }, CALENDAR_REFRESH_MS);
+
+  window.addEventListener("focus", onFocus);
+  window.addEventListener(MICROSOFT_CALENDAR_CLEARED, onSignOut);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+
+  let disposed = false;
+  let unlistenAuth: UnlistenFn | null = null;
+  try {
+    void Promise.resolve(
+      listen<{ state?: string }>("microsoft-auth-complete", (event) => {
+        if (disposed) return;
+        generation++;
+        inflight = null;
+        lastChecked = 0;
+        if (event.payload?.state === "connected") {
+          void refreshMicrosoftCalendar({ force: true });
+        } else {
+          publish(emptySnapshot);
+        }
+      }),
+    )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenAuth = fn;
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Non-Tauri environments do not expose event listeners.
+  }
+
+  return () => {
+    disposed = true;
+    unlistenAuth?.();
+    unlistenAuth = null;
+    window.clearInterval(interval);
+    window.removeEventListener("focus", onFocus);
+    window.removeEventListener(MICROSOFT_CALENDAR_CLEARED, onSignOut);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  };
+}
+
+function acquireMicrosoftCalendarPolling(): () => void {
+  if (activeMounts === 0) {
+    teardownSharedPolling = attachSharedPolling();
+  }
+  activeMounts++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeMounts = Math.max(0, activeMounts - 1);
+    if (activeMounts === 0 && teardownSharedPolling) {
+      teardownSharedPolling();
+      teardownSharedPolling = null;
+    }
+  };
+}
 
 export interface UpcomingEntry {
   event: CalendarEvent;
@@ -29,63 +211,20 @@ export interface UpcomingEntry {
  * 365 is not connected or has no calendar permission.
  */
 export function useUpcomingEvents(limit = 5, timedOnly = false) {
-  const [microsoftEvents, setMicrosoftEvents] = useState<CalendarEvent[]>([]);
-  const [microsoftAvailable, setMicrosoftAvailable] = useState(false);
+  const { events: microsoftEvents, available: microsoftAvailable } = useSyncExternalStore(
+    subscribeMicrosoftCalendar,
+    getMicrosoftCalendarSnapshot,
+    getMicrosoftCalendarServerSnapshot,
+  );
   const ical = useICalendar();
   const choice = useNextCalendarChoice();
-  const readVersion = useRef(0);
   const selectionRevision = microsoftCalendarRevision;
 
-  const refresh = useCallback(async (cancelled: () => boolean) => {
-    const version = ++readVersion.current;
-    const expired = () => cancelled() || version !== readVersion.current;
-    try {
-      const connection = await microsoftExportService.connectionStatus();
-      if (expired()) return;
-      if (connection.state !== "connected" || connection.unavailableExports?.includes("Calendar lookup")) {
-        setMicrosoftAvailable(false);
-        setMicrosoftEvents([]);
-        return;
-      }
-      setMicrosoftAvailable(true);
-      const now = new Date();
-      const end = new Date(now);
-      end.setDate(now.getDate() + 7);
-      const list = await microsoftExportService.listCalendarEvents(
-        now.toISOString(),
-        end.toISOString(),
-      );
-      if (!expired()) setMicrosoftEvents(list);
-    } catch {
-      if (!expired()) setMicrosoftEvents([]);
-    }
-  }, []);
-
   useEffect(() => {
-    let cancelled = false;
-    const isCancelled = () => cancelled;
-    const run = () => void refresh(isCancelled);
-    run();
-    const interval = window.setInterval(run, CALENDAR_REFRESH_MS);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") run();
-    };
-    const onSignOut = () => {
-      readVersion.current++;
-      setMicrosoftAvailable(false);
-      setMicrosoftEvents([]);
-    };
-    window.addEventListener("focus", run);
-    window.addEventListener(MICROSOFT_CALENDAR_CLEARED, onSignOut);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-      window.removeEventListener("focus", run);
-      window.removeEventListener(MICROSOFT_CALENDAR_CLEARED, onSignOut);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [refresh]);
+    const release = acquireMicrosoftCalendarPolling();
+    void refreshMicrosoftCalendar();
+    return release;
+  }, []);
 
   const now = Date.now();
   const upcoming = (event: CalendarEvent) => event.start && Date.parse(event.end ?? event.start) >= now;

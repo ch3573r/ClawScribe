@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -50,9 +50,11 @@ export function LiveAssistancePanel() {
     !state.pending && !state.documentSharingBusy && !state.documentsLoading && !statusError &&
     !(state.referenceError && state.meetingIds.length);
   const submit = (text: string) => { if (ready && text.trim()) void actions.ask(text); };
-  async function saveAnswer(sessionId: string, answerId: string) {
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
+  const saveAnswer = useCallback(async (sessionId: string, answerId: string) => {
     const current = () => actions.getSnapshot().sessionId === sessionId;
-    if (!current() || savingAnswers.current.has(answerId) || saveState[answerId] === "saved") return;
+    if (!current() || savingAnswers.current.has(answerId) || saveStateRef.current[answerId] === "saved") return;
     savingAnswers.current.add(answerId);
     setSaveState(previous => ({ ...previous, [answerId]: "saving" }));
     try {
@@ -63,8 +65,8 @@ export function LiveAssistancePanel() {
     } finally {
       savingAnswers.current.delete(answerId);
     }
-  }
-  async function inspect(reference: EvidenceRef, metadata: EvidenceDisplay, contextReference?: EvidenceRef) {
+  }, [actions]);
+  const inspect = useCallback(async (reference: EvidenceRef, metadata: EvidenceDisplay, contextReference?: EvidenceRef) => {
     const sessionId = actions.getSnapshot().sessionId;
     if (!sessionId) return;
     const revision = ++previewRevision.current;
@@ -80,7 +82,21 @@ export function LiveAssistancePanel() {
       if (current()) setPreview({ sessionId, metadata, resolved });
     } catch { if (current()) setPreviewError('Could not verify this source. Retry the source or ask again.'); }
     finally { if (current()) setPreviewBusy(false); }
-  }
+  }, [actions]);
+  const inspectState = useMemo(() => ({ inspect }), [inspect]);
+  const renderedMessages = useMemo(() => state.messages.map(({ question: prompt, reply }) => <article key={reply.message_id} className="space-y-2 rounded-md bg-muted p-3">
+    <p className="whitespace-pre-wrap break-words text-sm font-medium">{prompt}</p>
+    <CitedAnswer reply={reply} state={inspectState} />
+    <p className="text-xs text-muted-foreground">{knowledgeProviderLabel(reply.provider)} · Finalized through {time(reply.live_context?.finalized_through_seconds ?? 0)}
+      {reply.live_context?.transcription_incomplete ? ' · Transcript incomplete' : ''}</p>
+    {reply.live_context && state.sessionId === reply.live_context.session_id && <div className="space-y-1">
+      <Button type="button" size="sm" variant="outline" disabled={["saving", "saved"].includes(saveState[reply.message_id])}
+        onClick={() => void saveAnswer(reply.live_context!.session_id, reply.message_id)}>
+        {saveState[reply.message_id] === "saved" ? "Saved to meeting notes" : saveState[reply.message_id] === "saving" ? "Saving answer…" : "Save answer to meeting notes"}
+      </Button>
+      {saveState[reply.message_id] && !["saving", "saved"].includes(saveState[reply.message_id]) && <p role="alert" className="text-sm text-destructive">{saveState[reply.message_id]}</p>}
+    </div>}
+  </article>), [state.messages, state.sessionId, inspectState, saveState, saveAnswer]);
   const visiblePreview = preview?.sessionId === state.sessionId ? preview : null;
   const source = visiblePreview?.resolved;
   const locator = source?.passage?.evidence.locator;
@@ -154,19 +170,7 @@ export function LiveAssistancePanel() {
       </form>
       {state.pending && <p role="status" className="text-sm text-muted-foreground">Answering from finalized speech… You can cancel; the request limit is 30 seconds.</p>}
       {state.error && <p role="alert" className="text-sm text-destructive">{state.error}</p>}
-      <div className="space-y-3" aria-live="polite">{state.messages.map(({ question: prompt, reply }) => <article key={reply.message_id} className="space-y-2 rounded-md bg-muted p-3">
-        <p className="whitespace-pre-wrap break-words text-sm font-medium">{prompt}</p>
-        <CitedAnswer reply={reply} state={{ inspect }} />
-        <p className="text-xs text-muted-foreground">{knowledgeProviderLabel(reply.provider)} · Finalized through {time(reply.live_context?.finalized_through_seconds ?? 0)}
-          {reply.live_context?.transcription_incomplete ? ' · Transcript incomplete' : ''}</p>
-        {reply.live_context && state.sessionId === reply.live_context.session_id && <div className="space-y-1">
-          <Button type="button" size="sm" variant="outline" disabled={["saving", "saved"].includes(saveState[reply.message_id])}
-            onClick={() => void saveAnswer(reply.live_context!.session_id, reply.message_id)}>
-            {saveState[reply.message_id] === "saved" ? "Saved to meeting notes" : saveState[reply.message_id] === "saving" ? "Saving answer…" : "Save answer to meeting notes"}
-          </Button>
-          {saveState[reply.message_id] && !["saving", "saved"].includes(saveState[reply.message_id]) && <p role="alert" className="text-sm text-destructive">{saveState[reply.message_id]}</p>}
-        </div>}
-      </article>)}</div>
+      <div className="space-y-3" aria-live="polite">{renderedMessages}</div>
       <Dialog open={!!visiblePreview} onOpenChange={open => { if (!open) { previewRevision.current++; setPreview(null); setPreviewBusy(false); } }}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl"><DialogHeader><DialogTitle>Source passage</DialogTitle>
           <DialogDescription>Verified finalized speech or a selected saved reference. Live sources expire after Stop or when they leave the context window.</DialogDescription></DialogHeader>

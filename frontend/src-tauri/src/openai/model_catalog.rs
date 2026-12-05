@@ -1,7 +1,16 @@
 //! Credential-scoped discovery for the fixed hosted-provider catalog endpoints.
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static CATALOG_CLIENT: LazyLock<Result<Client, ()>> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ())
+});
 
 fn status_error(status: StatusCode) -> Option<&'static str> {
     match status {
@@ -13,10 +22,9 @@ fn status_error(status: StatusCode) -> Option<&'static str> {
 }
 
 pub(crate) fn client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    CATALOG_CLIENT
+        .as_ref()
+        .cloned()
         .map_err(|_| "catalog_unavailable".into())
 }
 

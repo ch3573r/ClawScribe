@@ -2,8 +2,54 @@
 use rand::Rng;
 use reqwest::{header::HeaderMap, RequestBuilder};
 use serde_json::Value;
-use std::{future::Future, time::Duration};
+use std::{collections::HashSet, future::Future, sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+const ECHO_WINDOW_CHARS: usize = 24;
+
+static BEARER_TOKEN_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\bBearer\s+[^\s,;"'<>]+"#).expect("valid Bearer token regex")
+});
+
+fn char_windows(text: &str, width: usize) -> impl Iterator<Item = &str> {
+    let mut starts = text.char_indices();
+    let mut ends = text.char_indices();
+    let mut next_end = width.checked_sub(1).and_then(|skip| ends.nth(skip));
+    std::iter::from_fn(move || {
+        let (end_idx, end_ch) = next_end?;
+        let (start_idx, _) = starts.next()?;
+        next_end = ends.next();
+        Some(&text[start_idx..end_idx + end_ch.len_utf8()])
+    })
+}
+
+fn contains_prompt_echo(message: &str, prompts: &[&str]) -> bool {
+    if message.is_empty() || prompts.is_empty() {
+        return false;
+    }
+    let mut message_windows: Option<HashSet<&str>> = None;
+    for prompt in prompts {
+        if prompt.is_empty() {
+            continue;
+        }
+        let mut prompt_windows = char_windows(prompt, ECHO_WINDOW_CHARS).peekable();
+        if prompt_windows.peek().is_none() {
+            if message.contains(*prompt) {
+                return true;
+            }
+            continue;
+        }
+        let windows = message_windows
+            .get_or_insert_with(|| char_windows(message, ECHO_WINDOW_CHARS).collect());
+        if windows.is_empty() {
+            continue;
+        }
+        if prompt_windows.any(|window| windows.contains(window)) {
+            return true;
+        }
+    }
+    false
+}
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
@@ -25,18 +71,7 @@ fn safe_message(value: &Value, secret: &str, prompts: &[&str]) -> Option<String>
         .and_then(Value::as_str)
         .or_else(|| value.get("error").and_then(Value::as_str))?;
     // Providers sometimes quote the rejected input. Never display those echoes.
-    if prompts.iter().any(|prompt| {
-        let chars: Vec<_> = prompt.chars().collect();
-        if chars.is_empty() {
-            return false;
-        }
-        if chars.len() < 24 {
-            return message.contains(*prompt);
-        }
-        chars
-            .windows(24)
-            .any(|part| message.contains(&part.iter().collect::<String>()))
-    }) {
+    if contains_prompt_echo(message, prompts) {
         return None;
     }
     let message = if secret.is_empty() {
@@ -45,8 +80,7 @@ fn safe_message(value: &Value, secret: &str, prompts: &[&str]) -> Option<String>
         message.replace(secret, "[redacted]")
     };
     let message = super::codex_provider::redact_secrets(&message);
-    let message = regex::Regex::new(r#"(?i)\bBearer\s+[^\s,;"'<>]+"#)
-        .ok()?
+    let message = BEARER_TOKEN_REGEX
         .replace_all(&message, "Bearer [redacted]")
         .into_owned();
     Some(message.chars().take(300).collect())
@@ -296,5 +330,58 @@ mod tests {
                 .unwrap(),
         );
         assert!(retry_after(&headers).unwrap() > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn safe_message_suppresses_ascii_utf8_and_short_prompt_echoes() {
+        // Exact 24-char ASCII echo from a longer prompt.
+        let ascii_prompt = "Prefix before 0123456789abcdef01234567 and suffix after";
+        assert!(safe_message(
+            &serde_json::json!({"error": {"message": "Rejected near: 0123456789abcdef01234567"}}),
+            "",
+            &[ascii_prompt]
+        )
+        .is_none());
+
+        // 24-char multibyte UTF-8 echo (German umlauts, sharp s, emoji).
+        let utf8_fragment = "Besprechung: Öffnung für Grüße 🚀";
+        assert!(utf8_fragment.chars().count() >= ECHO_WINDOW_CHARS);
+        let utf8_prompt = format!("Einleitung — {utf8_fragment} — Abschluss");
+        let echoed_24: String = utf8_fragment.chars().take(ECHO_WINDOW_CHARS).collect();
+        assert!(safe_message(
+            &serde_json::json!({"error": {"message": format!("Invalid input '{echoed_24}'")}}),
+            "",
+            &[utf8_prompt.as_str()]
+        )
+        .is_none());
+
+        // Short (< 24-char) prompt echo is still suppressed cleanly.
+        let short_prompt = "geheimes Wort";
+        assert!(short_prompt.chars().count() < ECHO_WINDOW_CHARS);
+        assert!(safe_message(
+            &serde_json::json!({"error": "Input contained geheimes Wort"}),
+            "",
+            &[short_prompt]
+        )
+        .is_none());
+        assert_eq!(
+            safe_message(
+                &serde_json::json!({"error": "Unrelated provider error"}),
+                "",
+                &[short_prompt]
+            )
+            .as_deref(),
+            Some("Unrelated provider error")
+        );
+
+        // Non-echoing large transcript completes quickly and preserves safe error text.
+        let large_transcript =
+            "Participant discussed quarterly roadmap milestones and scheduling. ".repeat(4000);
+        let kept = safe_message(
+            &serde_json::json!({"error": {"message": "Model not available in region"}}),
+            "",
+            &[large_transcript.as_str()],
+        );
+        assert_eq!(kept.as_deref(), Some("Model not available in region"));
     }
 }
