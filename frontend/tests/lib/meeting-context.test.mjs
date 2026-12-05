@@ -80,3 +80,35 @@ test('legacy contexts for missing and trashed meetings are cleared without retry
   assert.equal(legacy.size, 0);
   assert.deepEqual(migrated, ['missing', 'trashed', 'active']);
 });
+
+test('a failed setMeetingContext cleans up writes and never poisons subsequent reads or flushes', async () => {
+  const pendingWrite = deferred();
+  let failWrite = true;
+  let persisted = 'Persisted context';
+  const context = contextModule(async (command, args) => {
+    if (command === 'get_meeting_context') return persisted;
+    if (command === 'set_meeting_context') {
+      if (failWrite) {
+        await pendingWrite.promise;
+        throw new Error('Transient SQLite busy');
+      }
+      persisted = args.context;
+    }
+  });
+
+  const failed = context.setMeetingContext('synthetic', 'Unsaved draft');
+  // Concurrent read while the write is still in flight should still recover if the write rejects.
+  const concurrentRead = context.getMeetingContext('synthetic');
+  pendingWrite.resolve();
+  await assert.rejects(failed, /Transient SQLite busy/);
+  assert.equal(await concurrentRead, 'Persisted context');
+
+  // Subsequent reads and flushes must not see a permanently poisoned rejected promise.
+  assert.equal(await context.getMeetingContext('synthetic'), 'Persisted context');
+  await context.flushMeetingContexts();
+
+  // Subsequent writes continue to work cleanly.
+  failWrite = false;
+  await context.setMeetingContext('synthetic', 'Updated context');
+  assert.equal(await context.getMeetingContext('synthetic'), 'Updated context');
+});

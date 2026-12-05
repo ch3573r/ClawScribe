@@ -356,7 +356,7 @@ pub(super) async fn load_ledger<R: Runtime>(
 async fn get_token_and_context(
     state: &MicrosoftAuthState,
     required_scope: &str,
-) -> Result<(String, String, String), String> {
+) -> Result<(String, String, String, u64), String> {
     get_token_and_context_with(
         state,
         required_scope,
@@ -378,7 +378,7 @@ async fn get_token_and_context_with<F, Fut>(
     required_scope: &str,
     refresh: F,
     persist: impl FnOnce(&token_store::StoredToken) -> Result<(), token_store::TokenStoreError>,
-) -> Result<(String, String, String), String>
+) -> Result<(String, String, String, u64), String>
 where
     F: FnOnce(reqwest::Client, auth::MicrosoftAuthConfig, token_store::StoredToken, bool) -> Fut,
     Fut: std::future::Future<Output = Result<token_store::StoredToken, String>>,
@@ -420,7 +420,12 @@ where
 
     super::permissions::require_scope(&stored, required_scope)?;
 
-    Ok((stored.access_token, stored.tenant_id, stored.user_id))
+    Ok((
+        stored.access_token,
+        stored.tenant_id,
+        stored.user_id,
+        generation,
+    ))
 }
 
 #[tauri::command]
@@ -433,7 +438,8 @@ pub async fn export_to_onenote<R: Runtime>(
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
     super::ledger::require_remote_ids(&[&section_id])?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Notes.Create").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Notes.Create").await?;
 
     let notes: crate::summary::codex_provider::MeetingNotesOutput =
         serde_json::from_str(&summary_json).map_err(|e| format!("Failed to parse summary: {e}"))?;
@@ -465,7 +471,7 @@ pub async fn export_to_onenote<R: Runtime>(
 
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     Ok(report.into())
@@ -482,7 +488,8 @@ pub async fn export_to_planner<R: Runtime>(
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Tasks.ReadWrite").await?;
 
     let notes: crate::summary::codex_provider::MeetingNotesOutput =
         serde_json::from_str(&summary_json).map_err(|e| format!("Failed to parse summary: {e}"))?;
@@ -516,7 +523,7 @@ pub async fn export_to_planner<R: Runtime>(
 
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     Ok(report.into())
@@ -544,7 +551,8 @@ pub async fn export_meeting_markdown_to_onenote<R: Runtime>(
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
     super::ledger::require_remote_ids(&[&section_id])?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Notes.Create").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Notes.Create").await?;
 
     let mut meeting_export = crate::exports::markdown_notes::meeting_export_for_onenote(
         &meeting_id,
@@ -577,7 +585,7 @@ pub async fn export_meeting_markdown_to_onenote<R: Runtime>(
 
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     Ok(report.into())
@@ -625,7 +633,7 @@ pub async fn export_meeting_to_onenote_section<R: Runtime>(
     } else {
         "Notes.Create"
     };
-    let (token, tenant_id, user_id) = get_token_and_context(&state, scope).await?;
+    let (token, tenant_id, user_id, generation) = get_token_and_context(&state, scope).await?;
     let _export_guard = export_guard()?;
     let metadata = onenote_export_header(&app, &meeting_id, options.as_ref()).await?;
     let mut ledger = load_ledger(&app, &meeting_id).await?;
@@ -656,7 +664,7 @@ pub async fn export_meeting_to_onenote_section<R: Runtime>(
     )
     .await?;
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
-        state.inner.write().await.connection_state = MicrosoftConnectionState::Expired;
+        state.inner.write().await.mark_expired(generation);
     }
     Ok(report.into())
 }
@@ -839,7 +847,7 @@ pub async fn list_export_recovery_candidates<R: Runtime>(
     entry_key: String,
 ) -> Result<super::resolution::ExportCandidates, String> {
     let scope = super::resolution::scope_for(&entry_key)?;
-    let (token, tenant, user) = get_token_and_context(&state, scope).await?;
+    let (token, tenant, user, _) = get_token_and_context(&state, scope).await?;
     let account = ExportContext {
         tenant_id: &tenant,
         user_id: &user,
@@ -877,7 +885,7 @@ pub async fn reconcile_meeting_export<R: Runtime>(
         .await;
     }
     let scope = super::resolution::scope_for(&entry_key)?;
-    let (token, tenant, user) = get_token_and_context(&state, scope).await?;
+    let (token, tenant, user, _) = get_token_and_context(&state, scope).await?;
     let account = ExportContext {
         tenant_id: &tenant,
         user_id: &user,
@@ -909,7 +917,8 @@ pub async fn export_meeting_markdown_to_planner<R: Runtime>(
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Tasks.ReadWrite").await?;
 
     let meeting_export = crate::exports::markdown_notes::meeting_export_for_planner(
         &meeting_id,
@@ -948,7 +957,7 @@ pub async fn export_meeting_markdown_to_planner<R: Runtime>(
 
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     Ok(report.into())
@@ -1302,7 +1311,8 @@ pub async fn export_selected_planner_tasks<R: Runtime>(
     .await?;
     let history = SelectedTaskHistory::new(reviewed.as_deref(), preview_candidates)?;
     let by_bucket = planner_action_items(tasks, &history)?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Tasks.ReadWrite").await?;
 
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
@@ -1381,7 +1391,7 @@ pub async fn export_selected_planner_tasks<R: Runtime>(
     }
     if expired {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     let overall = if merged_items.is_empty() {
@@ -1443,7 +1453,8 @@ pub async fn export_selected_todo_tasks<R: Runtime>(
     .await?;
     let history = SelectedTaskHistory::new(reviewed.as_deref(), preview_candidates)?;
     let action_items = todo_action_items(tasks, &history)?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, tenant_id, user_id, generation) =
+        get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     let ctx = ExportContext {
@@ -1479,7 +1490,7 @@ pub async fn export_selected_todo_tasks<R: Runtime>(
 
     if report.connection_state == Some(MicrosoftConnectionState::Expired) {
         let mut inner = state.inner.write().await;
-        inner.connection_state = MicrosoftConnectionState::Expired;
+        inner.mark_expired(generation);
     }
 
     Ok(report.into())
@@ -1491,7 +1502,7 @@ pub async fn export_selected_todo_tasks<R: Runtime>(
 pub async fn list_onenote_notebooks(
     state: tauri::State<'_, MicrosoftAuthState>,
 ) -> Result<Vec<discovery::NotebookInfo>, String> {
-    let (token, _, _) = get_token_and_context(&state, "Notes.Read").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Notes.Read").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     discovery::list_notebooks(&client, &token).await
@@ -1505,7 +1516,7 @@ pub async fn list_calendar_events(
     end_iso: String,
     require_complete: Option<bool>,
 ) -> Result<Vec<calendar::CalendarEvent>, String> {
-    let (token, authority, user_id) = get_token_and_context(&state, "Calendars.Read").await?;
+    let (token, authority, user_id, _) = get_token_and_context(&state, "Calendars.Read").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     calendar::list_calendar_events(
@@ -1527,7 +1538,7 @@ pub async fn list_calendar_events(
 pub async fn current_or_next_meeting(
     state: tauri::State<'_, MicrosoftAuthState>,
 ) -> Result<Option<calendar::CalendarEvent>, String> {
-    let (token, authority, user_id) = get_token_and_context(&state, "Calendars.Read").await?;
+    let (token, authority, user_id, _) = get_token_and_context(&state, "Calendars.Read").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     calendar::current_or_next_meeting(
@@ -1567,7 +1578,7 @@ pub async fn create_onenote_notebook(
     state: tauri::State<'_, MicrosoftAuthState>,
     display_name: String,
 ) -> Result<discovery::NotebookInfo, String> {
-    let (token, _, _) = get_token_and_context(&state, "Notes.Create").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Notes.Create").await?;
     let name = sanitize_onenote_notebook_name(&display_name);
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
@@ -1581,7 +1592,7 @@ pub async fn create_planner_bucket(
     plan_id: String,
     name: String,
 ) -> Result<discovery::BucketInfo, String> {
-    let (token, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let name = if name.is_empty() {
         "Action items".to_string()
@@ -1610,7 +1621,7 @@ pub async fn create_todo_list(
     state: tauri::State<'_, MicrosoftAuthState>,
     display_name: String,
 ) -> Result<discovery::ToDoListInfo, String> {
-    let (token, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let name = sanitize_todo_list_name(&display_name);
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
@@ -1623,7 +1634,7 @@ pub async fn create_todo_list(
 pub async fn list_onedrive_destinations(
     state: tauri::State<'_, MicrosoftAuthState>,
 ) -> Result<Vec<files::DriveDestination>, String> {
-    let (token, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     Ok(vec![
@@ -1636,7 +1647,7 @@ pub async fn resolve_onedrive_destination_url(
     state: tauri::State<'_, MicrosoftAuthState>,
     sharing_url: String,
 ) -> Result<files::DriveDestination, String> {
-    let (token, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     files::resolve_sharing_url(&client, &token, &sharing_url).await
@@ -1648,7 +1659,7 @@ pub async fn create_onedrive_destination_folder(
     parent: files::DriveDestination,
     folder_name: String,
 ) -> Result<files::DriveDestination, String> {
-    let (token, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     files::create_folder(&client, &token, &parent, &folder_name).await
@@ -1663,7 +1674,7 @@ pub async fn export_meeting_to_onedrive_files<R: Runtime>(
     timestamps: Option<bool>,
 ) -> Result<files::OneDriveExportResponse, String> {
     let _guard = export_guard()?;
-    let (token, tenant_id, user_id) = get_token_and_context(&state, "Files.ReadWrite").await?;
+    let (token, tenant_id, user_id, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let app_state = app.state::<crate::state::AppState>();
     let header = super::metadata::Header::load(
         app_state.db_manager.pool(),
@@ -1693,7 +1704,7 @@ pub async fn export_meeting_to_onedrive_files<R: Runtime>(
 pub async fn list_planner_plans(
     state: tauri::State<'_, MicrosoftAuthState>,
 ) -> Result<Vec<discovery::PlanInfo>, String> {
-    let (token, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     discovery::list_plans(&client, &token).await
@@ -1704,7 +1715,7 @@ pub async fn list_planner_buckets(
     state: tauri::State<'_, MicrosoftAuthState>,
     plan_id: String,
 ) -> Result<Vec<discovery::BucketInfo>, String> {
-    let (token, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     discovery::list_buckets(&client, &token, &plan_id).await
@@ -1714,7 +1725,7 @@ pub async fn list_planner_buckets(
 pub async fn list_todo_lists(
     state: tauri::State<'_, MicrosoftAuthState>,
 ) -> Result<Vec<discovery::ToDoListInfo>, String> {
-    let (token, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
+    let (token, _, _, _) = get_token_and_context(&state, "Tasks.ReadWrite").await?;
     let transport = ReqwestGraphTransport::new();
     let client = GraphClient::new(transport, TokioSleeper, RetryPolicy::default());
     discovery::list_todo_lists(&client, &token).await
@@ -2021,7 +2032,8 @@ mod export_history_tests {
                     (
                         "test-refreshed-access".into(),
                         "organizations".into(),
-                        "test-user".into()
+                        "test-user".into(),
+                        1,
                     )
                 );
             } else {

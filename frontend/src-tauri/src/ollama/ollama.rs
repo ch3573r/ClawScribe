@@ -4,11 +4,34 @@ use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use tauri::{command, AppHandle, Emitter, Runtime};
 use tokio::time::{sleep, timeout, Duration};
 
+const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434";
+
 static DOWNLOADING_MODELS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+
+static OLLAMA_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .build()
+        .expect("Ollama HTTP client configuration")
+});
+
+static OLLAMA_PULL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Ollama pull HTTP client configuration")
+});
+
+pub(crate) fn normalize_endpoint(endpoint: Option<&str>) -> String {
+    endpoint
+        .map(|url| url.trim().trim_end_matches('/'))
+        .filter(|url| !url.is_empty())
+        .unwrap_or(DEFAULT_OLLAMA_ENDPOINT)
+        .to_owned()
+}
 
 struct ModelDownload<'a>(&'a str);
 
@@ -82,8 +105,8 @@ struct OllamaApiModel {
 
 // Helper function to check if endpoint is localhost
 fn is_localhost_endpoint(endpoint: Option<&str>) -> bool {
-    match endpoint {
-        None | Some("") => true,
+    match endpoint.map(str::trim).filter(|url| !url.is_empty()) {
+        None => true,
         Some(endpoint) => url::Url::parse(endpoint)
             .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
     }
@@ -91,6 +114,7 @@ fn is_localhost_endpoint(endpoint: Option<&str>) -> bool {
 
 // Helper function to validate endpoint URL format
 fn validate_endpoint_url(url: &str) -> Result<(), OllamaError> {
+    let url = url.trim();
     if url.is_empty() {
         return Ok(()); // Empty is valid (uses default)
     }
@@ -181,11 +205,10 @@ async fn get_models_via_http_with_retry(
 }
 
 async fn get_models_via_http_async(endpoint: Option<&str>) -> Result<Vec<OllamaModel>, String> {
-    let client = Client::new();
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let url = format!("{}/api/tags", base_url);
+    let base_url = normalize_endpoint(endpoint);
+    let url = format!("{base_url}/api/tags");
 
-    let response = client
+    let response = OLLAMA_CLIENT
         .get(&url)
         .timeout(Duration::from_secs(3)) // Per-request timeout
         .send()
@@ -298,13 +321,13 @@ async fn pull_model(
     endpoint: Option<&str>,
     emit: impl Fn(&str, serde_json::Value),
 ) -> Result<(), String> {
-    let base_url = endpoint
-        .filter(|url| !url.is_empty())
-        .unwrap_or("http://localhost:11434");
-    validate_endpoint_url(base_url).map_err(|error| error.to_string())?;
+    // Validate what the user entered: normalising first would turn "///" into
+    // the default endpoint or an empty base URL.
+    validate_endpoint_url(endpoint.unwrap_or_default()).map_err(|error| error.to_string())?;
+    let base_url = normalize_endpoint(endpoint);
     let _download = ModelDownload::acquire(model_name)?;
 
-    let result = download_model(model_name, base_url, |progress| {
+    let result = download_model(model_name, &base_url, |progress| {
         emit(
             "ollama-model-download-progress",
             serde_json::json!({ "modelName": model_name, "progress": progress }),
@@ -365,10 +388,6 @@ async fn download_model(
     base_url: &str,
     report_progress: impl Fn(u8),
 ) -> Result<(), String> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Could not initialize the Ollama HTTP client.")?;
     let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
 
     let payload = serde_json::json!({
@@ -376,7 +395,7 @@ async fn download_model(
         "stream": true
     });
 
-    let response = client
+    let response = OLLAMA_PULL_CLIENT
         .post(&url)
         .json(&payload)
         .timeout(Duration::from_secs(600)) // 10 minutes timeout for pulling
@@ -404,59 +423,69 @@ async fn download_model(
         });
     }
 
-    // Process streaming response (NDJSON format)
+    // Process the streaming response (NDJSON). Lines are split on raw bytes so
+    // a multi-byte character spanning two chunks is never decoded in halves.
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut last_progress = 0u8;
 
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| format!("Failed to read stream: {}", error.without_url()))?;
+    loop {
+        let chunk = stream
+            .next()
+            .await
+            .transpose()
+            .map_err(|error| format!("Failed to read stream: {}", error.without_url()))?;
+        let finished = chunk.is_none();
+        match chunk {
+            Some(chunk) => buffer.extend_from_slice(&chunk),
+            // The last event may arrive without a trailing newline.
+            None => buffer.push(b'\n'),
+        }
 
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        // Process complete lines
-        while let Some(newline_pos) = buffer.find('\n') {
-            let line = buffer[..newline_pos].trim().to_string();
-            buffer = buffer[newline_pos + 1..].to_string();
-
-            if line.is_empty() {
-                continue;
-            }
-
-            // Parse JSON line
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                // Extract progress if available
-                if let (Some(completed), Some(total)) = (
-                    json.get("completed").and_then(|v| v.as_u64()),
-                    json.get("total").and_then(|v| v.as_u64()),
-                ) {
-                    if total > 0 {
-                        let progress =
-                            (u128::from(completed.min(total)) * 100 / u128::from(total)) as u8;
-                        // Ollama reports per-layer progress, which can restart at zero.
-                        if progress > last_progress {
-                            log::info!(
-                                "Ollama download progress for {}: {}%",
-                                model_name,
-                                progress
-                            );
-
-                            report_progress(progress);
-                            last_progress = progress;
-                        }
-                    }
-                }
-
-                // Check for error status
-                if let Some(error) = json.get("error").and_then(|v| v.as_str()) {
-                    return Err(format!("Ollama error: {error}"));
-                }
+        let mut consumed = 0;
+        while let Some(offset) = buffer[consumed..].iter().position(|byte| *byte == b'\n') {
+            let progress = parse_pull_line(&buffer[consumed..consumed + offset])?;
+            consumed += offset + 1;
+            // Ollama reports per-layer progress, which can restart at zero.
+            if let Some(progress) = progress.filter(|progress| *progress > last_progress) {
+                log::info!("Ollama download progress for {}: {}%", model_name, progress);
+                report_progress(progress);
+                last_progress = progress;
             }
         }
-    }
+        buffer.drain(..consumed);
 
-    Ok(())
+        if finished {
+            return Ok(());
+        }
+        if buffer.len() > MAX_LINE_BYTES {
+            return Err("Ollama sent an oversized progress line.".to_owned());
+        }
+    }
+}
+
+/// One NDJSON pull event: `Err` for a reported failure, otherwise the layer
+/// progress in percent when the event carries one. Unparseable lines are skipped.
+fn parse_pull_line(line: &[u8]) -> Result<Option<u8>, String> {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return Ok(None);
+    };
+    if let Some(error) = json.get("error").and_then(|v| v.as_str()) {
+        return Err(format!("Ollama error: {error}"));
+    }
+    let (Some(completed), Some(total)) = (
+        json.get("completed").and_then(|v| v.as_u64()),
+        json.get("total").and_then(|v| v.as_u64()),
+    ) else {
+        return Ok(None);
+    };
+    if total == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        (u128::from(completed.min(total)) * 100 / u128::from(total)) as u8,
+    ))
 }
 
 #[cfg(test)]
@@ -490,13 +519,17 @@ mod tests {
     }
 
     async fn serve_pull_response(response: String) -> (String, tokio::task::JoinHandle<()>) {
+        serve_pull_bytes(response.into_bytes()).await
+    }
+
+    async fn serve_pull_bytes(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             socket.read(&mut request).await.unwrap();
-            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&response).await.unwrap();
         });
         (endpoint, server)
     }
@@ -610,5 +643,66 @@ mod tests {
         .unwrap();
         server.await.unwrap();
         assert_eq!(progress.into_inner(), [60, 75, 100]);
+    }
+
+    #[tokio::test]
+    async fn pull_reports_a_final_error_line_without_trailing_newline() {
+        let body = "{\"completed\":50,\"total\":100}\n{\"error\":\"pull failed: disk full\"}";
+        let (endpoint, server) = serve_pull_response(http_response("200 OK", body)).await;
+        let events = RefCell::new(Vec::new());
+        let error = pull_model("test-eof-error", Some(&endpoint), |event, _| {
+            events.borrow_mut().push(event.to_owned());
+        })
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(error, "Ollama error: pull failed: disk full");
+        assert!(!events
+            .into_inner()
+            .iter()
+            .any(|event| event == "ollama-model-download-complete"));
+    }
+
+    #[tokio::test]
+    async fn pull_keeps_multibyte_text_split_across_chunks() {
+        let line = "{\"error\":\"Datenträger voll\"}\n".as_bytes();
+        let split = line.iter().position(|byte| *byte >= 0x80).unwrap() + 1;
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in [&line[..split], &line[split..]] {
+            response.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            response.extend_from_slice(part);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        let (endpoint, server) = serve_pull_bytes(response).await;
+        let error = pull_model("test-split-utf8", Some(&endpoint), |_, _| {})
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(error, "Ollama error: Datenträger voll");
+    }
+
+    #[test]
+    fn endpoints_are_normalized_before_use() {
+        assert_eq!(normalize_endpoint(None), DEFAULT_OLLAMA_ENDPOINT);
+        assert_eq!(normalize_endpoint(Some("  ")), DEFAULT_OLLAMA_ENDPOINT);
+        assert_eq!(
+            normalize_endpoint(Some(" http://gateway.local:11434// ")),
+            "http://gateway.local:11434"
+        );
+        assert_eq!(normalize_endpoint(Some(" /// ")), DEFAULT_OLLAMA_ENDPOINT);
+    }
+
+    #[tokio::test]
+    async fn pull_rejects_an_endpoint_without_a_scheme_before_any_request() {
+        for endpoint in ["///", "gateway.local:11434"] {
+            let error = pull_model("fixture-model", Some(endpoint), |_, _| {
+                panic!("no download event for a rejected endpoint")
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("http://"), "unexpected error: {error}");
+        }
     }
 }

@@ -337,15 +337,48 @@ pub async fn row_ids_page(
     }
     Ok(sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id=? AND (? IS NULL OR (timestamp,id)>(SELECT timestamp,id FROM transcripts WHERE id=?)) ORDER BY timestamp,id LIMIT 32").bind(&job.meeting_id).bind(after).bind(after).fetch_all(pool).await?)
 }
+async fn body_window_with_priority(
+    pool: &SqlitePool,
+    selected: &SelectedRow,
+    start: usize,
+    background: bool,
+) -> Result<(String, usize), KnowledgeError> {
+    read_snapshot(
+        pool,
+        selected.clone(),
+        background,
+        move |handle, row, context| {
+            let blob = body_blob(handle, row)?;
+            let (_, text) = blob.window(start, READ_BYTES, false, context)?;
+            Ok((text, blob.len))
+        },
+    )
+    .await
+}
+
 pub async fn body_window(
     pool: &SqlitePool,
     selected: &SelectedRow,
     start: usize,
 ) -> Result<(String, usize), KnowledgeError> {
-    read_snapshot(pool, selected.clone(), true, move |handle, row, context| {
+    body_window_with_priority(pool, selected, start, true).await
+}
+
+pub async fn body_window_foreground(
+    pool: &SqlitePool,
+    selected: &SelectedRow,
+    start: usize,
+) -> Result<(String, usize), KnowledgeError> {
+    body_window_with_priority(pool, selected, start, false).await
+}
+
+pub async fn body_len_foreground(
+    pool: &SqlitePool,
+    selected: &SelectedRow,
+) -> Result<usize, KnowledgeError> {
+    read_snapshot(pool, selected.clone(), false, move |handle, row, _| {
         let blob = body_blob(handle, row)?;
-        let (_, text) = blob.window(start, READ_BYTES, false, context)?;
-        Ok((text, blob.len))
+        Ok(blob.len)
     })
     .await
 }

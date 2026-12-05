@@ -114,6 +114,73 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     #[tokio::test]
+    async fn process_turn_maps_failed_context_window_exceeded_to_model_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("failed-turn-server.cjs");
+        fs::write(
+            &script,
+            r#"
+const readline = require('readline');
+const send = m => process.stdout.write(JSON.stringify(m) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') send({ id: m.id, result: {} });
+  if (m.method === 'config/read') send({ id: m.id, result: { config: {} } });
+  if (m.method === 'thread/start') send({ id: m.id, result: { thread: { id: 'thread-1' } } });
+  if (m.method === 'turn/start') {
+    send({ id: m.id, result: { turn: { id: 'turn-1' } } });
+    send({ method: 'item/agentMessage/delta', params: { delta: '{"partial":true' } });
+    send({
+      method: 'turn/completed',
+      params: {
+        turn: {
+          status: 'failed',
+          error: { codexErrorInfo: 'contextWindowExceeded' }
+        }
+      }
+    });
+  }
+});
+"#,
+        )
+        .unwrap();
+        let provider = CodexAppServerProvider::new(
+            CodexProviderConfig {
+                codex_home_path: Some(
+                    temp.path()
+                        .join("isolated-profile")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            script.clone(),
+        )
+        .unwrap();
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .expect("Node is required for protocol tests");
+        let mut command = TokioCommand::new(node);
+        command.arg(&script);
+        let mut session = AppServerSession::start_command(&provider, command, Some(temp.path()))
+            .await
+            .unwrap();
+        let err = session
+            .process_turn(
+                "test-model",
+                "synthetic transcript",
+                None,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+        session.cleanup().await;
+        assert_eq!(err, super::super::context_budget::MODEL_LIMIT);
+    }
+
+    #[tokio::test]
     async fn saved_text_cancellation_and_caller_drop_reap_only_the_owned_exchange() {
         for scenario in ["initialize", "account/read", "turn/start", "trickle"] {
             for drop_caller in [false, true] {
@@ -2580,7 +2647,8 @@ struct AppServerSession {
     cwd: PathBuf,
     _scratch: Option<tempfile::TempDir>,
     codex_home: Option<PathBuf>,
-    require_completed_status: bool,
+    /// Saved answers are bounded in total; summary turns keep only the per-line cap.
+    limit_received_bytes: bool,
     received_bytes: usize,
 }
 
@@ -2592,7 +2660,7 @@ impl AppServerSession {
         prompt: &str,
         token: &tokio_util::sync::CancellationToken,
     ) -> Result<String, String> {
-        self.require_completed_status = true;
+        self.limit_received_bytes = true;
         let result = tokio::select! {
             biased;
             _=token.cancelled()=>Err("Codex answer cancelled".into()),
@@ -2698,7 +2766,7 @@ impl AppServerSession {
             cwd,
             _scratch: scratch,
             codex_home: provider.codex_home.clone(),
-            require_completed_status: false,
+            limit_received_bytes: false,
             received_bytes: 0,
         };
         Ok(session)
@@ -2925,32 +2993,31 @@ impl AppServerSession {
                     output.collect_completed_item(params);
                 }
                 if method == "turn/completed" {
-                    if self.require_completed_status {
-                        let status = params
-                            .get("turn")
-                            .and_then(|turn| turn.get("status"))
-                            .or_else(|| params.get("status"))
-                            .and_then(Value::as_str);
-                        if status != Some("completed") {
-                            let error = match params
-                                .pointer("/turn/error/codexErrorInfo")
-                                .and_then(Value::as_str)
-                            {
-                                Some("contextWindowExceeded") => super::context_budget::MODEL_LIMIT,
-                                Some(
-                                    "sessionBudgetExceeded"
-                                    | "usageLimitExceeded"
-                                    | "rateLimitExceeded",
-                                ) => "Codex plan limit reached.",
-                                Some("unauthorized") => {
-                                    codex_reauth_message(self.codex_home.as_deref())
-                                }
-                                Some("serverOverloaded") => "Codex app-server is overloaded.",
-                                Some("modelNotFound") => "The selected Codex model is unavailable.",
-                                _ => "Codex turn did not complete successfully",
-                            };
-                            return Err(error.into());
-                        }
+                    let status = params
+                        .get("turn")
+                        .and_then(|turn| turn.get("status"))
+                        .or_else(|| params.get("status"))
+                        .and_then(Value::as_str);
+                    if status != Some("completed") {
+                        let error = match params
+                            .pointer("/turn/error/codexErrorInfo")
+                            .or_else(|| params.pointer("/error/codexErrorInfo"))
+                            .and_then(Value::as_str)
+                        {
+                            Some("contextWindowExceeded") => super::context_budget::MODEL_LIMIT,
+                            Some(
+                                "sessionBudgetExceeded"
+                                | "usageLimitExceeded"
+                                | "rateLimitExceeded",
+                            ) => "Codex plan limit reached.",
+                            Some("unauthorized") => {
+                                codex_reauth_message(self.codex_home.as_deref())
+                            }
+                            Some("serverOverloaded") => "Codex app-server is overloaded.",
+                            Some("modelNotFound") => "The selected Codex model is unavailable.",
+                            _ => "Codex turn did not complete successfully",
+                        };
+                        return Err(error.into());
                     }
                     if let Some(output) = output.finish(params) {
                         return Ok(strip_json_fence(&output));
@@ -3036,7 +3103,7 @@ impl AppServerSession {
             }
             self.received_bytes = self.received_bytes.saturating_add(count);
             if count > 1024 * 1024
-                || (self.require_completed_status && self.received_bytes > 8 * 1024 * 1024)
+                || (self.limit_received_bytes && self.received_bytes > 8 * 1024 * 1024)
             {
                 return Err("Codex response exceeds the saved-answer limit".into());
             }
@@ -3937,21 +4004,32 @@ fn truncate_for_log(value: &str) -> String {
     }
 }
 
+static SECRET_PATTERNS: std::sync::LazyLock<[regex::Regex; 5]> = std::sync::LazyLock::new(|| {
+    [
+        regex::Regex::new(r"sk-[A-Za-z0-9_-]{20,}").expect("valid sk secret regex"),
+        regex::Regex::new(r"sk-proj-[A-Za-z0-9_-]{20,}").expect("valid sk-proj secret regex"),
+        regex::Regex::new(r"sk-ant-[A-Za-z0-9_-]{20,}").expect("valid sk-ant secret regex"),
+        regex::Regex::new(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}").expect("valid Bearer secret regex"),
+        regex::Regex::new(
+            r#"(?i)(access_token|refresh_token|id_token|api_key|authorization)["'\s:=]+[A-Za-z0-9._~+/=-]{12,}"#,
+        )
+        .expect("valid credential secret regex"),
+    ]
+});
+
 pub fn redact_secrets(value: &str) -> String {
-    let patterns = [
-        r"sk-[A-Za-z0-9_-]{20,}",
-        r"sk-proj-[A-Za-z0-9_-]{20,}",
-        r"sk-ant-[A-Za-z0-9_-]{20,}",
-        r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}",
-        r#"(?i)(access_token|refresh_token|id_token|api_key|authorization)["'\s:=]+[A-Za-z0-9._~+/=-]{12,}"#,
-    ];
-    let mut redacted = value.to_string();
-    for pattern in patterns {
-        if let Ok(regex) = regex::Regex::new(pattern) {
-            redacted = regex.replace_all(&redacted, "[REDACTED]").to_string();
+    let mut redacted = std::borrow::Cow::Borrowed(value);
+    for regex in SECRET_PATTERNS.iter() {
+        // Resolve the borrow of `redacted` before replacing it.
+        let replaced = match regex.replace_all(&redacted, "[REDACTED]") {
+            std::borrow::Cow::Owned(next) => Some(next),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(next) = replaced {
+            redacted = std::borrow::Cow::Owned(next);
         }
     }
-    redacted
+    redacted.into_owned()
 }
 
 fn sanitize_path_segment(value: &str) -> String {

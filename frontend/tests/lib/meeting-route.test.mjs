@@ -169,3 +169,74 @@ test('reopening a skipped recording displays its reason without starting a secon
   assert.equal(view.calls.some(call => /generate|start_recording_summary|get_model_config/.test(call.command)), false);
   view.unmount();
 });
+
+test('transcript pagination and edits preserve an edited meeting title in SidebarContext and meetingDetails', async t => {
+  const harness = createHookHarness();
+  t.after(harness.unmount);
+  let meetingId = 'first';
+  let metadata = null;
+  let transcripts = [{ id: 'seg-1', text: 'Initial segment.' }];
+  let currentMeeting = null;
+  let setCurrentMeetingCalls = 0;
+  const jsx = (type, props) => ({ type, props });
+  const sidebar = {
+    get currentMeeting() { return currentMeeting; },
+    setCurrentMeeting(next) {
+      setCurrentMeetingCalls++;
+      currentMeeting = typeof next === 'function' ? next(currentMeeting) : next;
+    },
+    refetchMeetings() {},
+  };
+  const { default: MeetingDetails } = loadTsModule(fileURLToPath(new URL('../../src/app/meeting-details/page.tsx', import.meta.url)), {
+    react: { ...harness.react, Suspense: 'Suspense' },
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    './page-content': { default: 'PageContent', __esModule: true },
+    '@/components/ui/button': { Button: 'button' },
+    '@/components/Sidebar/SidebarProvider': { useSidebar: () => sidebar },
+    'next/navigation': { useRouter: () => ({ push() {} }), useSearchParams: () => ({ get: key => key === 'id' ? meetingId : null }) },
+    '@/hooks/usePaginatedTranscripts': { usePaginatedTranscripts: () => ({ metadata, transcripts }) },
+    '@tauri-apps/api/event': { listen: async () => () => {} },
+    // The summary read stays pending; this test is about the title only.
+    '@tauri-apps/api/core': { invoke: command => command === 'api_get_summary' ? new Promise(() => {}) : Promise.resolve(null) },
+  });
+  const findContent = node => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (Array.isArray(node)) return node.map(findContent).find(Boolean);
+    if (node.type === 'PageContent') return node.props;
+    return findContent(node.props?.children);
+  };
+  const render = () => harness.render(() => MeetingDetails().props.children.type());
+
+  render();
+  metadata = { id: 'first', title: 'Original title', created_at: '2026-01-01', updated_at: '2026-01-01' };
+  render();
+  await flush();
+  assert.deepEqual({ ...currentMeeting }, { id: 'first', title: 'Original title' });
+  assert.equal(findContent(render()).meeting.title, 'Original title');
+
+  // Simulate the user editing the meeting title via useMeetingData -> SidebarContext.
+  const callsBeforeEdit = setCurrentMeetingCalls;
+  currentMeeting = { id: 'first', title: 'Edited title' };
+  render();
+
+  // Transcript pagination / edits produce a new transcripts array while metadata.title stays stale.
+  transcripts = [...transcripts, { id: 'seg-2', text: 'Loaded more segments.' }];
+  render();
+  await flush();
+  assert.equal(setCurrentMeetingCalls, callsBeforeEdit, 'transcript updates must not re-invoke setCurrentMeeting');
+  assert.equal(currentMeeting.title, 'Edited title');
+  assert.equal(findContent(render()).meeting.title, 'Edited title');
+  assert.equal(findContent(render()).meeting.transcripts.length, 2);
+
+  // Switching to another meeting takes its title from the loaded metadata, also
+  // when navigation set a different one (a search hit or a source passage title).
+  meetingId = 'second';
+  metadata = null;
+  currentMeeting = { id: 'second', title: 'Title from a search hit' };
+  render();
+  metadata = { id: 'second', title: 'Second meeting', created_at: '2026-01-02', updated_at: '2026-01-02' };
+  render();
+  await flush();
+  assert.deepEqual({ ...currentMeeting }, { id: 'second', title: 'Second meeting' });
+  assert.equal(findContent(render()).meeting.title, 'Second meeting');
+});

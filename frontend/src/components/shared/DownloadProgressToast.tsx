@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { X, Check, ArrowBigDownDash } from 'lucide-react';
@@ -119,34 +119,15 @@ function DownloadToastContent({ download }: { download: DownloadProgress }) {
 // Hook to manage download progress toasts
 export function useDownloadProgressToast() {
   const [downloads, setDownloads] = useState<Map<string, DownloadProgress>>(new Map());
+  const downloadsRef = useRef<Map<string, DownloadProgress>>(new Map());
+  const cleanupTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const updateDownload = useCallback((modelName: string, data: Partial<DownloadProgress>) => {
-    setDownloads((prev) => {
-      const updated = new Map(prev);
-      const existing = updated.get(modelName) || {
-        modelName,
-        displayName: modelName,
-        progress: 0,
-        downloadedMb: 0,
-        totalMb: 0,
-        speedMbps: 0,
-        status: 'downloading' as const,
-      };
-
-      updated.set(modelName, { ...existing, ...data });
-      return updated;
-    });
-  }, []);
-
-  const cleanupDownload = useCallback((modelName: string, delay: number = 4000) => {
-    // Remove download from map after delay (allows toast to show and auto-dismiss)
-    setTimeout(() => {
-      setDownloads((prev) => {
-        const updated = new Map(prev);
-        updated.delete(modelName);
-        return updated;
-      });
-    }, delay);
+  const clearCleanupTimer = useCallback((modelName: string) => {
+    const existingTimer = cleanupTimersRef.current.get(modelName);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      cleanupTimersRef.current.delete(modelName);
+    }
   }, []);
 
   const showDownloadToast = useCallback((download: DownloadProgress) => {
@@ -172,13 +153,64 @@ export function useDownloadProgressToast() {
     );
   }, []);
 
+  const updateDownload = useCallback((modelName: string, data: Partial<DownloadProgress>) => {
+    clearCleanupTimer(modelName);
+    const existing = downloadsRef.current.get(modelName) || {
+      modelName,
+      displayName: modelName,
+      progress: 0,
+      downloadedMb: 0,
+      totalMb: 0,
+      speedMbps: 0,
+      status: 'downloading' as const,
+    };
+
+    const nextDownload: DownloadProgress = { ...existing, ...data };
+    const updated = new Map(downloadsRef.current);
+    updated.set(modelName, nextDownload);
+    downloadsRef.current = updated;
+    setDownloads(updated);
+    showDownloadToast(nextDownload);
+  }, [clearCleanupTimer, showDownloadToast]);
+
+  const cleanupDownload = useCallback((modelName: string, delay: number = 4000) => {
+    clearCleanupTimer(modelName);
+    // Remove download from map after delay (allows toast to show and auto-dismiss)
+    const timer = setTimeout(() => {
+      cleanupTimersRef.current.delete(modelName);
+      if (!downloadsRef.current.has(modelName)) return;
+      const updated = new Map(downloadsRef.current);
+      updated.delete(modelName);
+      downloadsRef.current = updated;
+      setDownloads(updated);
+    }, delay);
+    cleanupTimersRef.current.set(modelName, timer);
+  }, [clearCleanupTimer]);
+
+  // Clear all pending cleanup timers on unmount
   useEffect(() => {
-    downloads.forEach(showDownloadToast);
-  }, [downloads, showDownloadToast]);
+    const timers = cleanupTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   // Listen to Parakeet download events
   useEffect(() => {
-    const unlistenProgress = listen<{
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    const register = (subscription: Promise<() => void>) => {
+      void subscription.then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisteners.push(fn);
+        }
+      }).catch(() => {});
+    };
+
+    register(listen<{
       modelName: string;
       progress: number;
       downloaded_mb?: number;
@@ -186,6 +218,7 @@ export function useDownloadProgressToast() {
       speed_mbps?: number;
       status?: string;
     }>('parakeet-model-download-progress', (event) => {
+      if (disposed) return;
       const { modelName, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
 
       const downloadData: DownloadProgress = {
@@ -208,12 +241,12 @@ export function useDownloadProgressToast() {
       if (downloadData.status === 'cancelled') {
         cleanupDownload(modelName, 6000); // 5s toast + 1s buffer
       }
-      // Removed direct showDownloadToast call here, handled by effect
-    });
+    }));
 
-    const unlistenComplete = listen<{ modelName: string }>(
+    register(listen<{ modelName: string }>(
       'parakeet-model-download-complete',
       (event) => {
+        if (disposed) return;
         const { modelName } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
@@ -228,11 +261,12 @@ export function useDownloadProgressToast() {
         // Clean up after 4 seconds (completion toast duration is 3s + 1s buffer)
         cleanupDownload(modelName, 4000);
       }
-    );
+    ));
 
-    const unlistenError = listen<{ modelName: string; error: string }>(
+    register(listen<{ modelName: string; error: string }>(
       'parakeet-model-download-error',
       (event) => {
+        if (disposed) return;
         const { modelName, error } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
@@ -248,18 +282,19 @@ export function useDownloadProgressToast() {
         // Clean up after 11 seconds (error toast duration is 10s + 1s buffer)
         cleanupDownload(modelName, 11000);
       }
-    );
+    ));
 
     return () => {
-      unlistenProgress.then((fn) => fn());
-      unlistenComplete.then((fn) => fn());
-      unlistenError.then((fn) => fn());
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
     };
   }, [updateDownload, cleanupDownload]);
 
   // Listen to Built-in AI summary model download events
   useEffect(() => {
-    const unlisten = listen<{
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    void listen<{
       model: string;
       progress: number;
       downloaded_mb?: number;
@@ -268,6 +303,7 @@ export function useDownloadProgressToast() {
       status: string;
       error?: string;
     }>('builtin-ai-download-progress', (event) => {
+      if (disposed) return;
       const { model, progress, downloaded_mb, total_mb, speed_mbps, status, error } = event.payload;
 
       const downloadData: DownloadProgress = {
@@ -298,10 +334,17 @@ export function useDownloadProgressToast() {
       } else if (downloadData.status === 'cancelled') {
         cleanupDownload(model, 6000);  // 5s toast + 1s buffer
       }
-    });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    }).catch(() => {});
 
     return () => {
-      unlisten.then((fn) => fn());
+      disposed = true;
+      unlistenFn?.();
     };
   }, [updateDownload, cleanupDownload]);
 

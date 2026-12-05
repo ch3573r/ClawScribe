@@ -128,6 +128,19 @@ impl MicrosoftAuthInner {
         Ok(())
     }
 
+    /// Mark the active session expired only if it is still connected on the
+    /// same auth generation, so stale in-flight exports cannot clobber a newer
+    /// sign-in or sign-out.
+    pub fn mark_expired(&mut self, generation: u64) -> bool {
+        if self.generation != generation
+            || self.connection_state != MicrosoftConnectionState::Connected
+        {
+            return false;
+        }
+        self.connection_state = MicrosoftConnectionState::Expired;
+        true
+    }
+
     /// Completing or cancelling consent must preserve an already connected session.
     pub fn finish_sign_in_failure(&mut self, generation: u64) -> bool {
         if self.generation != generation {
@@ -323,5 +336,42 @@ mod tests {
         let mut state = MicrosoftConnectionState::NotConnected;
         assert!(begin_sign_in(&mut state).is_ok());
         assert!(begin_sign_in(&mut state).is_err());
+    }
+
+    #[test]
+    fn mark_expired_only_applies_to_matching_connected_generation() {
+        let mut state = MicrosoftAuthInner {
+            config: MicrosoftAuthConfig::default(),
+            generation: 2,
+            scope_refreshes: HashMap::new(),
+            http: reqwest::Client::new(),
+            connection_state: MicrosoftConnectionState::Connected,
+            pending_device_code: None,
+            sign_in_cancel: None,
+            user_display_name: None,
+            user_email: None,
+            user_id: None,
+            current_token: None,
+        };
+
+        // Stale generation from a prior session must not expire the current one.
+        assert!(!state.mark_expired(1));
+        assert_eq!(state.connection_state, MicrosoftConnectionState::Connected);
+
+        // Matching connected generation transitions to Expired.
+        assert!(state.mark_expired(2));
+        assert_eq!(state.connection_state, MicrosoftConnectionState::Expired);
+
+        // Already-expired or non-connected states are ignored.
+        assert!(!state.mark_expired(2));
+        state.connection_state = MicrosoftConnectionState::NotConnected;
+        assert!(!state.mark_expired(2));
+        assert_eq!(
+            state.connection_state,
+            MicrosoftConnectionState::NotConnected
+        );
+        state.connection_state = MicrosoftConnectionState::Connecting;
+        assert!(!state.mark_expired(2));
+        assert_eq!(state.connection_state, MicrosoftConnectionState::Connecting);
     }
 }

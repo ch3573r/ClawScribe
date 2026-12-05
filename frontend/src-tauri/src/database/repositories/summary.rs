@@ -782,6 +782,69 @@ mod tests {
         assert!(saved.previous_result.is_none());
         assert!(saved.result.unwrap().contains("Preserved"));
     }
+
+    #[tokio::test]
+    async fn update_meeting_summary_waits_for_concurrent_wal_writer_instead_of_busy_snapshot() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal-concurrency.sqlite");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .busy_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id, title, created_at, updated_at)
+             VALUES ('wal-m1', 'Concurrent WAL meeting', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result)
+             VALUES ('wal-m1', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{\"markdown\":\"Initial\"}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE meetings SET title = 'Updated title' WHERE id = 'wal-m1'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        let reader_writer_pool = pool.clone();
+        let update_task = tokio::spawn(async move {
+            SummaryProcessesRepository::update_meeting_summary(
+                &reader_writer_pool,
+                "wal-m1",
+                &serde_json::json!({ "markdown": "Edited" }),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.commit().await.unwrap();
+
+        let updated = update_task.await.unwrap().unwrap();
+        assert!(updated);
+        let saved = SummaryProcessesRepository::get_summary_data(&pool, "wal-m1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.result.unwrap().contains("Edited"));
+        pool.close().await;
+    }
 }
 
 impl SummaryProcessesRepository {
@@ -804,7 +867,7 @@ impl SummaryProcessesRepository {
         meeting_id: &str,
         summary: &Value,
     ) -> Result<bool, sqlx::Error> {
-        let mut transaction = pool.begin().await?;
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let meeting_exists: bool = sqlx::query("SELECT 1 FROM active_meetings WHERE id = ?")
             .bind(meeting_id)

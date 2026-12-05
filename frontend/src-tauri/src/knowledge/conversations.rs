@@ -676,19 +676,57 @@ async fn withheld_titles(
     Ok(titles)
 }
 
-/// Replaces every case-insensitive ASCII match of a withheld title.
+/// Case-insensitive form of one letter: Unicode lowercase, plus the two cases
+/// where upper and lower case differ in length or shape ("ß"/"SS", final sigma).
+fn fold_letter(letter: char) -> impl Iterator<Item = char> {
+    letter.to_lowercase().flat_map(|lower| {
+        let (first, second) = match lower {
+            'ß' => ('s', Some('s')),
+            'ς' => ('σ', None),
+            other => (other, None),
+        };
+        std::iter::once(first).chain(second)
+    })
+}
+
+/// Replaces every case-insensitive match of a withheld title, so "ÜBERGABE"
+/// hides "Übergabe" and "STRASSE" hides "Straße".
 fn redact_title(text: &str, title: &str) -> String {
-    let (haystack, needle) = (text.to_ascii_lowercase(), title.to_ascii_lowercase());
+    let needle: Vec<char> = title.chars().flat_map(fold_letter).collect();
+    if needle.is_empty() {
+        return text.to_owned();
+    }
     let mut redacted = String::with_capacity(text.len());
-    let mut from = 0;
-    while let Some(found) = haystack[from..].find(&needle) {
-        let start = from + found;
-        redacted.push_str(&text[from..start]);
-        redacted.push_str(crate::library::calendar::WITHHELD_TITLE);
-        from = start + needle.len();
+    let (mut from, mut at) = (0, 0);
+    while let Some(first) = text[at..].chars().next() {
+        if let Some(len) = lowercase_prefix_len(&text[at..], &needle) {
+            redacted.push_str(&text[from..at]);
+            redacted.push_str(crate::library::calendar::WITHHELD_TITLE);
+            at += len;
+            from = at;
+        } else {
+            at += first.len_utf8();
+        }
     }
     redacted.push_str(&text[from..]);
     redacted
+}
+
+/// Byte length of the prefix of `text` whose folded form equals `needle`.
+fn lowercase_prefix_len(text: &str, needle: &[char]) -> Option<usize> {
+    let mut matched = 0;
+    for (index, letter) in text.char_indices() {
+        if matched == needle.len() {
+            return Some(index);
+        }
+        for lower in fold_letter(letter) {
+            if needle.get(matched) != Some(&lower) {
+                return None;
+            }
+            matched += 1;
+        }
+    }
+    (matched == needle.len()).then_some(text.len())
 }
 
 /// Only verifiable completed turns within the new frozen selection may be sent.
@@ -775,6 +813,34 @@ pub(crate) mod tests {
             redact_title("Nothing to hide ä", "Quarterly planning"),
             "Nothing to hide ä"
         );
+    }
+    #[test]
+    fn withheld_titles_are_hidden_in_any_letter_case_beyond_ascii() {
+        assert_eq!(
+            redact_title(
+                "Die ÜBERGABE Büro ist fertig. übergabe büro, Übergabe Bür",
+                "Übergabe Büro"
+            ),
+            "Die Untitled meeting ist fertig. Untitled meeting, Übergabe Bür"
+        );
+        // A match at the very end and text after a multi-byte match stay intact.
+        assert_eq!(redact_title("äö ÉTÉ", "été"), "äö Untitled meeting");
+        assert_eq!(redact_title("ÉTÉ ß", "été"), "Untitled meeting ß");
+        assert_eq!(redact_title("unchanged", ""), "unchanged");
+        // Upper case of "ß" is "SS" (or "ẞ"); a final sigma has its own lower case.
+        for quoted in ["GROSSKUNDE", "GROẞKUNDE", "großkunde", "Grosskunde"] {
+            assert_eq!(
+                redact_title(&format!("Zu {quoted} offen"), "Großkunde"),
+                "Zu Untitled meeting offen"
+            );
+        }
+        assert_eq!(
+            redact_title("Zu Großkunde offen", "GROSSKUNDE"),
+            "Zu Untitled meeting offen"
+        );
+        assert_eq!(redact_title("ΟΔΥΣΣΕΎΣ!", "Οδυσσεύς"), "Untitled meeting!");
+        // A title ending inside the two letters of a folded "ß" is not a match.
+        assert_eq!(redact_title("Maß halten", "Mas"), "Maß halten");
     }
     #[test]
     fn meeting_and_library_request_boundaries_remain_separate() {

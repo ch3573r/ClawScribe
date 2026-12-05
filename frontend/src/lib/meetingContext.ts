@@ -35,7 +35,7 @@ export function migrateLegacyMeetingContexts(): Promise<void> {
 export async function getMeetingContext(meetingId: string): Promise<string> {
   if (!meetingId) return '';
   await migrateLegacyMeetingContexts();
-  await writes.get(meetingId);
+  await writes.get(meetingId)?.catch(() => {});
   return invoke<string>('get_meeting_context', { meetingId });
 }
 
@@ -47,7 +47,7 @@ export function setMeetingContext(meetingId: string, context: string): Promise<v
     await invoke('set_meeting_context', { meetingId, context, onlyIfMissing: false });
   });
   writes.set(meetingId, next);
-  void next.then(() => { if (writes.get(meetingId) === next) writes.delete(meetingId); }, () => {});
+  void next.finally(() => { if (writes.get(meetingId) === next) writes.delete(meetingId); }).catch(() => {});
   return next;
 }
 

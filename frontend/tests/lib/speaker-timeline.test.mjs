@@ -396,3 +396,19 @@ test('meeting header metadata displays the total segment count', () => {
     hooks.unmount();
   }
 });
+
+test('a long meeting draws merged bars that still show every pause', () => {
+  // 20 blocks of 100 rows with a minute of silence between blocks: 2,000 rows in two hours.
+  const segments = Array.from({ length: 2000 }, (_, index) => {
+    const start = Math.floor(index / 100) * 360 + (index % 100) * 3;
+    return { id: `row-${index}`, timestamp: start, endTime: start + 2, text: 'Synthetic speech.', speaker: 'Me' };
+  });
+  const view = timeline({ segments, totalCount: 2000, showSpeakerAttribution: true, durationSeconds: 7200 });
+  const track = view.nodes.filter(node => node.props['data-timeline-segment']);
+  assert.equal(track.length, 20, 'One bar per block on the seek bar instead of 2,000');
+  assert.equal(track[0].props.title, '00:00-04:59');
+  assert.equal(track.at(-1).props.title, '1:54:00-1:58:59');
+  const lane = view.nodes.filter(node => node.props.title?.startsWith('Me '));
+  assert.equal(lane.length, 20);
+  assert.equal(lane[1].props.title, 'Me 06:00-10:59');
+});

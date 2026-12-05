@@ -438,7 +438,7 @@ impl TranscriptsRepository {
         speaker: Option<&str>,
     ) -> Result<u64, SqlxError> {
         let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
+        let mut transaction = conn.begin_with("BEGIN IMMEDIATE").await?;
         crate::database::transcript_edits::assert_editable(&mut transaction, meeting_id)
             .await
             .map_err(SqlxError::Protocol)?;
@@ -474,7 +474,7 @@ impl TranscriptsRepository {
         remember_voice: bool,
     ) -> Result<u64, SqlxError> {
         let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
+        let mut transaction = conn.begin_with("BEGIN IMMEDIATE").await?;
         crate::database::transcript_edits::assert_editable(&mut transaction, meeting_id)
             .await
             .map_err(SqlxError::Protocol)?;

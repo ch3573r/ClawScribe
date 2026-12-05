@@ -115,6 +115,47 @@ fn oversized_serialized_transcript_is_removed_as_a_whole() {
     assert_eq!(output["action_items"][0]["text"], "Publish the agenda");
 }
 
+#[test]
+fn payload_extracts_action_table_rows_without_source_links_or_placeholders() {
+    let mut content = sample();
+    content.summary = Some(
+        "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send A \\| B [00:02:37](#clawscribe-source-abc123) | Dana | 2026-12-07 |\n| Follow up with vendor [Source](#clawscribe-source-def456) | | |\n|  | Alex | 2026-12-08 |"
+            .into(),
+    );
+    let output = body(content, true, false);
+    assert_eq!(
+        output["action_items"],
+        json!([
+            {"text": "Send A | B", "owner": "Dana", "due": "2026-12-07"},
+            {"text": "Follow up with vendor"}
+        ])
+    );
+    assert!(output["summary_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("| Send A \\| B (00:02:37) | Dana | 2026-12-07 |"));
+    assert!(!output.to_string().contains("clawscribe-source"));
+}
+
+#[test]
+fn payload_keeps_bullet_action_items_from_older_summaries_free_of_citations() {
+    let mut content = sample();
+    content.summary = Some(
+        "## Action items\n- Send the plan. Owner: Dana; Due: 2026-12-07 [00:02:37](#clawscribe-source-abc123)\n- Follow up with vendor [Source](#clawscribe-source-def456)\n- Check access [S12]"
+            .into(),
+    );
+    let output = body(content, true, false);
+    assert_eq!(
+        output["action_items"],
+        json!([
+            {"text": "Send the plan.", "owner": "Dana", "due": "2026-12-07"},
+            {"text": "Follow up with vendor"},
+            {"text": "Check access"}
+        ])
+    );
+    assert!(!output.to_string().contains("clawscribe-source"));
+}
+
 #[tokio::test]
 async fn reviewed_actions_replace_suggestions_and_follow_summary_consent() {
     let pool = crate::database::transcript_edits::tests::fixture().await;

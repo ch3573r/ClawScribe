@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { archiveDateKey } from "@/lib/archive-review";
+import { escapeTableCellPipes } from "@/lib/blocknote-markdown";
 import { safeDocumentName } from "@/lib/library";
 import { isEditorSummary, readMeetingSummary } from "@/lib/meeting-summary";
 import { exportMeetingSubtitles, isSubtitleFormat, type SubtitleFormat } from "@/lib/subtitle-export";
@@ -19,7 +20,7 @@ export async function exportArchiveMeeting(meeting: ArchiveMeeting, format: Loca
     markdown = notes.markdown ?? "";
     if (!markdown && notes.summary_json?.length) {
       const { BlockNoteEditor } = await import("@blocknote/core");
-      markdown = await BlockNoteEditor.create().blocksToMarkdownLossy(notes.summary_json);
+      markdown = await BlockNoteEditor.create().blocksToMarkdownLossy(escapeTableCellPipes(notes.summary_json));
     }
   } else if (notes) {
     markdown = Object.values(notes).map(section =>

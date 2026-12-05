@@ -133,6 +133,12 @@ export function OneNoteCard() {
     setSavingNotebook(false);
     if (nb) {
       setSelectedNotebook(nb.id);
+      setExportDestinations({
+        notebookId: nb.id,
+        notebookName: nb.displayName,
+        sectionId: undefined,
+        sectionName: undefined,
+      });
       setCreatingNotebook(false);
       setNewNotebookName("");
     }
@@ -145,14 +151,15 @@ export function OneNoteCard() {
     if (isConnected) void loadNotebooks();
   }, [isConnected, loadNotebooks]);
 
-  // Persist the notebook destination. Exports create a fresh dated section in
-  // this notebook, so Settings never lists or stores section ids.
+  // Persist the notebook destination when a loaded notebook matches the selection.
+  // Preserve any previously persisted name while notebooks are loading or listing fails.
   useEffect(() => {
     if (!selectedNotebook) return;
-    const notebookName = ms.notebooks.find((n) => n.id === selectedNotebook)?.displayName;
+    const matched = ms.notebooks.find((n) => n.id === selectedNotebook);
+    if (!matched) return;
     setExportDestinations({
       notebookId: selectedNotebook,
-      notebookName,
+      notebookName: matched.displayName,
       sectionId: undefined,
       sectionName: undefined,
     });
@@ -179,6 +186,24 @@ export function OneNoteCard() {
                 } else {
                   setCreatingNotebook(false);
                   setSelectedNotebook(nextValue);
+                  if (!nextValue) {
+                    setExportDestinations({
+                      notebookId: undefined,
+                      notebookName: undefined,
+                      sectionId: undefined,
+                      sectionName: undefined,
+                    });
+                  } else {
+                    const matched = ms.notebooks.find((n) => n.id === nextValue);
+                    if (matched) {
+                      setExportDestinations({
+                        notebookId: nextValue,
+                        notebookName: matched.displayName,
+                        sectionId: undefined,
+                        sectionName: undefined,
+                      });
+                    }
+                  }
                 }
               }}
               disabled={ms.loadingNotebooks}
@@ -253,6 +278,10 @@ export function ToDoCard() {
       const list = await ms.createToDoList(name);
       if (list) {
         setSelectedList(list.id);
+        setExportDestinations({
+          todoListId: list.id,
+          todoListName: list.displayName,
+        });
         setCreatingList(false);
         setNewListName("");
       }
@@ -269,9 +298,11 @@ export function ToDoCard() {
 
   useEffect(() => {
     if (!selectedList) return;
+    const matched = ms.todoLists.find((l) => l.id === selectedList);
+    if (!matched) return;
     setExportDestinations({
       todoListId: selectedList,
-      todoListName: ms.todoLists.find((l) => l.id === selectedList)?.displayName,
+      todoListName: matched.displayName,
     });
   }, [selectedList, ms.todoLists]);
 
@@ -296,6 +327,20 @@ export function ToDoCard() {
                 } else {
                   setCreatingList(false);
                   setSelectedList(nextValue);
+                  if (!nextValue) {
+                    setExportDestinations({
+                      todoListId: undefined,
+                      todoListName: undefined,
+                    });
+                  } else {
+                    const matched = ms.todoLists.find((l) => l.id === nextValue);
+                    if (matched) {
+                      setExportDestinations({
+                        todoListId: nextValue,
+                        todoListName: matched.displayName,
+                      });
+                    }
+                  }
                 }
               }}
               disabled={ms.loadingToDoLists}
@@ -548,7 +593,14 @@ export function PlannerCard() {
     const bucket = await ms.createBucket(selectedPlan, name);
     setSavingBucket(false);
     if (bucket) {
+      const matchedPlan = ms.plans.find((p) => p.id === selectedPlan);
       setSelectedBucket(bucket.id);
+      setExportDestinations({
+        planId: selectedPlan,
+        ...(matchedPlan ? { planName: matchedPlan.title } : {}),
+        bucketId: bucket.id,
+        bucketName: bucket.name,
+      });
       setCreatingBucket(false);
       setNewBucketName("");
     }
@@ -569,12 +621,15 @@ export function PlannerCard() {
   }, [selectedPlan, loadBuckets]);
 
   useEffect(() => {
-    if (!selectedBucket) return;
+    if (!selectedPlan || !selectedBucket) return;
+    const matchedPlan = ms.plans.find((p) => p.id === selectedPlan);
+    const matchedBucket = ms.buckets.find((b) => b.id === selectedBucket);
+    if (!matchedPlan && !matchedBucket) return;
     setExportDestinations({
       planId: selectedPlan,
-      planName: ms.plans.find((p) => p.id === selectedPlan)?.title,
+      ...(matchedPlan ? { planName: matchedPlan.title } : {}),
       bucketId: selectedBucket,
-      bucketName: ms.buckets.find((b) => b.id === selectedBucket)?.name,
+      ...(matchedBucket ? { bucketName: matchedBucket.name } : {}),
     });
   }, [selectedBucket, selectedPlan, ms.plans, ms.buckets]);
 
@@ -594,6 +649,14 @@ export function PlannerCard() {
                 const nextValue = value === EMPTY_OPTION ? "" : value;
                 setSelectedPlan(nextValue);
                 setSelectedBucket("");
+                if (!nextValue) {
+                  setExportDestinations({
+                    planId: undefined,
+                    planName: undefined,
+                    bucketId: undefined,
+                    bucketName: undefined,
+                  });
+                }
               }}
               disabled={ms.loadingPlans}
             >
@@ -620,6 +683,23 @@ export function PlannerCard() {
                 } else {
                   setCreatingBucket(false);
                   setSelectedBucket(nextValue);
+                  if (!nextValue) {
+                    setExportDestinations({
+                      bucketId: undefined,
+                      bucketName: undefined,
+                    });
+                  } else {
+                    const matchedPlan = ms.plans.find((p) => p.id === selectedPlan);
+                    const matchedBucket = ms.buckets.find((b) => b.id === nextValue);
+                    if (matchedBucket) {
+                      setExportDestinations({
+                        planId: selectedPlan,
+                        ...(matchedPlan ? { planName: matchedPlan.title } : {}),
+                        bucketId: nextValue,
+                        bucketName: matchedBucket.name,
+                      });
+                    }
+                  }
                 }
               }}
               disabled={!selectedPlan || ms.loadingBuckets}

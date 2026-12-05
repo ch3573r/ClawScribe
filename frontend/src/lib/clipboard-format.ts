@@ -43,7 +43,7 @@ function splitRow(line: string): string[] {
   return cells;
 }
 const isDelimiterRow = (line: string | undefined, columns: number) =>
-  line !== undefined && line.trim().startsWith('|') && splitRow(line).length === columns && splitRow(line).every(cell => /^:?-{3,}:?$/.test(cell));
+  line !== undefined && line.trim().startsWith('|') && splitRow(line).length === columns && splitRow(line).every(cell => /^:?-+:?$/.test(cell));
 
 /** Inline Markdown to plain text. */
 function plainInline(value: string): string {

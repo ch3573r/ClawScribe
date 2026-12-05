@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.72.0-preview.1
+
+- Action items are a Task, Owner, Due table again in the ten bundled templates with an action section; an unknown owner or date is an empty cell, and only tasks that remain after the meeting are listed. Existing summaries keep their bullets until regenerated.
+- Fixes from a review of the whole codebase: the last audio chunk of a recording is no longer lost, a legacy database import cannot overwrite itself, an expired Microsoft sign-in cannot expire a newer one, and Ollama downloads report late errors.
+- Less work while recording and on long meetings: Home no longer re-renders per live segment, the speaker timeline merges bars, voice detection and Parakeet decoding copy less.
+- Withheld meeting titles are hidden from chat history in any letter case; Graph `Retry-After` waits are bounded; summary shortcuts stay inside the summary.
+- Windows GPU prerelease for manual evaluation. Stable updates remain on 0.71.0. Runtime/updater version: 0.72.0. See the [preview notes](docs/releases/0.72.0-preview.1.md).
+
 ## 0.71.0
 
 - Mark as task: tell the summary model that a transcript passage contains a task, in saved meetings (drafted with your summary model, edited and saved as an action linked to the passage) and live while recording (instant mark with Undo).

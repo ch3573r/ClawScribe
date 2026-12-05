@@ -1,5 +1,5 @@
 "use client";
-import { Children, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Copy, Info, MoreHorizontal, X } from "lucide-react";
@@ -22,6 +22,8 @@ import { openExternal } from "@/lib/openExternal";
 import type { KnowledgeSearchState } from "@/hooks/useKnowledgeSearch";
 import type { AssistantReply, ConversationOwner, HistoryMessage, SearchMode } from "@/types/knowledge";
 
+const REMARK_PLUGINS = [remarkGfm];
+
 function sourceTime(reply: AssistantReply, tag: number) {
   const locator = reply.evidence[tag - 1].locator;
   if (locator.kind === "document") return documentAnchor(locator);
@@ -36,52 +38,60 @@ function Citation({ reply, state, tag }: { reply: AssistantReply; state: Pick<Kn
     aria-label={`Open source ${tag}`} onClick={event => { event.preventDefault(); event.stopPropagation(); void state.inspect(reply.evidence[tag - 1], reply.evidence_metadata[tag - 1], undefined, event.currentTarget); }}>{reply.evidence[tag - 1].locator.kind === "document" ? sourceTime(reply, tag) : tag}</Button></TooltipTrigger>
     <TooltipContent>{reply.evidence_metadata[tag - 1].title} · {sourceTime(reply, tag)}</TooltipContent></Tooltip>;
 }
-export function CitedMarkdown({ content, count, tags, renderCitation }: {
+export const CitedMarkdown = memo(function CitedMarkdown({ content, count, tags, renderCitation }: {
   content: string; count: number; tags: number[]; renderCitation: (tag: number, key: string) => ReactNode;
 }) {
-  const inline = (children: ReactNode) => Children.map(children, child => typeof child === "string"
-    ? citationParts(child, count, tags).map((part, index) => part.tags
-      ? part.tags.map((tag, n) => renderCitation(tag, `${index}-${tag}-${n}`))
-      : part.text.replace(/\[[^\]]*\bK\d+[^\]]*\]/g, "(source unavailable)")) : child);
-  const components: Components = {
-    p: ({children}) => <p className="my-2">{inline(children)}</p>,
-    li: ({children}) => <li className="my-1">{inline(children)}</li>,
-    strong: ({children}) => <strong>{inline(children)}</strong>,
-    em: ({children}) => <em>{inline(children)}</em>,
-    del: ({children}) => <del>{inline(children)}</del>,
-    h1: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
-    h2: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
-    h3: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
-    h4: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
-    h5: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
-    h6: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
-    ul: ({children}) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
-    ol: ({children}) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
-    blockquote: ({children}) => <blockquote className="border-l-2 border-border pl-3">{inline(children)}</blockquote>,
-    table: ({children}) => <table className="my-2 w-full table-fixed border-collapse">{children}</table>,
-    th: ({children}) => <th className="border border-border p-2 text-left">{inline(children)}</th>,
-    td: ({children}) => <td className="border border-border p-2">{inline(children)}</td>,
-    a: ({children, href}) => <Button variant="link" asChild className="inline h-auto whitespace-normal p-0"><a href={href} onClick={event => { event.preventDefault(); if (href) void openExternal(href); }}>{children}</a></Button>,
-    img: ({alt}) => alt ? <span>{alt}</span> : null,
-    pre: ({children}) => <pre className="my-2 whitespace-pre-wrap rounded bg-background p-3">{children}</pre>,
-  };
-  return <div className="break-words text-sm leading-6"><ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{content}</ReactMarkdown></div>;
-}
+  const components = useMemo<Components>(() => {
+    const inline = (children: ReactNode) => Children.map(children, child => typeof child === "string"
+      ? citationParts(child, count, tags).map((part, index) => part.tags
+        ? part.tags.map((tag, n) => renderCitation(tag, `${index}-${tag}-${n}`))
+        : part.text.replace(/\[[^\]]*\bK\d+[^\]]*\]/g, "(source unavailable)")) : child);
+    return {
+      p: ({children}) => <p className="my-2">{inline(children)}</p>,
+      li: ({children}) => <li className="my-1">{inline(children)}</li>,
+      strong: ({children}) => <strong>{inline(children)}</strong>,
+      em: ({children}) => <em>{inline(children)}</em>,
+      del: ({children}) => <del>{inline(children)}</del>,
+      h1: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
+      h2: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
+      h3: ({children}) => <h3 className="my-3 font-semibold">{inline(children)}</h3>,
+      h4: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
+      h5: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
+      h6: ({children}) => <h4 className="my-2 font-semibold">{inline(children)}</h4>,
+      ul: ({children}) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
+      ol: ({children}) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
+      blockquote: ({children}) => <blockquote className="border-l-2 border-border pl-3">{inline(children)}</blockquote>,
+      table: ({children}) => <table className="my-2 w-full table-fixed border-collapse">{children}</table>,
+      th: ({children}) => <th className="border border-border p-2 text-left">{inline(children)}</th>,
+      td: ({children}) => <td className="border border-border p-2">{inline(children)}</td>,
+      a: ({children, href}) => <Button variant="link" asChild className="inline h-auto whitespace-normal p-0"><a href={href} onClick={event => { event.preventDefault(); if (href) void openExternal(href); }}>{children}</a></Button>,
+      img: ({alt}) => alt ? <span>{alt}</span> : null,
+      pre: ({children}) => <pre className="my-2 whitespace-pre-wrap rounded bg-background p-3">{children}</pre>,
+    };
+  }, [count, tags, renderCitation]);
+  return <div className="break-words text-sm leading-6"><ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>{content}</ReactMarkdown></div>;
+});
 
-export function CitedAnswer({ reply, state }: { reply: AssistantReply; state: Pick<KnowledgeSearchState, 'inspect'> }) {
+export const CitedAnswer = memo(function CitedAnswer({ reply, state }: { reply: AssistantReply; state: Pick<KnowledgeSearchState, 'inspect'> }) {
   const count = reply.evidence.length === reply.evidence_metadata.length && reply.evidence.length <= MAX_EVIDENCE_ENTRIES ? reply.evidence.length : 0;
+  const inspect = state.inspect;
+  const citationState = useMemo(() => ({ inspect }), [inspect]);
+  const renderCitation = useCallback(
+    (tag: number, key: string) => <Citation key={key} reply={reply} state={citationState} tag={tag} />,
+    [reply, citationState],
+  );
   return <TooltipProvider><CitedMarkdown content={reply.content} count={count} tags={reply.cited_tags}
-    renderCitation={(tag, key) => <Citation key={key} reply={reply} state={state} tag={tag} />} />
+    renderCitation={renderCitation} />
     <div className="mt-2 flex flex-wrap items-center gap-2">
       {contextLinks(reply).map((link, index) => <Tooltip key={index}><TooltipTrigger asChild>
         <Button variant="ghost" size="sm" className="h-6 rounded-full bg-muted px-2 text-xs text-muted-foreground"
-          aria-label={`Open question for source ${link.cited_tag}`} onClick={event => void state.inspect(reply.evidence[link.context_tag - 1], reply.evidence_metadata[link.context_tag - 1], reply.evidence[link.cited_tag - 1], event.currentTarget)}>question</Button>
+          aria-label={`Open question for source ${link.cited_tag}`} onClick={event => void inspect(reply.evidence[link.context_tag - 1], reply.evidence_metadata[link.context_tag - 1], reply.evidence[link.cited_tag - 1], event.currentTarget)}>question</Button>
       </TooltipTrigger><TooltipContent>{reply.evidence_metadata[link.context_tag - 1].title} · {sourceTime(reply, link.context_tag)}</TooltipContent></Tooltip>)}
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon" className="h-6 w-6 text-muted-foreground" aria-label="Answer details"><Info className="h-3.5 w-3.5" /></Button></TooltipTrigger>
         <TooltipContent>Answered with {reply.model || friendlyModel(reply.model)} · {reply.provider} · {reply.retrieval_mode === "hybrid" ? "Semantic + keyword" : "Keyword"} search</TooltipContent></Tooltip>
     </div>
   </TooltipProvider>;
-}
+}, (prev, next) => prev.reply === next.reply && prev.state.inspect === next.state.inspect);
 function conversationName(messages: HistoryMessage[]) {
   const first = messages.find(message => message.role === "user" && message.content.trim());
   if (!first) return "New conversation";
@@ -146,6 +156,7 @@ export function KnowledgeChat({ state, mode, provider, model, title = "Ask about
   const needsSharing = externalReferences && !state.sharingEnabled;
   const ready = notesInScope && !!provider && !!model && (!!state.owner || state.scope.kind === "library") && scopeReady(state.scope) && !busy &&
     !attachmentBusy && !state.verifyingDocuments && !needsSharing && (!externalReferences || !state.sharingLoading);
+  const inspectState = useMemo(() => ({ inspect: state.inspect }), [state.inspect]);
   // Draft keystrokes must not rebuild the Markdown/citation tree for the entire history.
   const messages = useMemo(() => state.messages.map(message => <article key={message.id} className={`rounded-lg p-3 ${message.role === "user" ? "ml-6 bg-primary/10" : "bg-muted"}`}>
     <div className="mb-1 flex items-center justify-between gap-2">
@@ -159,8 +170,8 @@ export function KnowledgeChat({ state, mode, provider, model, title = "Ask about
         }
       }}><Copy /></Button>}
     </div>
-    {message.reply ? <CitedAnswer reply={message.reply} state={{inspect:state.inspect}} /> : <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>}
-  </article>), [state.messages, state.inspect]);
+    {message.reply ? <CitedAnswer reply={message.reply} state={inspectState} /> : <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>}
+  </article>), [state.messages, inspectState]);
   useEffect(() => {
     if (state.messages.length || state.sending) end.current?.scrollIntoView({ block: "end", behavior: "smooth" });
   }, [state.messages, state.sending]);
