@@ -1604,7 +1604,10 @@ mod tests {
             offset += len;
             size_idx += 1;
         }
-        assert_eq!(streamed.input_buffer.len(), signal.len() % VAD_RESAMPLE_CHUNK);
+        assert_eq!(
+            streamed.input_buffer.len(),
+            signal.len() % VAD_RESAMPLE_CHUNK
+        );
         actual.extend(streamed.flush().unwrap());
 
         assert_eq!(actual, expected);
