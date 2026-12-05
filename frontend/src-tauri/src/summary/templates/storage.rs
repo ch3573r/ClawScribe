@@ -1,5 +1,5 @@
 use super::{
-    get_template,
+    defaults, get_template,
     loader::{get_custom_templates_dir, get_legacy_custom_templates_dir},
     Template,
 };
@@ -59,7 +59,27 @@ pub fn save_template(id: &str, template: &Template) -> Result<(), String> {
         .try_lock()
         .map_err(|_| "Library settings are in use. Try again.")?;
     let directory = get_custom_templates_dir().ok_or("Template storage is unavailable")?;
-    save_in(&directory, id, template)
+    save_or_reset_in(
+        &directory,
+        get_legacy_custom_templates_dir().as_deref(),
+        id,
+        template,
+    )
+}
+
+/// Saves a personal template. A built-in template saved in its own wording is
+/// reset instead: a stored copy would keep that wording after every update.
+fn save_or_reset_in(
+    directory: &Path,
+    legacy: Option<&Path>,
+    id: &str,
+    template: &Template,
+) -> Result<(), String> {
+    if defaults::matches_builtin(id, template) {
+        template.validate()?;
+        return remove_in(directory, legacy, id);
+    }
+    save_in(directory, id, template)
 }
 
 pub fn remove_template(id: &str) -> Result<(), String> {
@@ -161,6 +181,42 @@ mod tests {
         template.sections.clear();
         assert!(save_in(directory.path(), "custom-review", &template).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn saving_a_built_in_template_unchanged_stores_no_copy() {
+        let personal = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let path = personal.path().join("standard_meeting.json");
+        let builtin: Template = serde_json::from_str(defaults::STANDARD_MEETING).unwrap();
+        let save = |template: &Template| {
+            save_or_reset_in(
+                personal.path(),
+                Some(legacy.path()),
+                "standard_meeting",
+                template,
+            )
+        };
+
+        save(&builtin).unwrap();
+        assert!(!path.exists());
+
+        let mut changed = builtin.clone();
+        changed.name = "Team meeting notes".into();
+        save(&changed).unwrap();
+        assert!(path.is_file());
+        // Changing it back to the built-in wording removes the override.
+        save(&builtin).unwrap();
+        assert!(!path.exists());
+
+        // The same wording under a personal identifier is saved as usual.
+        save_or_reset_in(personal.path(), None, "custom-review", &builtin).unwrap();
+        assert!(personal.path().join("custom-review.json").is_file());
+
+        // A legacy file of the same name stays hidden behind a marker.
+        save_in(legacy.path(), "standard_meeting", &changed).unwrap();
+        save(&builtin).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), REMOVED_TEMPLATE);
     }
 
     #[test]

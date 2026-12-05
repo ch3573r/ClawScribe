@@ -81,11 +81,16 @@ fn read_bundled(directory: &Path, id: &str) -> Option<String> {
 
 fn read_personal(id: &str, personal: Option<&Path>, legacy: Option<&Path>) -> Option<String> {
     let filename = format!("{id}.json");
-    match personal.and_then(|path| read_template(path, &filename, "personal")) {
+    let content = match personal.and_then(|path| read_template(path, &filename, "personal")) {
         Some(content) if content == storage::REMOVED_TEMPLATE => None,
         Some(content) => Some(content),
         None => legacy.and_then(|path| read_template(path, &filename, "legacy")),
-    }
+    }?;
+    // A copy of a built-in template that nobody changed is not an override.
+    // Reading it as one would keep its old wording after every update.
+    let unchanged = serde_json::from_str::<Template>(&content)
+        .is_ok_and(|template| defaults::is_unchanged_builtin(id, &template));
+    (!unchanged).then_some(content)
 }
 
 pub fn get_template(id: &str) -> Result<Template, String> {
@@ -362,6 +367,42 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_copy_of_a_built_in_template_does_not_hide_its_updates() {
+        use defaults::tests::STANDARD_MEETING_2026_11;
+        let personal = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let filename = "standard_meeting.json";
+        let read = || {
+            read_personal(
+                "standard_meeting",
+                Some(personal.path()),
+                Some(legacy.path()),
+            )
+        };
+
+        // Saved by an earlier version without a change, in either folder.
+        std::fs::write(legacy.path().join(filename), STANDARD_MEETING_2026_11).unwrap();
+        assert!(read().is_none());
+        std::fs::write(personal.path().join(filename), STANDARD_MEETING_2026_11).unwrap();
+        assert!(read().is_none());
+        // A copy of the current wording is no override either.
+        std::fs::write(personal.path().join(filename), defaults::STANDARD_MEETING).unwrap();
+        assert!(read().is_none());
+
+        // One changed word makes it the user's template again.
+        let changed = STANDARD_MEETING_2026_11.replace("Key Decisions", "Decisions");
+        std::fs::write(personal.path().join(filename), &changed).unwrap();
+        assert_eq!(read().as_deref(), Some(changed.as_str()));
+        // The old wording under a personal identifier is left alone.
+        std::fs::write(
+            personal.path().join("custom-review.json"),
+            STANDARD_MEETING_2026_11,
+        )
+        .unwrap();
+        assert!(read_personal("custom-review", Some(personal.path()), None).is_some());
+    }
+
+    #[test]
     fn corrected_bundled_filename_uses_the_shipped_id() {
         let dir = tempfile::tempdir().unwrap();
         let content = include_str!("../../../templates/psychiatric_session.json");
@@ -380,7 +421,10 @@ mod tests {
         let personal = tempfile::tempdir().unwrap();
         let legacy = tempfile::tempdir().unwrap();
         let filename = "standard_meeting.json";
-        std::fs::write(legacy.path().join(filename), defaults::STANDARD_MEETING).unwrap();
+        let mut changed: serde_json::Value =
+            serde_json::from_str(defaults::STANDARD_MEETING).unwrap();
+        changed["name"] = serde_json::json!("Team meeting notes");
+        std::fs::write(legacy.path().join(filename), changed.to_string()).unwrap();
         assert!(read_personal(
             "standard_meeting",
             Some(personal.path()),
