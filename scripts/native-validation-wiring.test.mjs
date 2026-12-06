@@ -96,7 +96,27 @@ test('native test timings cover compilation, the suite and the FFmpeg fixture', 
     assert.match(nativeScript, new RegExp(`Write-NativeTestTiming "native_test_${phase}_seconds"`));
   }
   assert.match(nativeScript, /Write-Host \$line/);
-  assert.match(nativeScript, /if \(\$env:GITHUB_STEP_SUMMARY\) \{\n\s+"- \$line" \| Out-File .*\$env:GITHUB_STEP_SUMMARY .* -Append/);
+  // The timings are written from finally blocks, so a failed summary write
+  // may only warn; it must not replace the build or test error.
+  assert.match(nativeScript, /if \(\$env:GITHUB_STEP_SUMMARY\) \{[^}]*try \{\n\s+"- \$line" \| Out-File .*\$env:GITHUB_STEP_SUMMARY .* -Append\n\s+\} catch \{\n\s+Write-Warning/);
+});
+
+test('the MAI measurement runs optimized code, not the unoptimized test build', () => {
+  const measurement = nativeScript.slice(nativeScript.indexOf('if ($env:CLAWSCRIBE_MEASURE_MAI -eq "true")'));
+  assert.match(measurement, /& cargo test --release --locked --manifest-path \$manifest @featureArgs --lib --no-run /);
+  assert.match(measurement, /\$measureExecutable = Resolve-LibraryTestExecutable \$releaseOutput \$metadata\.target_directory/);
+  assert.match(measurement, /& \$measureExecutable \$fixture --exact --ignored --nocapture --test-threads=1/);
+  assert.doesNotMatch(measurement, /& \$testExecutable/);
+});
+
+test('a release build bounds the test cache and checks free space before the installers', () => {
+  const steps = [...releaseWorkflow.matchAll(/^      - name: (.+)$/gm)].map(match => match[1]);
+  const bound = steps.indexOf('Bound the local build cache and require free space');
+  assert.ok(bound > 0 && bound < steps.indexOf('Build release installers'));
+  assert.match(stepBlock(releaseWorkflow, 'Bound the local build cache and require free space'), /limit-native-test-cache\.ps1\n/);
+  const trim = steps.indexOf('Trim stale test executables after the native tests');
+  assert.ok(trim > steps.indexOf('Run native summary and resource regression tests'));
+  assert.match(stepBlock(releaseWorkflow, 'Trim stale test executables after the native tests'), /limit-native-test-cache\.ps1 -NoFailOnLowSpace/);
 });
 
 test('NSIS removes only ClawScribe startup values on uninstall and preserves them on update', () => {

@@ -49,8 +49,47 @@ function Write-NativeTestTiming {
     $line = "$Metric=$seconds"
     Write-Host $line
     if ($env:GITHUB_STEP_SUMMARY) {
-        "- $line" | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+        # Timings are written from finally blocks; a failed write must not
+        # replace the build or test error that is on its way out.
+        try {
+            "- $line" | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+        } catch {
+            Write-Warning "Could not add $Metric to the step summary."
+        }
     }
+}
+
+# Picks the library test executable out of Cargo's JSON output, checks the
+# Whisper build of its profile and places the runtime DLLs and the staged
+# encoder beside it.
+function Resolve-LibraryTestExecutable {
+    param([object[]]$BuildOutput, [string]$TargetDirectory)
+
+    $executables = @($BuildOutput | ForEach-Object {
+        if ($_ -match '^\s*\{') {
+            $message = $_ | ConvertFrom-Json
+            if ($message.reason -eq 'compiler-artifact' -and $message.profile.test -and $message.executable) {
+                $message.executable
+            }
+        }
+    } | Select-Object -Unique)
+    if ($executables.Count -ne 1) { throw "Expected exactly one native library test executable." }
+    $testExecutable = (Resolve-Path -LiteralPath $executables[0]).Path
+    $targetPrefix = (Resolve-Path -LiteralPath $TargetDirectory).Path.TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $testExecutable.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Test executable is outside the resolved Cargo target directory."
+    }
+
+    $testDirectory = Split-Path -Parent $testExecutable
+    node (Join-Path $PSScriptRoot "verify-windows-portability.mjs") (Split-Path -Parent $testDirectory) | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Windows CPU portability validation failed." }
+    Get-ChildItem -LiteralPath $runtime -Filter '*.dll' -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $testDirectory $_.Name) -Force
+    }
+
+    # Prefer the build-staged encoder over PATH and runtime download fallback.
+    Copy-Item -LiteralPath $stagedFfmpeg -Destination (Join-Path $testDirectory "ffmpeg.exe") -Force
+    return $testExecutable
 }
 
 $previousPath = $env:PATH
@@ -83,30 +122,7 @@ try {
         $env:CARGO_PROFILE_DEV_DEBUG = $previousDevDebug
         Write-NativeTestTiming "native_test_compile_seconds" $compileTimer
     }
-    $executables = @($buildOutput | ForEach-Object {
-        if ($_ -match '^\s*\{') {
-            $message = $_ | ConvertFrom-Json
-            if ($message.reason -eq 'compiler-artifact' -and $message.profile.test -and $message.executable) {
-                $message.executable
-            }
-        }
-    } | Select-Object -Unique)
-    if ($executables.Count -ne 1) { throw "Expected exactly one native library test executable." }
-    $testExecutable = (Resolve-Path -LiteralPath $executables[0]).Path
-    $targetPrefix = (Resolve-Path -LiteralPath $metadata.target_directory).Path.TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
-    if (-not $testExecutable.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Test executable is outside the resolved Cargo target directory."
-    }
-
-    $testDirectory = Split-Path -Parent $testExecutable
-    node (Join-Path $PSScriptRoot "verify-windows-portability.mjs") (Split-Path -Parent $testDirectory)
-    if ($LASTEXITCODE -ne 0) { throw "Windows CPU portability validation failed." }
-    Get-ChildItem -LiteralPath $runtime -Filter '*.dll' -File | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $testDirectory $_.Name) -Force
-    }
-
-    # Prefer the build-staged encoder over PATH and runtime download fallback.
-    Copy-Item -LiteralPath $stagedFfmpeg -Destination (Join-Path $testDirectory "ffmpeg.exe") -Force
+    $testExecutable = Resolve-LibraryTestExecutable $buildOutput $metadata.target_directory
 
     $listing = & $testExecutable --list
     if ($LASTEXITCODE -ne 0) { throw "Native library test discovery failed." }
@@ -136,15 +152,20 @@ try {
     }
 
     if ($env:CLAWSCRIBE_MEASURE_MAI -eq "true") {
+        # Timings and memory are only comparable from optimized code, so the
+        # measurement builds its own release-profile test executable.
+        $releaseOutput = & cargo test --release --locked --manifest-path $manifest @featureArgs --lib --no-run --message-format=json-render-diagnostics
+        if ($LASTEXITCODE -ne 0) { throw "Release-profile test compilation for the MAI measurement failed." }
+        $measureExecutable = Resolve-LibraryTestExecutable $releaseOutput $metadata.target_directory
         $fixture = "audio::transcription::cloud::tests::mai_conversion_and_upload_stream_measurements"
-        $listing = & $testExecutable $fixture --exact --ignored --list
+        $listing = & $measureExecutable $fixture --exact --ignored --list
         if ($LASTEXITCODE -ne 0 -or "${fixture}: test" -notin $listing) {
             throw "The synthetic MAI performance fixture is missing."
         }
         $previousDuration = $env:CLAWSCRIBE_MAI_PERF_SECONDS
         try {
             $env:CLAWSCRIBE_MAI_PERF_SECONDS = "600"
-            & $testExecutable $fixture --exact --ignored --nocapture --test-threads=1
+            & $measureExecutable $fixture --exact --ignored --nocapture --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw "Synthetic MAI audio measurements failed." }
         } finally {
             $env:CLAWSCRIBE_MAI_PERF_SECONDS = $previousDuration

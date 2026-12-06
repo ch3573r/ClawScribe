@@ -64,9 +64,9 @@ cargo check --locked --manifest-path frontend/src-tauri/Cargo.toml --features wi
 .\frontend\scripts\test-windows-native.ps1 -Features windows-gpu
 ```
 
-The native test helper builds the real library test executable in the release
-profile, discovers it through Cargo JSON, and places the staged runtime DLLs
-beside it. It runs every non-ignored library test serially and rejects empty discovery. Bare
+The native test helper builds the real library test executable in Cargo's test
+profile (unoptimized, debug assertions on), discovers it through Cargo JSON,
+and places the staged runtime DLLs beside it. It runs every non-ignored library test serially and rejects empty discovery. Bare
 `cargo test` can otherwise fail at startup with `STATUS_DLL_NOT_FOUND` outside
 the installer layout. For a deliberate CPU-path test, stage the CPU runtime and
 pass an empty `-Features` value; do not mix CPU and DirectML runtime sets.
@@ -79,8 +79,8 @@ rustc --edition=2021 --test frontend/src-tauri/src/summary/chunking.rs -o summar
 Remove-Item .\summary-chunking-tests.exe
 ```
 
-The isolated core CI harness is useful for rapid regressions, but it does not
-link the complete native application or exercise model inference. Preserve this
+This isolated build is useful for rapid regressions, but it does not link the
+complete native application or exercise model inference. Preserve this
 distinction when reporting results.
 
 ## Windows Installers

@@ -414,6 +414,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           .\frontend\scripts\verify-brand-icons.ps1 -FrontendRoot "frontend"
 
+      # The unoptimized library tests add a second dependency tree beside the
+      # installer's, so report a full volume plainly before the long build.
+      - name: Bound the local build cache and require free space
+        if: ${{ !inputs['check-only'] }}
+        shell: pwsh
+        run: ./frontend/scripts/limit-native-test-cache.ps1
+
       - name: Build release installers
         id: build_release
         if: ${{ !inputs['check-only'] }}
@@ -494,6 +501,11 @@ jobs:
           $featureArgs = @()
           if ($featureList.Count -gt 0) { $featureArgs = @("--features", ($featureList -join ",")) }
           .\frontend\scripts\test-windows-native.ps1 -Features ($featureList -join ",")
+
+      - name: Trim stale test executables after the native tests
+        if: ${{ always() && !inputs['check-only'] && steps.native_tests.outputs.passed_run == '' && steps.build_release.outcome == 'success' }}
+        shell: pwsh
+        run: ./frontend/scripts/limit-native-test-cache.ps1 -NoFailOnLowSpace
 
       # Unpacks both installers (nothing is installed), audits their VC++
       # dependencies, and runs the NSIS executable's self-test in two

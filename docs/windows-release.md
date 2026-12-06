@@ -205,7 +205,10 @@ A missing encoder is fixed by repairing the ClawScribe installation.
 The helper builds the app library tests in Cargo's built-in test profile under
 `target/debug`, with optimization disabled and debug assertions enabled. It
 disables incremental code generation and uses line-table debug information for
-that compilation. It loads the same staged sherpa/ONNX DLL set used by the
+that compilation. Code that exists only in an optimized build (the branches
+behind `cfg(not(debug_assertions))`, and wrapping instead of panicking integer
+overflow) is therefore exercised by the installer build and the packaged
+acceptance, not by these tests. It loads the same staged sherpa/ONNX DLL set used by the
 installer and rejects missing DLLs, zero matched tests, and failing results.
 Required suites cover summary providers and sidecar exchanges, meeting memory and source invalidation,
 audio cancellation and model switching,
@@ -226,7 +229,10 @@ Trusted pull requests and pushes to `main` that touch native code, scripts or
 the native workflow run these groups automatically in **Native library tests**
 (`native-library-tests.yml`). Pull request runs test the head commit. The job
 skips `release/**` pull request heads because pushes to those branches run the
-release candidate workflow. The job uses the release preflight's own staging
+release candidate workflow. A release pull request therefore shows this check
+as skipped; the evidence for its commit is the **Stage Windows release
+candidate** run, which runs the suite after the installer build unless a
+passing run for the exact commit exists. The job uses the release preflight's own staging
 and test entry point, `build-windows-release.ps1 -Feature windows-gpu -CheckOnly
 -NativeOnly`: locked cargo check, sidecar and runtime staging, then every
 required group above. `-NativeOnly` skips the frontend typecheck and tests,
@@ -254,7 +260,9 @@ in each of `debug/deps` and `release/deps`. It checks for links before removing
 older executables and their `.pdb` and `.d` files. It fails early with a plain
 message when the volume that holds the Cargo target folder, or the checkout's
 volume, has less than 12 GiB free (network and removable volumes are refused).
-Libraries, models, sidecars, installers and source are not touched. Nothing is uploaded to Actions
+Libraries, models, sidecars, installers and source are not touched. The release
+workflow runs the same script before it builds installers and after its own
+native tests. Nothing is uploaded to Actions
 storage or cache. Manual dispatch requires an immutable commit SHA, like the
 other manual validation.
 
