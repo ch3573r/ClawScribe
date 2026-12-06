@@ -4,11 +4,15 @@ on:
     paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
   push:
     branches: ['release/**']
+    paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
 permissions:
   contents: read
 defaults:
   run:
     shell: pwsh
+concurrency:
+  group: windows-script-validation-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   syntax:
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) }}

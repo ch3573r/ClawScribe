@@ -15,14 +15,14 @@ tuning and every AVX-512 variant through `portable-ggml.cmake`. Conflicting Rust
 CPU overrides fail before compilation. Vulkan and DirectML remain separate
 acceleration paths under `windows-gpu`.
 
-The Windows Tauri `beforeBundleCommand` and native-test helper inspect Whisper
-CMake caches with `verify-windows-portability.mjs`. Missing caches or any stale
-incompatible cache fail the gate. Because the designated runner keeps its target
-directory, the release workflow first runs the script with `--remove-stale`,
-which deletes only Whisper build outputs whose cache fails the gate, together
-with their Cargo fingerprints, so those build scripts rerun. Locally, run the
-same command from the repository root or use a fresh Cargo target directory; do
-not bypass the check to reuse a host-tuned cache. This gate verifies build
+The Windows Tauri `beforeBundleCommand` requires a portable release Whisper
+CMake cache, which is what the installer links. The native-test helper requires
+one in the profile that produced the test executable. Both use
+`verify-windows-portability.mjs`. Before building, the native and release
+workflows run the script with `--remove-stale` to remove incompatible Whisper
+build outputs and their Cargo fingerprints from `debug` and `release` so the
+affected build scripts rerun. Locally, run the same command from the repository
+root or use a fresh Cargo target directory. This gate verifies build
 configuration and does not replace testing on supported CPUs or the
 dual-source recording smoke.
 
@@ -115,7 +115,7 @@ supported ONNX/sherpa paths. `-Feature cpu`, `directml`, `vulkan`, `cuda`, and
 `openblas` are explicit alternatives and need their own prerequisite checks.
 
 The validation path runs locked Rust checking, frontend typechecking, frontend
-tests, and the native release-profile regressions described below. Packaging
+tests, and the native library tests described below. Packaging
 checks the frontend, builds installers, requires both
 current-version formats, and writes build identity and SHA-256 checksums. A
 failed native command must stop the script. These checks do not exercise a real
@@ -202,25 +202,37 @@ without relying on PATH or downloading an encoder at test time.
 The Windows app also requires its bundled encoder beside the executable.
 A missing encoder is fixed by repairing the ClawScribe installation.
 
-The helper compiles the actual release-profile library test executable and loads
-the same staged sherpa/ONNX DLL set used by the installer. It rejects missing
-DLLs, zero matched tests, and failing test results. Required suites cover summary
-providers and sidecar exchanges, meeting memory and source invalidation,
+The helper builds the app library tests in Cargo's built-in test profile under
+`target/debug`, with optimization disabled and debug assertions enabled. It
+disables incremental code generation and uses line-table debug information for
+that compilation. Code that exists only in an optimized build (the branches
+behind `cfg(not(debug_assertions))`, and wrapping instead of panicking integer
+overflow) is therefore exercised by the installer build and the packaged
+acceptance, not by these tests. It loads the same staged sherpa/ONNX DLL set used by the
+installer and rejects missing DLLs, zero matched tests, and failing results.
+Required suites cover summary providers and sidecar exchanges, meeting memory and source invalidation,
 audio cancellation and model switching,
 transcript preservation and paging, credentials, Microsoft export persistence,
 and updater selection. It also runs the local summary helper protocol, sampling,
-and stop-sequence tests. Recording suites cover partial audio finalization,
-checkpoint fallback, capture gaps, transcript snapshot failures, duplicate saves,
-outcome migrations and acceleration selection. Tests run serially where they
-share native resources.
+and stop-sequence tests in the release profile. Recording suites cover partial
+audio finalization, checkpoint fallback, capture gaps, transcript snapshot
+failures, duplicate saves, outcome migrations and acceleration selection. Tests
+run serially where they share native resources.
 It does not perform live capture, GUI interaction, or model-quality benchmarking.
 The workflow runs the full non-ignored library suite in the runner's service session.
+It also runs the ignored Hosted Whisper FFmpeg fixture explicitly and records
+the compile, suite and fixture times in the job log and step summary.
 Tests that require a real audio output device are explicitly ignored; run those
 with `--ignored --exact` in an interactive session with the required hardware.
 
 Trusted pull requests and pushes to `main` that touch native code, scripts or
 the native workflow run these groups automatically in **Native library tests**
-(`native-library-tests.yml`). The job uses the release preflight's own staging
+(`native-library-tests.yml`). Pull request runs test the head commit. The job
+skips `release/**` pull request heads because pushes to those branches run the
+release candidate workflow. A release pull request therefore shows this check
+as skipped; the evidence for its commit is the **Stage Windows release
+candidate** run, which runs the suite after the installer build unless a
+passing run for the exact commit exists. The job uses the release preflight's own staging
 and test entry point, `build-windows-release.ps1 -Feature windows-gpu -CheckOnly
 -NativeOnly`: locked cargo check, sidecar and runtime staging, then every
 required group above. `-NativeOnly` skips the frontend typecheck and tests,
@@ -244,20 +256,22 @@ packaged executable and are covered only by the release-time acceptance below.
 
 The runner keeps Cargo output between runs, so the job also bounds it.
 `limit-native-test-cache.ps1` keeps the two newest `app_lib-*` test executables
-in the release dependency folder, deletes only older ones (and their `.pdb` and
-`.d` files) after checking that no link is involved, and fails early with a plain
+in each of `debug/deps` and `release/deps`. It checks for links before removing
+older executables and their `.pdb` and `.d` files. It fails early with a plain
 message when the volume that holds the Cargo target folder, or the checkout's
 volume, has less than 12 GiB free (network and removable volumes are refused).
-Libraries, models, sidecars, installers and source are not touched. Nothing is uploaded to Actions
+Libraries, models, sidecars, installers and source are not touched. The release
+workflow runs the same script before it builds installers and after its own
+native tests. Nothing is uploaded to Actions
 storage or cache. Manual dispatch requires an immutable commit SHA, like the
 other manual validation.
 
 ## Packaged-Binary Acceptance
 
-Unit tests run the library test executable, not the shipped program. Release
-builds therefore also run `frontend/scripts/test-packaged-acceptance.ps1` after
-the installers and native tests, before build metadata is written. It runs only
-on the designated runner (it checks `CLAWSCRIBE_BUILD_RUNNER` first) and:
+The installer build produces the optimized program with thin LTO. After the
+installers and native tests, `frontend/scripts/test-packaged-acceptance.ps1`
+runs the packaged program's `--self-test` before build metadata is written. It
+runs only on the designated runner (it checks `CLAWSCRIBE_BUILD_RUNNER` first) and:
 
 1. unpacks the NSIS and MSI payloads into new temporary folders with 7-Zip.
    Before running ClawScribe, it checks that the five x64 VC++ DLLs are beside
@@ -330,8 +344,9 @@ To rerun it against existing installers on the runner (set
 
 ## GitHub Actions
 
-**Native library tests** runs the real Rust library suite for trusted pull
-requests and `main` pushes (see Native Windows Unit Tests above).
+**Native library tests** runs the Rust library suite on trusted pull request
+heads and `main` pushes that touch native code or tooling. It skips pull
+request heads under `release/`, which stage a candidate on push.
 
 **ClawScribe Windows Release** is the manual/reusable build workflow. All CI
 validation, installer builds, and native Windows diagnostics run exclusively on
@@ -383,8 +398,10 @@ and verification metadata remain in the local runner checkout's
 copy needed outputs locally before a later build replaces them. Dependency,
 SDK, and build caches also remain local, with Actions caching disabled.
 Draft builds upload to an explicitly requested draft GitHub Release instead.
-For disk pressure, manually dispatch **Summary chunking regression tests** with
-`inspect-runner-storage` enabled to report generated build sizes without tests.
+**Summary chunking regression tests** runs only on manual dispatch. The same
+workflow provides knowledge validation, answer evaluation and build storage
+inspection. Enable `inspect-runner-storage` to report generated build sizes
+without running tests.
 Its optional `prune-generated-caches` input clears only the workspace's Rust
 debug incremental cache and Next.js cache after rejecting paths or contents
 that contain links. Source, models, credentials, installers, and other build
@@ -400,19 +417,30 @@ volume for large evaluation model caches when available.
 Stable builds publish release assets and advance the `latest` update channel.
 The workflow builds sidecars, verifies icons, runs frontend checks, creates both
 installers, and then runs the required native regression suites and the
-packaged-binary acceptance before staging release assets. When **Native library
-tests** already passed for the exact build commit on a `main` push, a
-`windows-gpu` build reuses that result instead of compiling the library tests a
-second time, and `BUILD-METRICS.json` links the reused run. To get that reuse,
-let the `main` run for the release commit finish before pushing the
-`release/**` branch; otherwise the release runs the suite itself. A
-check-only run exercises those suites before packaging is attempted, so compile or behavioral failures can be resolved first.
+packaged-binary acceptance before staging release assets. A `windows-gpu`
+build can reuse **Native library tests** from a successful same-repository push
+or pull request for the exact build commit, provided the job and its `Run the
+native library tests` step both passed. The step name identifies runs that
+checked out the PR head. Dispatch runs are excluded because the API cannot
+verify the commit supplied as an input. `BUILD-METRICS.json` links a reused
+run. Without an eligible result, the release runs the suite. Check-only runs
+and synthetic MAI measurements always run their own tests.
 
 **Stage Windows release candidate** runs on `release/**` pushes and can be run
-manually. It validates frontend code, uses the designated local Windows GPU build, and
-requests a draft. A successful job named `validate` alone is not a successful
-Windows build; the native `stage` job must also succeed. Avoid pushing unrelated
-changes to a building release branch because concurrency cancels its prior run.
+manually. Its single `stage` job calls the Windows release workflow to typecheck
+and test the frontend, build and validate Windows GPU installers, and stage a
+draft. A new push cancels the previous run on that ref.
+
+**Release readiness** runs the isolated reference-document parser and
+child-process tests on manual dispatch or a trusted pull request that touches
+the document modules, the test harness or the workflow. The path filter also
+includes `knowledge/document_contract_tests.rs`, which the harness compiles, and
+`frontend/src-tauri/migrations/**`, which its tests embed with SQLx.
+
+**Windows script validation** uses the same path filters for trusted pull
+requests and `release/**` pushes. A new run cancels a superseded run for the
+same ref. **Windows Vulkan runtime validation** runs on `release/**` pushes
+that touch the loader script or its workflow, and on manual dispatch.
 
 The legacy cross-platform installer workflows have been retired. Disable their
 entries in GitHub Actions as well as historical automation workflows that can

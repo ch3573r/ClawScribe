@@ -24,10 +24,6 @@ on:
       capture-smoke-confirmed:
         type: boolean
         default: false
-      frontend-validated:
-        description: The caller already typechecked and tested the frontend at build-ref.
-        type: boolean
-        default: false
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -146,11 +142,10 @@ jobs:
           $commit = (git rev-parse HEAD).Trim()
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      # Native library tests runs the same release-profile suite through the
-      # same test script for every main push that touches native code. When it
-      # already passed for this exact commit with the same feature set, the
-      # release reuses that result instead of compiling the library a second
-      # time for its tests. Otherwise the release runs the suite itself.
+      # Reuse a successful native test step on the same-repository push or PR
+      # head for this exact commit and feature set. The step name identifies
+      # runs that checked out the PR head. Dispatch runs are excluded because
+      # the API does not expose their tested commit input.
       - name: Find passing native library tests for the build commit
         id: native_tests
         if: ${{ !inputs['check-only'] }}
@@ -171,15 +166,14 @@ jobs:
                   repo: context.repo.repo,
                   workflow_id: 'native-library-tests.yml',
                   head_sha: commit,
-                  event: 'push',
-                  branch: 'main',
                   status: 'success',
                   per_page: 20,
                 });
                 for (const run of data.workflow_runs) {
                   if (run.head_sha !== commit || run.conclusion !== 'success'
                       || run.path !== '.github/workflows/native-library-tests.yml'
-                      || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`) continue;
+                      || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`
+                      || (run.event !== 'push' && run.event !== 'pull_request')) continue;
                   const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
                     owner: context.repo.owner,
                     repo: context.repo.repo,
@@ -188,7 +182,7 @@ jobs:
                     per_page: 100,
                   });
                   const testJob = jobs.find(job => job.name === 'Native library tests');
-                  const testStep = testJob?.steps?.find(step => step.name === 'Run the required native library test groups');
+                  const testStep = testJob?.steps?.find(step => step.name === 'Run the native library tests');
                   if (testJob?.conclusion === 'success' && testStep?.conclusion === 'success') {
                     runUrl = run.html_url;
                     break;
@@ -243,6 +237,11 @@ jobs:
           # Node 20 reached end-of-life April 2026; 24 is the active LTS and
           # matches local development.
           node-version: '24.21.0'
+
+      - name: Reject private paths and committed secrets
+        if: ${{ !inputs['check-only'] }}
+        shell: pwsh
+        run: node scripts/verify-public-repo-safety.mjs
 
       - name: Prepare Windows installer version
         if: ${{ !inputs['check-only'] }}
@@ -378,9 +377,9 @@ jobs:
         shell: pwsh
         run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
 
-      # clean:false keeps target/ between runs. Whisper caches configured before
-      # the portable CPU profile fail the bundle gate; remove only those so the
-      # build script reruns. The gate still verifies every cache before bundling.
+      # clean:false keeps target/ between runs. Remove incompatible Whisper
+      # caches in debug and release so the affected build scripts rerun before
+      # native tests and bundling verify the portable CPU settings.
       - name: Remove host-tuned Whisper build caches
         shell: pwsh
         run: |
@@ -415,6 +414,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           .\frontend\scripts\verify-brand-icons.ps1 -FrontendRoot "frontend"
 
+      # The unoptimized library tests add a second dependency tree beside the
+      # installer's, so report a full volume plainly before the long build.
+      - name: Bound the local build cache and require free space
+        if: ${{ !inputs['check-only'] }}
+        shell: pwsh
+        run: ./frontend/scripts/limit-native-test-cache.ps1
+
       - name: Build release installers
         id: build_release
         if: ${{ !inputs['check-only'] }}
@@ -445,13 +451,29 @@ jobs:
           Remove-Item -LiteralPath "frontend\src-tauri\target\release\bundle\msi" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath "frontend\src-tauri\target\release\bundle\nsis" -Recurse -Force -ErrorAction SilentlyContinue
           cd frontend
-          pnpm install --frozen-lockfile
-          # A caller that already typechecked and tested this exact commit, such
-          # as the release candidate workflow's validate job, skips the repeat.
-          if ("${{ inputs['frontend-validated'] }}" -ne "true") {
-            pnpm typecheck
-            pnpm test
+          # Generated types for deleted routes would break the typecheck.
+          $generatedRouteTypes = Join-Path $PWD.Path '.next/types'
+          if (Test-Path -LiteralPath $generatedRouteTypes) {
+            $resolved = (Resolve-Path -LiteralPath $generatedRouteTypes).Path
+            $prefix = $PWD.Path.TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
+            if (-not $resolved.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Generated route types are outside the frontend workspace.'
+            }
+            $directory = Get-Item -LiteralPath $resolved -Force
+            while ($directory) {
+              if ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw 'Generated route types are inside a linked path.'
+              }
+              $directory = $directory.Parent
+            }
+            if (Get-ChildItem -LiteralPath $resolved -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
+              throw 'Generated route types contain a link.'
+            }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
           }
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
           $releaseConfig = (Resolve-Path -LiteralPath "src-tauri/tauri.windows-release.conf.json").Path
           if ($features) {
             pnpm exec tauri build --config $releaseConfig --no-bundle -- --locked --features $features
@@ -479,6 +501,11 @@ jobs:
           $featureArgs = @()
           if ($featureList.Count -gt 0) { $featureArgs = @("--features", ($featureList -join ",")) }
           .\frontend\scripts\test-windows-native.ps1 -Features ($featureList -join ",")
+
+      - name: Trim stale test executables after the native tests
+        if: ${{ always() && !inputs['check-only'] && steps.native_tests.outputs.passed_run == '' && steps.build_release.outcome == 'success' }}
+        shell: pwsh
+        run: ./frontend/scripts/limit-native-test-cache.ps1 -NoFailOnLowSpace
 
       # Unpacks both installers (nothing is installed), audits their VC++
       # dependencies, and runs the NSIS executable's self-test in two

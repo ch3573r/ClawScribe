@@ -5,12 +5,13 @@
 .DESCRIPTION
   The runner keeps Cargo's target directory between runs so builds stay
   incremental. Every compiled commit leaves another library test executable
-  (`app_lib-<hash>.exe` with its `.pdb` and `.d`) in `release/deps`, and a full
-  volume has already made installer builds fail. This script:
+  (`app_lib-<hash>.exe` with its `.pdb` and `.d`) in `debug/deps`. Older runs
+  left executables in `release/deps`, and a full volume has already made
+  installer builds fail. This script:
 
     1. keeps the newest -KeepTestExecutables test executables (by time) and
-       deletes only older `app_lib-<16 hex>.exe|pdb|d` files from the release
-       dependency folder, after checking that the folder and its parents are
+       deletes only older `app_lib-<16 hex>.exe|pdb|d` files in each of those
+       dependency folders, after checking that the folder and its parents are
        not links and that each file is a regular file;
     2. reports the free space of the volume that holds the Cargo target folder
        (which can differ from the checkout's volume) and of the checkout's
@@ -23,7 +24,7 @@
   touched; later builds recreate anything removed here.
 
 .PARAMETER KeepTestExecutables
-  How many of the newest library test executables to keep. Default 2.
+  How many of the newest library test executables to keep per folder. Default 2.
 
 .PARAMETER MinimumFreeGiB
   Free space each checked volume must have. Default 12.
@@ -51,11 +52,15 @@ if (-not $targetDirectory -or -not (Test-Path -LiteralPath $targetDirectory -Pat
     Write-Host "No Cargo target directory yet; nothing to trim."
 } else {
     $targetResolved = (Resolve-Path -LiteralPath $targetDirectory).Path
-    $deps = Join-Path $targetResolved "release/deps"
-    if (Test-Path -LiteralPath $deps -PathType Container) {
+    foreach ($relativeDeps in @("debug/deps", "release/deps")) {
+        $deps = Join-Path $targetResolved $relativeDeps
+        if (-not (Test-Path -LiteralPath $deps -PathType Container)) {
+            Write-Host "No $relativeDeps folder yet; nothing to trim."
+            continue
+        }
         $entry = Get-Item -LiteralPath $deps
         while ($null -ne $entry) {
-            if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "The release dependency path contains a link." }
+            if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "The $relativeDeps path contains a link." }
             $entry = $entry.Parent
         }
         $executables = @(Get-ChildItem -LiteralPath $deps -File -Filter "app_lib-*.exe" |
@@ -74,10 +79,8 @@ if (-not $targetDirectory -or -not (Test-Path -LiteralPath $targetDirectory -Pat
                 Remove-Item -LiteralPath $path -Force
             }
         }
-        Write-Host ("Kept {0} newest library test executables, removed {1} older ones ({2:N1} MiB)." -f
-            [Math]::Min($KeepTestExecutables, $executables.Count), $stale.Count, ($freed / 1MB))
-    } else {
-        Write-Host "No release dependency folder yet; nothing to trim."
+        Write-Host ("In {0}, kept {1} newest library test executables and removed {2} older ones ({3:N1} MiB)." -f
+            $relativeDeps, [Math]::Min($KeepTestExecutables, $executables.Count), $stale.Count, ($freed / 1MB))
     }
 }
 
