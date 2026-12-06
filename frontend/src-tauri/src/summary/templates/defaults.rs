@@ -57,8 +57,13 @@ const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
 /// Saving a built-in template without a change used to write a personal copy
 /// of it. Such a copy then hid every later improvement to that template. A
 /// personal file that still matches one of these is therefore not treated as
-/// an override. The list is closed: `save_template` no longer writes a copy
-/// that equals the built-in template.
+/// an override.
+///
+/// The list grows with every change to a template file: releases up to
+/// 0.72.0-preview.1 still wrote such copies, and a restored backup can bring
+/// one back, so the wording a template has today must be listed here on the
+/// day it is replaced. The test `a_changed_template_must_retire_its_old_wording`
+/// fails until that is done.
 const EARLIER_VERSIONS: &[(&str, &str)] = &[
     (
         "customer_discovery",
@@ -334,6 +339,75 @@ pub(super) mod tests {
                 serde_json::from_str(get_builtin_template(id).unwrap()).unwrap();
             assert!(matches_builtin(id, &current), "{id}");
             assert!(is_unchanged_builtin(id, &current), "{id}");
+        }
+    }
+
+    /// The wording every built-in template has today.
+    const CURRENT_VERSIONS: &[(&str, &str)] = &[
+        (
+            "customer_discovery",
+            "7f3a43e28d15f3bc03473a5838917e56a43ddcb5b0d56322f0406cb87f00e651",
+        ),
+        (
+            "daily_standup",
+            "e95571b25b2c41b93ec108e33dc4da2d0df38effad4b2fe83b800d8a3021ef2a",
+        ),
+        (
+            "executive_brief",
+            "ab0582f4dd7f6fd2aa14620643ec997359da84b55c026bf3f7896f5d49347045",
+        ),
+        (
+            "interview",
+            "0237850d92151ff8ab3a9db395e1d3498bccc475d1c3873a8f5bcbe8f7daa868",
+        ),
+        (
+            "one_on_one",
+            "4262b82b42cd4f2f4445260f3c00d77bc797c6ec52c7d615f9def5dfe25993fe",
+        ),
+        (
+            "project_sync",
+            "be7a1efc55ad4cd37760308bf030f7f0a0e71d3bdf8ef5ff5a855cb8f0f4ff5f",
+        ),
+        (
+            super::super::loader::PSYCHIATRIC_ID,
+            "548917c414fcf9d49ff3366ce6a4caf54b05d4159c3cdbe69387b620568be48a",
+        ),
+        (
+            "retrospective",
+            "34e42b5714ea81d8e5c54ce8a804cd14c51e83a3f6c7747a2dcd9bc204acb6ca",
+        ),
+        (
+            "sales_marketing_client_call",
+            "d6ec4b395bbea0f34fbec7aa7066a3c4e43c2628cf9488b945d1de8a07f18b09",
+        ),
+        (
+            "standard_meeting",
+            "acbda227166e05df944a04f57226e97ec520df921c65530ad22692f19a6dabc8",
+        ),
+        (
+            "technical_design_review",
+            "5701675c1bd996fb2ffd23e8eae1e03e127b81a7afb8713767289f98097a3c1c",
+        ),
+    ];
+
+    #[test]
+    fn a_changed_template_must_retire_its_old_wording() {
+        let mut pinned: Vec<&str> = CURRENT_VERSIONS.iter().map(|&(id, _)| id).collect();
+        let mut builtin = list_builtin_template_ids();
+        pinned.sort_unstable();
+        builtin.sort_unstable();
+        assert_eq!(pinned, builtin, "pin every built-in template exactly once");
+
+        for &(id, mark) in CURRENT_VERSIONS {
+            let current: Template =
+                serde_json::from_str(get_builtin_template(id).expect(id)).unwrap();
+            assert_eq!(
+                fingerprint(&current),
+                mark,
+                "The wording of {id} changed. Copies of the old wording exist on \
+                 users' machines and would hide this change: add the value pinned \
+                 here to EARLIER_VERSIONS, then pin the new one."
+            );
         }
     }
 
