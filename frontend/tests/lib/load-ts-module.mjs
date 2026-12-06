@@ -37,7 +37,9 @@ function resolveWithExtension(modulePath) {
   if (!resolved) {
     throw new Error(`Unable to resolve test module: ${modulePath}`);
   }
-  return resolved;
+  // Tests name the entry file relative to the frontend folder while imports
+  // resolve to absolute paths; one spelling keeps a file to one instance.
+  return path.resolve(resolved);
 }
 
 // Transpiling is the expensive part and its result depends only on the file,
