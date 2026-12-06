@@ -2,7 +2,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-export const trustedPullRequestCondition = "${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"OWNER\", \"MEMBER\", \"COLLABORATOR\"]'), github.event.pull_request.author_association)) }}";
+const trustedPullRequest = "github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"OWNER\", \"MEMBER\", \"COLLABORATOR\"]'), github.event.pull_request.author_association)";
+export const trustedPullRequestCondition = `\${{ github.event_name != 'pull_request' || (${trustedPullRequest}) }}`;
+const trustedNonReleasePullRequestCondition = `\${{ github.event_name != 'pull_request' || (${trustedPullRequest} && !startsWith(github.head_ref, 'release/')) }}`;
 const manualAnswerQaCondition = "${{ github.event_name == 'workflow_dispatch' && inputs.knowledge && inputs['answer-acceptance'] }}";
 const localRunner = '[self-hosted, Windows, X64, clawscribe]';
 
@@ -66,7 +68,8 @@ export function workflowPolicyErrors(name, source) {
       if (pullRequests) errors.push(`${label}: pull requests must use a guarded local job`);
       continue;
     }
-    if (pullRequests && ![trustedPullRequestCondition, manualAnswerQaCondition].includes(/^    if:[ \t]*(.*)$/m.exec(job.source)?.[1].trim())) {
+    const jobCondition = /^    if:[ \t]*(.*)$/m.exec(job.source)?.[1].trim();
+    if (pullRequests && ![trustedPullRequestCondition, trustedNonReleasePullRequestCondition, manualAnswerQaCondition].includes(jobCondition)) {
       errors.push(`${label}: exclude forks and untrusted authors before scheduling a pull-request job`);
     }
     const checkout = job.source.indexOf('uses: actions/checkout@');

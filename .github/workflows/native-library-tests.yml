@@ -2,7 +2,8 @@ name: Native library tests
 
 # Runs the real Rust library test suite through the release preflight's native
 # half (build-windows-release.ps1 -CheckOnly -NativeOnly: the same staging and the
-# same required test groups) for trusted pull requests and for pushes to main.
+# same required test groups) for trusted pull request heads and pushes to main.
+# The release candidate workflow covers release/** branches.
 # Everything runs on the designated local runner with its persistent,
 # size-bounded build caches; there are no hosted runners and no Actions caches.
 #
@@ -63,7 +64,7 @@ env:
 jobs:
   native-library-tests:
     name: Native library tests
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) && !startsWith(github.head_ref, 'release/')) }}
     runs-on: [self-hosted, Windows, X64, clawscribe]
     timeout-minutes: 90
     steps:
@@ -89,7 +90,7 @@ jobs:
         id: checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs['build-ref'] || github.sha }}
+          ref: ${{ inputs['build-ref'] || github.event.pull_request.head.sha || github.sha }}
           clean: false
           persist-credentials: false
 
@@ -166,9 +167,9 @@ jobs:
 
       # The release preflight's native half: a clean rebuild of the embedded
       # frontend assets, locked cargo check, sidecar and runtime staging, then
-      # every required native group in the release profile
+      # the unoptimized library tests with debug assertions
       # (test-windows-native.ps1 fails on a missing, empty or failing group).
-      - name: Run the required native library test groups
+      - name: Run the native library tests
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -189,6 +190,6 @@ jobs:
             '- Designated local runner identity verified',
             '- Pinned toolchain verified (Rust, LLVM, Vulkan SDK and loader)',
             '- Frontend assets rebuilt from this commit before the native build',
-            '- Locked native check and the required release-profile library test groups passed, including the self-test fixtures (migrate, import, loopback summary, reopen)',
-            '- Not exercised: the packaged executable and installer, live capture, speech models, real providers and the interface; see docs/windows-release.md'
+            '- Locked native check and unoptimized library tests with debug assertions passed, including the self-test fixtures (migrate, import, loopback summary, reopen)',
+            '- Installer builds and packaged-binary acceptance cover the optimized, LTO-linked executable. See docs/windows-release.md for live capture, speech models, provider and interface checks.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

@@ -14,6 +14,7 @@ const read = relative => readFileSync(path.join(root, relative), 'utf8').replace
 
 const nativeWorkflow = read('.github/workflows/native-library-tests.yml');
 const releaseWorkflow = read('.github/workflows/clawscribe-windows-release.yml');
+const nativeScript = read('frontend/scripts/test-windows-native.ps1');
 const acceptanceScript = read('frontend/scripts/test-packaged-acceptance.ps1');
 const toolchainScript = read('frontend/scripts/ensure-native-toolchain.ps1');
 const cacheScript = read('frontend/scripts/limit-native-test-cache.ps1');
@@ -40,9 +41,14 @@ test('native library tests run for trusted pull requests and main pushes on the 
   assert.deepEqual(workflowPolicyErrors('native-library-tests.yml', nativeWorkflow), []);
   assert.match(nativeWorkflow, /^on:\n  pull_request:\n/m);
   assert.match(nativeWorkflow, /^  push:\n    branches:\n      - main\n/m);
-  assert.ok(nativeWorkflow.includes(`if: ${trustedPullRequestCondition}`));
+  const nativePrCondition = trustedPullRequestCondition.replace(
+    'author_association)) }}', "author_association) && !startsWith(github.head_ref, 'release/')) }}",
+  );
+  assert.ok(nativeWorkflow.includes(`if: ${nativePrCondition}`));
   assert.ok(!nativeWorkflow.includes('pull_request_target'));
-  assert.match(nativeWorkflow, /build-windows-release\.ps1 -Feature windows-gpu -CheckOnly -NativeOnly/);
+  assert.match(stepBlock(nativeWorkflow, 'Checkout repository'), /ref: \$\{\{ inputs\['build-ref'\] \|\| github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
+  assert.match(stepBlock(nativeWorkflow, 'Run the native library tests'), /build-windows-release\.ps1 -Feature windows-gpu -CheckOnly -NativeOnly/);
+  assert.ok(stepBlock(nativeWorkflow, 'Generate native test summary').includes('$(git rev-parse HEAD)'));
   assert.match(nativeWorkflow, /limit-native-test-cache\.ps1\n/);
   assert.match(nativeWorkflow, /limit-native-test-cache\.ps1 -NoFailOnLowSpace/);
   const cleanup = nativeWorkflow.slice(nativeWorkflow.indexOf('- name: Trim stale test executables'), nativeWorkflow.indexOf('- name: Generate native test summary'));
@@ -65,8 +71,32 @@ test('normal validation builds and lints the frontend and runs the unfiltered na
   const validation = read('.github/workflows/pr-main-check.yml');
   assert.match(validation, /- name: Lint frontend\n +working-directory: frontend\n +run: pnpm run lint/);
   assert.match(validation, /- name: Build frontend\n +if: .*github.event_name != 'workflow_dispatch'/);
-  const native = read('frontend/scripts/test-windows-native.ps1');
-  assert.match(native, /& \$testExecutable --test-threads=1\n/);
+  assert.match(nativeScript, /& \$testExecutable --test-threads=1\n/);
+});
+
+test('the app library uses the built-in test profile and keeps the release sidecar test', () => {
+  const compile = nativeScript.split('\n').find(line => line.includes('--lib --no-run'));
+  assert.match(compile, /& cargo test --locked --manifest-path \$manifest @featureArgs --lib --no-run --message-format=json-render-diagnostics$/);
+  assert.doesNotMatch(compile, /--release|--profile/);
+  assert.match(nativeScript, /cargo test -p llama-helper --release --locked/);
+  for (const [variable, value] of [
+    ['CARGO_INCREMENTAL', '0'],
+    ['CARGO_PROFILE_TEST_DEBUG', 'line-tables-only'],
+    ['CARGO_PROFILE_DEV_DEBUG', 'line-tables-only'],
+  ]) {
+    const saved = new RegExp(`^\\s*\\$(\\w+) = \\$env:${variable}$`, 'm').exec(nativeScript);
+    assert.ok(saved && nativeScript.includes(`$env:${variable} = "${value}"`), variable);
+    assert.ok(nativeScript.includes(`$env:${variable} = $${saved[1]}`), variable);
+  }
+});
+
+test('native test timings cover compilation, the suite and the FFmpeg fixture', () => {
+  assert.match(nativeScript, /\[System\.Diagnostics\.Stopwatch\]::StartNew\(\)/);
+  for (const phase of ['compile', 'run', 'fixture']) {
+    assert.match(nativeScript, new RegExp(`Write-NativeTestTiming "native_test_${phase}_seconds"`));
+  }
+  assert.match(nativeScript, /Write-Host \$line/);
+  assert.match(nativeScript, /if \(\$env:GITHUB_STEP_SUMMARY\) \{\n\s+"- \$line" \| Out-File .*\$env:GITHUB_STEP_SUMMARY .* -Append/);
 });
 
 test('NSIS removes only ClawScribe startup values on uninstall and preserves them on update', () => {
@@ -157,6 +187,25 @@ const stepBlock = (source, name) => {
   return source.slice(start, next < 0 ? undefined : next);
 };
 
+test('release reuse requires successful native tests on the exact same-repository push or PR head', () => {
+  const lookup = stepBlock(releaseWorkflow, 'Find passing native library tests for the build commit');
+  const request = lookup.match(/listWorkflowRuns\(\{([\s\S]+?)\}\)/)?.[1];
+  assert.match(request, /workflow_id: 'native-library-tests\.yml'/);
+  assert.match(request, /head_sha: commit/);
+  assert.match(request, /status: 'success'/);
+  assert.doesNotMatch(request, /\b(?:event|branch):/);
+  assert.match(lookup, /feature === 'windows-gpu' && !measuringMai/);
+  assert.match(lookup, /run\.head_sha !== commit \|\| run\.conclusion !== 'success'/);
+  assert.match(lookup, /run\.path !== '\.github\/workflows\/native-library-tests\.yml'/);
+  assert.ok(lookup.includes('run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`'));
+  assert.match(lookup, /\|\| \(run\.event !== 'push' && run\.event !== 'pull_request'\)\) continue;/);
+  assert.match(lookup, /jobs\.find\(job => job\.name === 'Native library tests'\)/);
+  assert.match(lookup, /steps\?\.find\(step => step\.name === 'Run the native library tests'\)/);
+  assert.match(lookup, /testJob\?\.conclusion === 'success' && testStep\?\.conclusion === 'success'/);
+  assert.match(lookup, /catch \(error\) \{\n.*the release runs the suite.*\n\s+runUrl = '';/);
+  assert.match(stepBlock(releaseWorkflow, 'Run native summary and resource regression tests'), /steps\.native_tests\.outputs\.passed_run == ''/);
+});
+
 test('the native workflow verifies the pinned toolchain instead of installing it on every run', () => {
   assert.ok(!/choco\s+install/i.test(nativeWorkflow), 'no package installs in the workflow');
   assert.ok(!nativeWorkflow.includes('dtolnay/rust-toolchain'), 'no per-run Rust install');
@@ -230,6 +279,68 @@ test('the native workflow checks the volume that holds the Cargo target folder',
   assert.match(cacheScript, /DriveType -ne \[System\.IO\.DriveType\]::Fixed/);
   assert.match(cacheScript, /\[A-Za-z\]:\\\\\$/);
   assert.ok(!/DriveInfo\]::new\(\$root\)\s*\n\s*\$freeGiB/.test(cacheScript));
+});
+
+test('the native cache keeps the newest test executables per debug and release dependency folder', () => {
+  assert.match(cacheScript, /foreach \(\$relativeDeps in @\("debug\/deps", "release\/deps"\)\) \{/);
+  assert.match(cacheScript, /Join-Path \$targetResolved \$relativeDeps/);
+  assert.match(cacheScript, /Where-Object \{ \$_\.Name -match '\^app_lib-\[0-9a-f\]\{16\}\\\.exe\$' \}/);
+  assert.match(cacheScript, /Sort-Object LastWriteTimeUtc -Descending\)\n\s+\$stale = @\(\$executables \| Select-Object -Skip \$KeepTestExecutables\)/);
+  assert.match(cacheScript, /@\("exe", "pdb", "d"\)/);
+  assert.match(cacheScript, /if \(\$entry\.Attributes -band \[System\.IO\.FileAttributes\]::ReparsePoint\) \{ throw/);
+  assert.match(cacheScript, /if \(\$file\.Attributes -band \[System\.IO\.FileAttributes\]::ReparsePoint\) \{ continue \}/);
+});
+
+test('Whisper cache cleanup covers the application debug and release builds', () => {
+  const portability = read('frontend/scripts/verify-windows-portability.mjs');
+  assert.match(portability, /staleProfiles = \[profile, join\(metadata\.target_directory, 'debug'\)\];/);
+  assert.match(portability, /const removed = staleProfiles\.flatMap\(removeStaleCaches\);/);
+  // The bundle hook passes no folder and must judge only what the installer
+  // links: a developer's own debug build is not built for the portable baseline.
+  assert.match(portability, /Verified \$\{verifyProfile\(profile\)\} Whisper build cache\(s\)/);
+  for (const workflow of [nativeWorkflow, releaseWorkflow]) {
+    assert.match(stepBlock(workflow, 'Remove host-tuned Whisper build caches'), /verify-windows-portability\.mjs --remove-stale/);
+  }
+  assert.ok(nativeScript.includes('"verify-windows-portability.mjs") (Split-Path -Parent $testDirectory)'));
+});
+
+test('release candidates validate the frontend inside the single stage job', () => {
+  const candidate = read('.github/workflows/windows-candidate.yml');
+  const jobs = candidate.slice(candidate.indexOf('\njobs:'));
+  assert.deepEqual([...jobs.matchAll(/^  ([\w-]+):$/gm)].map(match => match[1]), ['stage']);
+  assert.match(jobs, /uses: \.\/\.github\/workflows\/clawscribe-windows-release\.yml/);
+  assert.ok(!candidate.includes('frontend-validated') && !releaseWorkflow.includes('frontend-validated'));
+  assert.match(stepBlock(releaseWorkflow, 'Reject private paths and committed secrets'), /node scripts\/verify-public-repo-safety\.mjs/);
+  const build = stepBlock(releaseWorkflow, 'Build release installers');
+  assert.match(build, /pnpm install --frozen-lockfile\n\s+pnpm typecheck\n\s+pnpm test/);
+  assert.ok(build.includes("Join-Path $PWD.Path '.next/types'"));
+  const cleanup = build.indexOf('Remove-Item -LiteralPath $resolved -Recurse -Force');
+  assert.ok(cleanup >= 0 && cleanup < build.indexOf('pnpm typecheck'));
+});
+
+test('release readiness runs only the reference document harness on its PR paths or dispatch', () => {
+  const readiness = read('.github/workflows/release-readiness.yml');
+  assert.match(readiness, /^on:\n  pull_request:\n    paths:\n((?:      - .*\n)+)  workflow_dispatch:$/m);
+  const paths = [...readiness.matchAll(/^      - '([^']+)'$/gm)].map(match => match[1]);
+  assert.deepEqual(paths.sort(), [
+    '.github/workflows/release-readiness.yml',
+    'frontend/scripts/test-reference-documents.ps1',
+    'frontend/src-tauri/migrations/**',
+    'frontend/src-tauri/src/knowledge/document_contract_tests.rs',
+    'frontend/src-tauri/src/knowledge/documents/**',
+  ]);
+  assert.match(readiness, /jobs:\n  documents:/);
+  assert.doesNotMatch(readiness, /^  core:/m);
+  assert.match(readiness, /run: \.\/frontend\/scripts\/test-reference-documents\.ps1/);
+});
+
+test('Windows script validation filters release pushes and cancels superseded runs', () => {
+  const validation = read('.github/workflows/windows-script-validation.yml');
+  const paths = [...validation.matchAll(/^    paths: (.+)$/gm)].map(match => match[1]);
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0], paths[1]);
+  assert.match(validation, /push:\n    branches: \['release\/\*\*'\]/);
+  assert.ok(validation.includes('group: windows-script-validation-${{ github.ref }}\n  cancel-in-progress: true'));
 });
 
 // ---- packaged acceptance: isolation, failure reporting, cleanup -------------------------
@@ -391,6 +502,7 @@ test('the staging script only ever writes to a fresh folder of its own', () => {
 test('the registered loader validation has a bounded read-only verify mode', () => {
   const loader = read('.github/workflows/windows-native-loader-diagnostics.yml');
   assert.deepEqual(workflowPolicyErrors('windows-native-loader-diagnostics.yml', loader), []);
+  assert.match(loader, /push:\n    branches: \['release\/\*\*'\]/);
   assert.match(loader, /^permissions:\n  contents: read\n/m);
   assert.match(loader, /workflow_dispatch:\n    inputs:\n      verify-only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
   assert.match(loader, /timeout-minutes: 10/);

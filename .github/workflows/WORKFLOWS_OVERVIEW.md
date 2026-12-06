@@ -9,14 +9,21 @@ in repository settings, never in committed files.
 
 | Workflow | Trigger | Execution and output |
 | --- | --- | --- |
-| `clawscribe-windows-release.yml` | Manual or reusable call | Local Windows runner; checks or installers (with packaged-binary acceptance of the unpacked installer); explicit draft/publish options. Reuses a passing `main` Native library tests run for the same commit instead of running the native suite again. The Vulkan SDK comes from the local `.github/actions/vulkan-sdk` action: a matching SDK is reused, otherwise it is staged in its own per-version folder and never over the runner's own SDK |
-| `native-library-tests.yml` | Trusted pull request or `main` push on native paths, or manual with a commit SHA (optionally `provision-toolchain`) | Local Windows runner; verifies the pinned toolchain (installs only on a manual provisioning run), rebuilds the embedded frontend assets, runs the locked native check and the required release-profile Rust library test groups; size-bounded local build cache |
-| `windows-candidate.yml` | `release/**` push or manual | Local Windows frontend checks, then the Windows GPU build and a draft release |
-| `windows-native-loader-diagnostics.yml` | Selected trusted branch pushes or manual | Local Windows runner; native Vulkan loader fixture |
+| `clawscribe-windows-release.yml` | Manual or reusable call | Frontend checks, Windows installers and packaged-binary acceptance, with optional draft or publication. Can reuse successful native tests for the exact commit from a same-repository push or pull request. The local Vulkan SDK action reuses a matching SDK or stages it in a per-version folder. |
+| `native-library-tests.yml` | Trusted pull request or `main` push on native paths, or manual with a commit SHA (optionally `provision-toolchain`) | Tests the pull request head and skips heads on `release/**`. Verifies the pinned toolchain, rebuilds the embedded frontend assets, runs the locked native check and runs the unoptimized Rust library suite with debug assertions. |
+| `windows-candidate.yml` | `release/**` push or manual | One release workflow job checks the frontend, builds and validates the Windows GPU installers, and stages a draft. |
+| `windows-native-loader-diagnostics.yml` | `release/**` push on loader paths or manual | Native Vulkan loader fixture and a manual read-only verification mode. |
 | `pr-main-check.yml` | Trusted pull request, `main` push, or manual | Local Windows safety, version, frontend typecheck and helper tests |
-| `release-readiness.yml` | Selected pushes, trusted pull-request paths, or manual | Local Windows isolated Rust module regressions |
-| `summary-chunking-tests.yml` | Relevant trusted pull-request/`main` paths or manual | Local Windows isolated chunker tests |
-| `windows-script-validation.yml` | Relevant trusted pull-request paths or release branch pushes | Local Windows PowerShell syntax and repository safety checks |
+| `release-readiness.yml` | Trusted pull request on document-test paths or manual | Isolated reference-document parser and child-process tests. |
+| `summary-chunking-tests.yml` | Manual | Isolated chunker tests, knowledge validation, answer evaluation, or build storage inspection. |
+| `windows-script-validation.yml` | Trusted pull request or `release/**` push on matching Windows script paths | PowerShell syntax, Vulkan SDK and VC++ runtime fixtures, and repository safety. New runs cancel superseded runs for the same ref. |
+
+The app's library unit tests use Cargo's built-in test profile in `target/debug`.
+Installer builds compile and link the optimized program with thin LTO. The
+packaged-binary acceptance step runs its `--self-test` against the unpacked
+installer. For release reuse, the native test job and its `Run the native library
+tests` step must both have succeeded. Workflow dispatch runs are excluded because
+the tested commit comes from an input the run lookup cannot verify.
 
 Hosted validation is disabled as a cost policy, including for this public
 repository. PR jobs are scheduled only for same-repository branches authored by

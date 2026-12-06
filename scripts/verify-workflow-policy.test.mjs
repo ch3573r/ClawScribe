@@ -56,6 +56,21 @@ test('allows only same-repository pull requests from trusted authors', () => {
   }
 });
 
+test('allows excluding release PRs without weakening the repository or author checks', () => {
+  const condition = trustedPullRequestCondition.replace(
+    'author_association)) }}', "author_association) && !startsWith(github.head_ref, 'release/')) }}",
+  );
+  const guarded = `    if: ${condition}\n${localJob}`;
+  assert.deepEqual(workflowPolicyErrors('fixture.yml', fixture(guarded, 'pull_request:')), []);
+  for (const unsafe of [
+    guarded.replace('github.event.pull_request.head.repo.full_name == github.repository', 'true'),
+    guarded.replace('github.event.pull_request.author_association', "'OWNER'"),
+    guarded.replace('&& !startsWith', '|| !startsWith'),
+  ]) {
+    assert.ok(workflowPolicyErrors('fixture.yml', fixture(unsafe, 'pull_request:')).some(error => error.includes('exclude forks')));
+  }
+});
+
 test('rejects privileged PR triggers and unguarded reusable PR jobs', () => {
   assert.ok(workflowPolicyErrors('fixture.yml', fixture(localJob, 'pull_request_target:')).some(error => error.includes('pull_request_target')));
   assert.ok(workflowPolicyErrors('fixture.yml', fixture('    uses: ./.github/workflows/clawscribe-windows-release.yml\n', 'pull_request:')).some(error => error.includes('guarded local job')));

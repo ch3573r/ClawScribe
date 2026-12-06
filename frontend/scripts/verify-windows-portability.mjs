@@ -52,16 +52,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const removeStale = process.argv.includes('--remove-stale');
     let profile = process.argv.slice(2).find(argument => argument !== '--remove-stale');
+    let staleProfiles = [profile];
     if (!profile) {
       const frontend = resolve(dirname(fileURLToPath(import.meta.url)), '..');
       const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1',
         '--manifest-path', join(frontend, 'src-tauri', 'Cargo.toml')], { encoding: 'utf8' }));
       profile = join(metadata.target_directory, 'release');
+      // The library tests link the debug build, the installer the release build.
+      staleProfiles = [profile, join(metadata.target_directory, 'debug')];
     }
     if (removeStale) {
-      const removed = removeStaleCaches(profile);
+      const removed = staleProfiles.flatMap(removeStaleCaches);
       console.log(removed.length ? `Removed incompatible Whisper build cache(s): ${removed.join(', ')}` : 'No incompatible Whisper build caches found.');
     } else {
+      // Without a folder this is the bundle hook: it checks what the installer
+      // links. The native test script passes the folder of its own executable.
       console.log(`Verified ${verifyProfile(profile)} Whisper build cache(s) for Windows CPU portability.`);
     }
   } catch (error) {

@@ -2,7 +2,7 @@ name: Windows Vulkan runtime validation
 
 on:
   push:
-    branches: ['fix/0.5.36-native-loader', 'release/**']
+    branches: ['release/**']
     paths: ['frontend/scripts/ensure-windows-vulkan-runtime.ps1', '.github/workflows/windows-native-loader-diagnostics.yml']
   workflow_dispatch:
     inputs:
