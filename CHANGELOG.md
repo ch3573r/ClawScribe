@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.72.1-preview.1
+
+- A built-in summary template that was saved without a change no longer hides later improvements to that template. Earlier versions wrote such copies, which kept the old bullet wording, so 0.72.0-preview.1 showed no action item table for them.
+- Saving a built-in template unchanged stores no copy. A template you really edited is kept as it is; use Reset template to get the new wording.
+- The formatting example in the template editor is a multi-line field.
+- Windows GPU prerelease for manual evaluation. Stable updates remain on 0.71.0. Runtime/updater version: 0.72.1. See the [preview notes](docs/releases/0.72.1-preview.1.md).
+
 ## 0.72.0-preview.1
 
 - Action items are a Task, Owner, Due table again in the ten bundled templates with an action section; an unknown owner or date is an empty cell, and only tasks that remain after the meeting are listed. Existing summaries keep their bullets until regenerated.
