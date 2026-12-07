@@ -14,11 +14,12 @@ the 0.68.0 to 0.70.0 previews to stable. See the
 [release notes](docs/releases/0.71.0.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
 
-**0.72.0-preview.1** writes action items as a Task, Owner, Due table again and
-fixes defects found in a review of the whole codebase. It is a prerelease for
-manual evaluation; the stable update stays on 0.71.0. See the
-[preview notes](docs/releases/0.72.0-preview.1.md). Its installer filenames use
-numeric version `0.72.0`, as required by existing preview updaters.
+**0.72.1-preview.1** makes the action item table of 0.72.0-preview.1 appear
+when an unchanged copy of a built-in template was saved earlier, which hid the
+new template. It is a prerelease for manual evaluation; the stable update stays
+on 0.71.0. See the [preview notes](docs/releases/0.72.1-preview.1.md). Its
+installer filenames use numeric version `0.72.1`, as required by existing
+preview updaters.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),
