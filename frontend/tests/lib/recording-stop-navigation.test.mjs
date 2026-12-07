@@ -35,7 +35,7 @@ async function stopOn(location, { autoSummary = true, newRecording = false, fail
       sonner: { toast: Object.fromEntries(['success', 'warning', 'error'].map(kind => [
         kind, (title, options) => toasts.push({ kind, title, options }),
       ])) },
-      '@/contexts/TranscriptContext': { useTranscripts: () => ({
+      '@/contexts/TranscriptContext': { useTranscriptActions: () => ({
         transcriptsRef: { current: [] }, flushBuffer: noop, clearTranscripts: () => { clearCount++; },
         markMeetingAsSaved: async id => cache.push(id),
       }) },

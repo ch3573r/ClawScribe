@@ -548,6 +548,30 @@ mod tests {
         assert_eq!(expand_tags("[S1 S2]", &sources), "[S1 S2]");
     }
 
+    #[test]
+    fn source_tags_inside_action_table_cells_expand_attach_and_strip() {
+        let sources = vec![SummarySource {
+            key: "0123456789abcdef01234567".into(),
+            transcript_id: "t1".into(),
+            transcript_ids: vec!["t1".into()],
+            fingerprint: "v2:".into(),
+            timestamp: Some(157.0),
+        }];
+        let table = "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send A \\| B notes [S1 00:02:37] | | |";
+        let mut result = serde_json::json!({ "markdown": table });
+        attach(&mut result, &sources);
+        let expanded = result["markdown"].as_str().unwrap();
+        assert_eq!(
+            expanded,
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send A \\| B notes [00:02:37](#clawscribe-source-0123456789abcdef01234567) | | |"
+        );
+        assert_eq!(result["summary_sources"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            strip_source_links(expanded),
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send A \\| B notes (00:02:37) | | |"
+        );
+    }
+
     #[tokio::test]
     async fn passages_keep_annotation_small_and_expand_only_known_tags() {
         let pool = crate::database::transcript_edits::tests::fixture().await;

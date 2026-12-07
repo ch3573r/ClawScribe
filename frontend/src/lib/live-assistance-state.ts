@@ -36,10 +36,21 @@ export interface LiveAssistanceDependencies {
   uuid(): string;
 }
 
+type SnapshotMetadata = Omit<LiveSnapshot, 'segments'>;
+
 function snapshotMetadata({
   session_id, recording_generation, finalized_through_seconds, transcription_incomplete, transcription_available,
-}: LiveSnapshot): Omit<LiveSnapshot, 'segments'> {
+}: LiveSnapshot): SnapshotMetadata {
   return { session_id, recording_generation, finalized_through_seconds, transcription_incomplete, transcription_available };
+}
+
+function sameSnapshotMetadata(a: SnapshotMetadata | null, b: SnapshotMetadata): boolean {
+  return a !== null
+    && a.session_id === b.session_id
+    && a.recording_generation === b.recording_generation
+    && a.finalized_through_seconds === b.finalized_through_seconds
+    && a.transcription_incomplete === b.transcription_incomplete
+    && a.transcription_available === b.transcription_available;
 }
 
 /** One app-owned store; route subscribers never own native events or requests. */
@@ -63,6 +74,8 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
   let referenceRevision = 0;
   let snapshotRevision = 0;
   let recording = 'idle';
+  let sessionRecordingMode: string | null = null;
+  let configuredRecordingMode = 'live';
   let lifecycleRevision = 0;
   let lifecycleOwner: RecordingIdentity | null = null;
   let stoppedGeneration: string | null = null;
@@ -70,10 +83,39 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
   let connectionRevision = 0;
   let reading: Promise<void> | null = null;
   let refreshQueued = false;
+  let stopInterval: (() => void) | null = null;
   type StartCheck = { identity: RecordingIdentity; version: number; phase: number; connection: number };
   let queuedStart: StartCheck | null = null;
   let retryStart: StartCheck | null = null;
   let pending: { id: string; sessionId: string; promise: Promise<void> } | null = null;
+  const isAudioOnly = () =>
+    (sessionRecordingMode ?? configuredRecordingMode) === 'audio_only'
+    || (state.snapshot !== null && !state.snapshot.transcription_available);
+  const shouldPoll = () =>
+    connected
+    && subscribers.size > 0
+    && !isAudioOnly()
+    && (Boolean(state.sessionId) || recording === 'recording')
+    && !['stopping', 'processing', 'saving', 'completed', 'error'].includes(recording);
+  const syncPolling = () => {
+    if (shouldPoll()) {
+      if (!stopInterval) {
+        stopInterval = dependencies.interval(() => {
+          if (!retryStart && shouldPoll()) void refresh();
+        }, 5000);
+      }
+    } else if (stopInterval) {
+      stopInterval();
+      stopInterval = null;
+    }
+  };
+  const applySnapshot = (snapshot: LiveSnapshot) => {
+    const next = snapshotMetadata(snapshot);
+    if (state.snapshotError !== null || !sameSnapshotMetadata(state.snapshot, next)) {
+      update({ snapshot: next, snapshotError: null });
+    }
+    syncPolling();
+  };
   const current = (version: number, sessionId: string | null) =>
     generation === version && state.sessionId === sessionId;
   const cancel = (showFailure = true) => {
@@ -89,6 +131,7 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
   };
   const clearSession = () => {
     retryStart = null;
+    sessionRecordingMode = null;
     generation++;
     snapshotRevision++;
     documentRevision++;
@@ -97,11 +140,15 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
     update({ sessionId: null, snapshot: null, messages: [], documentSharing: false,
       documentSharingBusy: false, documents: [], documentsLoading: false,
       meetingIds: [], documentIds: [], error: null, snapshotError: null, referenceError: null });
+    syncPolling();
   };
   const startSession = (id: string) => {
     if (state.sessionId === id) return;
+    const preservedMode = sessionRecordingMode;
     clearSession();
+    sessionRecordingMode = preservedMode;
     update({ sessionId: id });
+    syncPolling();
     const version = generation;
     const revision = documentRevision;
     void service.documentSharing({ kind: 'live', id }).then(enabled => {
@@ -140,7 +187,7 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
       lifecycleOwner = identity;
       if (!state.sessionId) startSession(snapshot.session_id);
       // Text is native evidence only. Retain bounded metadata, never a second UI transcript.
-      update({ snapshot: snapshotMetadata(snapshot), snapshotError: null });
+      applySnapshot(snapshot);
     }).catch(() => {
       if (generation === version && snapshotRevision === revision && lifecycleRevision === phase && state.sessionId)
         update({ snapshotError: 'Could not read finalized transcript status. Retry before asking.' });
@@ -186,13 +233,24 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
       lifecycleRevision++;
       snapshotRevision++;
       startSession(identity.id);
-      update({ snapshot: snapshotMetadata(snapshot), snapshotError: null });
+      applySnapshot(snapshot);
     }).catch(() => failedStart(candidate)).finally(() => finishRead(work));
     reading = work;
   }
   const api = {
     getSnapshot: () => state,
-    subscribe(callback: () => void) { subscribers.add(callback); return () => { subscribers.delete(callback); }; },
+    subscribe(callback: () => void) {
+      const wasEmpty = subscribers.size === 0;
+      subscribers.add(callback);
+      syncPolling();
+      if (wasEmpty && shouldPoll() && !retryStart) {
+        void refresh();
+      }
+      return () => {
+        subscribers.delete(callback);
+        syncPolling();
+      };
+    },
     connect() {
       if (connected) return () => {};
       connected = true;
@@ -218,6 +276,9 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
         // Supersede older native work before awaiting any canonical result.
         lifecycleOwner = identity;
         clearSession();
+        if (payload.recording_mode === 'audio_only' || payload.recording_mode === 'live') {
+          sessionRecordingMode = payload.recording_mode;
+        }
         queuedStart = { identity, version: generation, phase: lifecycleRevision, connection };
         verifyStart();
       });
@@ -247,14 +308,14 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
       // Covers an active backend recording after a WebView reload. Events are
       // registered first and every read is guarded against a newer lifecycle.
       void refresh();
-      const stopInterval = dependencies.interval(() => { if (!retryStart && (state.sessionId || recording === 'recording')) void refresh(); }, 5000);
+      syncPolling();
       return () => {
         if (disposed || connection !== connectionRevision) return;
         disposed = true;
         connected = false;
         queuedStart = null;
         refreshQueued = false;
-        stopInterval();
+        syncPolling();
         unlisteners.forEach(unlisten => unlisten());
         recording = 'idle';
         clearSession();
@@ -266,11 +327,17 @@ export function createLiveAssistanceStore(dependencies: LiveAssistanceDependenci
       retryStart = null;
       lifecycleRevision++;
       recording = status;
+      syncPolling();
       if (status === 'recording') void refresh();
       else if (status !== 'starting') {
         retireOwner();
         clearSession();
       }
+    },
+    setRecordingMode(mode: string) {
+      if (configuredRecordingMode === mode) return;
+      configuredRecordingMode = mode;
+      syncPolling();
     },
     configureProvider(provider: string, model: string) {
       if (state.provider === provider && state.model === model) return;

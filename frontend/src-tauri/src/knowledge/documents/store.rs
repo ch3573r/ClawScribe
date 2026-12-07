@@ -42,7 +42,16 @@ pub async fn publish(
             return Err(DocumentError::Malformed);
         }
     }
-    let mut tx = cancellable(cancel, pool.begin()).await?;
+    // Only the pool wait is raced against cancellation. SQLx acknowledges a
+    // custom BEGIN before it returns the transaction, and dropping it in between
+    // would hand the connection back to the pool with the write lock held. The
+    // BEGIN itself is bounded by the busy timeout.
+    use sqlx::Connection as _;
+    let mut connection = cancellable(cancel, pool.acquire()).await?;
+    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    if cancel.is_cancelled() {
+        return Err(DocumentError::Cancelled);
+    }
     let exists: bool = cancellable(
         cancel,
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM active_meetings WHERE id=?)")
@@ -190,7 +199,7 @@ pub(crate) async fn delete_unattached(
     Ok(storage)
 }
 pub async fn delete(pool: &SqlitePool, meeting: &str, id: &str) -> Result<String, DocumentError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     read_attachment(&mut *tx, meeting, id).await?;
     let storage: String =
         sqlx::query_scalar("SELECT storage_name FROM knowledge_documents WHERE id=?")

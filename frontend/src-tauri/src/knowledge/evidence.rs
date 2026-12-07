@@ -279,10 +279,9 @@ pub async fn preceding_questions(
         if job.revision != passage.evidence.source_revision {
             continue;
         }
-        let (_, total) = super::store::body_window(
+        let total = super::store::body_len_foreground(
             pool,
             &super::store::SelectedRow::for_job(&job, transcript_ids[0].clone()),
-            0,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -741,5 +740,93 @@ mod tests {
         let restored = resolve(&pool, &passage.evidence).await.unwrap();
         assert_eq!(restored.status, EvidenceStatus::Stale);
         assert!(restored.passage.is_none());
+    }
+
+    #[tokio::test]
+    async fn foreground_body_reads_and_preceding_questions_succeed_during_inference() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO meetings(id,title,created_at,updated_at)
+             VALUES ('fixture','Public fixture','2026-09-01','2026-09-01')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time)
+             VALUES ('q1','fixture','Sind wir bereit?','00:10',10),
+                    ('a1','fixture','Ja.','00:14',14)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let job: store::SourceJob = sqlx::query_as(
+            "SELECT id AS source_id,meeting_id,revision,generation
+             FROM knowledge_sources WHERE meeting_id='fixture'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let frozen = retrieval::freeze_scope(
+            &pool,
+            &KnowledgeScope::Meeting {
+                meeting_id: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let _busy = crate::audio::inference::claim_job().unwrap();
+
+        let q_row = store::SelectedRow::for_job(&job, "q1".into());
+        let a_row = store::SelectedRow::for_job(&job, "a1".into());
+        assert_eq!(
+            store::body_window(&pool, &q_row, 0).await,
+            Err(KnowledgeError::Busy)
+        );
+        let (q_text, q_total) = store::body_window_foreground(&pool, &q_row, 0)
+            .await
+            .unwrap();
+        assert_eq!(q_text, "Sind wir bereit?");
+        assert_eq!(q_total, q_text.len());
+        assert_eq!(
+            store::body_len_foreground(&pool, &a_row).await.unwrap(),
+            "Ja.".len()
+        );
+
+        let q_passage = store::materialize(
+            &pool,
+            &q_row,
+            TextSpan {
+                transcript_id: "q1".into(),
+                start_byte: 0,
+                end_byte: q_total,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let a_passage = store::materialize(
+            &pool,
+            &a_row,
+            TextSpan {
+                transcript_id: "a1".into(),
+                start_byte: 0,
+                end_byte: "Ja.".len(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let contexts = preceding_questions(&pool, &frozen, &[q_passage, a_passage])
+            .await
+            .unwrap();
+        assert_eq!(contexts, vec![None, Some(1)]);
     }
 }

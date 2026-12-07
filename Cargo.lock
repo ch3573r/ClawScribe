@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "clawscribe"
-version = "0.71.0"
+version = "0.72.0-preview.1"
 dependencies = [
  "anyhow",
  "argon2",

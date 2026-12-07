@@ -1,6 +1,6 @@
 {
     "name": "clawscribe",
-    "version": "0.71.0",
+    "version": "0.72.0-preview.1",
     "private": true,
     "scripts": {
         "dev": "next dev -p 3118",

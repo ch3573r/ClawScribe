@@ -3,7 +3,6 @@
 import { useRef, useReducer, useState, startTransition, useEffect, memo, useMemo, useCallback, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
-import { useTranscriptStreaming } from "@/hooks/useTranscriptStreaming";
 import { formatTranscriptDisplayText } from "@/lib/transcriptDisplay";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
@@ -87,6 +86,102 @@ export interface VirtualizedTranscriptViewProps {
 
 // Threshold for enabling virtualization (below this, use simple rendering)
 const VIRTUALIZATION_THRESHOLD = 10;
+const STREAM_DURATION_MS = 800;
+const STREAM_INITIAL_CHARS = 5;
+
+function prefersReducedMotion(): boolean {
+    return (
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+}
+
+// Isolated typewriter reveal for the single newest live segment so animation frames
+// never re-render VirtualizedTranscriptView or sibling transcript rows.
+const StreamingTranscriptText = memo(function StreamingTranscriptText({
+    text,
+    onComplete,
+}: {
+    text: string;
+    onComplete: () => void;
+}) {
+    const [visibleCount, setVisibleCount] = useState(() =>
+        Math.min(STREAM_INITIAL_CHARS, text.length)
+    );
+    const onCompleteRef = useRef(onComplete);
+    onCompleteRef.current = onComplete;
+
+    useEffect(() => {
+        const initial = Math.min(STREAM_INITIAL_CHARS, text.length);
+        setVisibleCount(initial);
+        if (initial >= text.length || prefersReducedMotion()) {
+            onCompleteRef.current();
+            return;
+        }
+
+        let cancelled = false;
+        let rafId: number | null = null;
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        let deadlineId: ReturnType<typeof setTimeout> | null = null;
+        const useRaf = typeof requestAnimationFrame === 'function';
+        const nowMs = () => (useRaf && typeof performance !== 'undefined' ? performance.now() : Date.now());
+        const startedAt = nowMs();
+        const remaining = text.length - initial;
+
+        const step = (now: number) => {
+            if (cancelled) return;
+            const elapsed = Math.max(0, now - startedAt);
+            const progress = Math.min(1, elapsed / STREAM_DURATION_MS);
+            const nextCount = progress >= 1
+                ? text.length
+                : Math.min(text.length, initial + Math.max(1, Math.ceil(remaining * progress)));
+            setVisibleCount(nextCount);
+            if (nextCount >= text.length) {
+                cancelled = true;
+                if (deadlineId !== null) clearTimeout(deadlineId);
+                onCompleteRef.current();
+                return;
+            }
+            schedule();
+        };
+
+        const schedule = () => {
+            if (useRaf) {
+                rafId = requestAnimationFrame(step);
+            } else {
+                timerId = setTimeout(() => step(nowMs()), 16);
+            }
+        };
+
+        schedule();
+        // Animation frames stop while the window is minimised or covered. A
+        // timer still fires there, so the row finishes and can be marked.
+        if (useRaf) {
+            deadlineId = setTimeout(() => step(nowMs()), STREAM_DURATION_MS + 50);
+        }
+        return () => {
+            cancelled = true;
+            if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(rafId);
+            }
+            if (timerId !== null) {
+                clearTimeout(timerId);
+            }
+            if (deadlineId !== null) {
+                clearTimeout(deadlineId);
+            }
+        };
+    }, [text]);
+
+    return (
+        <div className="bg-muted border border-border rounded-lg px-3 py-2">
+            <p className="font-reading text-[15px] leading-[1.5] text-foreground/90">
+                {formatTranscriptDisplayText(text.slice(0, visibleCount))}
+            </p>
+        </div>
+    );
+});
 
 // Helper function to format seconds as recording-relative time [MM:SS]
 function formatRecordingTime(seconds: number | undefined): string {
@@ -107,7 +202,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence,
     speaker,
     showSpeakerLabels,
-    isStreaming,
+    streamReveal,
+    onRevealSettled,
     showConfidence,
     onSpeakerChange,
     onApplySpeakerToMatching,
@@ -151,7 +247,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence?: number | null;
     speaker?: string;
     showSpeakerLabels: boolean;
-    isStreaming: boolean;
+    streamReveal: boolean;
+    onRevealSettled?: (id: string, text: string) => void;
     showConfidence: boolean;
     onSpeakerChange?: (segmentId: string, speaker: string | null) => Promise<void> | void;
     onApplySpeakerToMatching?: (fromSpeaker: string | null | undefined, speaker: string | null) => Promise<number> | number | void;
@@ -165,6 +262,17 @@ const TranscriptSegment = memo(function TranscriptSegment({
     isActive: boolean;
     onSeekToTime?: (seconds: number) => void;
 }) {
+    const [revealedText, setRevealedText] = useState<string | null>(null);
+    const handleStreamComplete = useCallback(() => {
+        setRevealedText(text);
+        onRevealSettled?.(id, text);
+    }, [id, text, onRevealSettled]);
+    const isStreaming =
+        streamReveal &&
+        text.length > STREAM_INITIAL_CHARS &&
+        revealedText !== text &&
+        !prefersReducedMotion();
+
     const displayText = formatTranscriptDisplayText(text);
     const content = highlight && text.trim()
         ? splitForHighlight(displayText, highlight).map((part, index) => part.match
@@ -228,9 +336,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                         </span>
                     )}
                     {isStreaming ? (
-                        <div className="bg-muted border border-border rounded-lg px-3 py-2">
-                            <p className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
-                        </div>
+                        <StreamingTranscriptText text={text} onComplete={handleStreamComplete} />
                     ) : (
                         <p data-passage-text={canMarkTask || undefined} className="font-reading text-[15px] leading-[1.5] text-foreground/90">{content}</p>
                     )}
@@ -436,12 +542,20 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         isPaused,
     });
 
-    // Streaming text effect hook (typewriter animation for new transcripts)
-    const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(
-        segments,
-        isRecording,
-        enableStreaming
-    );
+    // Only the single newest live segment animates its reveal in an isolated child.
+    const latestStreamingId =
+        isRecording && enableStreaming && segments.length > 0
+            ? segments[segments.length - 1].id
+            : null;
+    // A virtualized row loses its own state when it scrolls out of view. Keep
+    // the finished reveal here so scrolling back does not replay it.
+    const settledRevealRef = useRef<{ id: string; text: string } | null>(null);
+    const markRevealSettled = useCallback((id: string, text: string) => {
+        settledRevealRef.current = { id, text };
+    }, []);
+    const needsReveal = (segment: { id: string; text: string }) =>
+        latestStreamingId === segment.id &&
+        !(settledRevealRef.current?.id === segment.id && settledRevealRef.current.text === segment.text);
 
     // Infinite scroll: IntersectionObserver to trigger loading more
     useEffect(() => {
@@ -577,7 +691,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                     >
                         {virtualizer.getVirtualItems().map((virtualRow) => {
                             const segment = segments[virtualRow.index];
-                            const isStreaming = streamingSegmentId === segment.id;
+                            const streamReveal = needsReveal(segment);
 
                             return (
                                 <div
@@ -597,7 +711,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={segment.text}
                                         originalText={segment.original_text}
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
@@ -612,7 +726,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
-                                        isStreaming={isStreaming}
+                                        streamReveal={streamReveal}
+                                        onRevealSettled={markRevealSettled}
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}
@@ -665,7 +780,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 <>
                     <div>
                         {segments.map((segment) => {
-                            const isStreaming = streamingSegmentId === segment.id;
+                            const streamReveal = needsReveal(segment);
 
                             return (
                                 <motion.div
@@ -679,7 +794,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={segment.text}
                                         originalText={segment.original_text}
                                         onEdit={onEditSegment}
                                         onBookmark={onBookmarkSegment}
@@ -694,7 +809,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         speaker={segment.speaker}
                                         showSpeakerLabels={showSpeakerLabels}
-                                        isStreaming={isStreaming}
+                                        streamReveal={streamReveal}
+                                        onRevealSettled={markRevealSettled}
                                         showConfidence={showConfidence}
                                         onSpeakerChange={showSpeakerLabels ? onSpeakerChange : undefined}
                                         onApplySpeakerToMatching={showSpeakerLabels ? onApplySpeakerToMatching : undefined}

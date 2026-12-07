@@ -446,3 +446,103 @@ test('a native Started burst keeps one Live canonical check in flight and coales
     assert.equal(app.owner.getSnapshot().snapshot.recording_generation, '32');
   } finally { app.disconnect(); }
 });
+
+test('identical 5s snapshot polls do not notify subscribers while scalar changes and error recovery do', async () => {
+  let finalized = 120;
+  let incomplete = true;
+  let failRead = false;
+  const app = await active({
+    liveSnapshot: async () => {
+      if (failRead) throw new Error('Transient read failure');
+      return {
+        ...snapshot('session-one'),
+        finalized_through_seconds: finalized,
+        transcription_incomplete: incomplete,
+      };
+    },
+  });
+  try {
+    let notifications = 0;
+    const unsubscribe = app.owner.subscribe(() => { notifications++; });
+    await flush();
+    notifications = 0;
+
+    // Identical poll must not trigger React subscriber notifications.
+    await app.owner.refresh();
+    assert.equal(notifications, 0, 'identical snapshot metadata must not notify subscribers');
+
+    // A scalar change must notify subscribers.
+    finalized = 125;
+    await app.owner.refresh();
+    assert.equal(notifications, 1);
+    assert.equal(app.owner.getSnapshot().snapshot.finalized_through_seconds, 125);
+
+    // Another identical poll stays quiet.
+    await app.owner.refresh();
+    assert.equal(notifications, 1);
+
+    // Error followed by recovery with the same snapshot metadata must still notify to clear snapshotError.
+    failRead = true;
+    await app.owner.refresh();
+    assert.equal(notifications, 2);
+    assert.ok(app.owner.getSnapshot().snapshotError);
+
+    failRead = false;
+    await app.owner.refresh();
+    assert.equal(notifications, 3);
+    assert.equal(app.owner.getSnapshot().snapshotError, null);
+    unsubscribe();
+  } finally { app.disconnect(); }
+});
+
+test('5s polling runs only while active, live (not audio_only), and at least one UI consumer is subscribed', async () => {
+  let reads = 0;
+  const app = fixture({
+    liveSnapshot: async () => {
+      reads++;
+      return snapshot('session-one');
+    },
+  });
+  await flush();
+  try {
+    // Idle and unsubscribed -> no interval.
+    assert.equal(app.timers.size, 0);
+
+    // Active recording but zero subscribers -> no interval.
+    await app.start('session-one', 'live');
+    assert.equal(app.timers.size, 0);
+
+    // First subscriber mounts during active recording -> starts interval AND triggers immediate refresh.
+    const readsBeforeMount = reads;
+    const unsub1 = app.owner.subscribe(() => {});
+    assert.equal(app.timers.size, 1);
+    assert.equal(reads, readsBeforeMount + 1, 'first subscriber triggers an immediate refresh');
+    await flush();
+
+    // Second subscriber does not create a duplicate timer or extra immediate refresh.
+    const unsub2 = app.owner.subscribe(() => {});
+    assert.equal(app.timers.size, 1);
+    assert.equal(reads, readsBeforeMount + 1);
+
+    // Switching to audio_only pauses polling immediately.
+    app.owner.setRecordingMode('audio_only');
+    // Reset to idle and start an audio_only session to verify both session and configured mode pause polling.
+    app.owner.setRecording('stopping');
+    assert.equal(app.timers.size, 0);
+
+    await app.start('session-two', 'audio_only');
+    assert.equal(app.timers.size, 0, 'audio_only recordings must not run the 5s poll interval');
+
+    // Back to a live recording with subscribers -> polling resumes.
+    app.owner.setRecording('stopping');
+    app.owner.setRecordingMode('live');
+    await app.start('session-one', 'live');
+    assert.equal(app.timers.size, 1);
+
+    // Unmounting all subscribers pauses polling immediately.
+    unsub1();
+    assert.equal(app.timers.size, 1);
+    unsub2();
+    assert.equal(app.timers.size, 0);
+  } finally { app.disconnect(); }
+});

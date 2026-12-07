@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { useTranscriptionConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { recordingService } from '@/services/recordingService';
@@ -18,6 +18,7 @@ import {
 import { openStorageDialog } from '@/lib/storage-dialog-controller';
 
 type StartSource = 'home_page' | 'sidebar_direct' | 'detected_call' | 'calendar_call' | 'remote_request';
+type StartRecordingFn = (source: StartSource, requestId?: string, title?: string) => Promise<string>;
 let startInProgress = false;
 
 export const DEVICE_PREFERENCES_UNAVAILABLE = 'recording_device_preferences_unavailable';
@@ -72,8 +73,9 @@ function meetingTitleAt(timestamp: number): string {
 export function useStartRecordingSession(setIsMeetingActive?: (active: boolean) => void) {
   const { selectedDevices, devicePreferencesStatus, isSavingDevicePreferences } = useTranscriptionConfig();
   const { setStatus, isRecording, isStarting, isStopping, isProcessing, isSaving } = useRecordingState();
+  const latestStartRef = useRef<StartRecordingFn | null>(null);
 
-  const start = useCallback(async (source: StartSource, requestId?: string, title?: string): Promise<string> => {
+  const start = useCallback<StartRecordingFn>(async (source, requestId, title) => {
     if (startInProgress || isRecording || isStarting || isStopping || isProcessing || isSaving) throw START_BUSY;
     if (devicePreferencesStatus !== 'ready' || isSavingDevicePreferences) throw DEVICE_PREFERENCES_UNAVAILABLE;
     startInProgress = true;
@@ -106,12 +108,22 @@ export function useStartRecordingSession(setIsMeetingActive?: (active: boolean) 
     } catch (error) {
       setStatus(RecordingStatus.ERROR, 'Could not start the recording.');
       // A delayed retry requires a new native request and fresh call evidence.
-      if (!requestId) await offerSpeakerDetectionCancellation(error, () => start(source, undefined, title)).catch(() => {});
+      if (!requestId) {
+        await offerSpeakerDetectionCancellation(error, async () => {
+          try {
+            const currentStart = latestStartRef.current ?? start;
+            return await currentStart(source, undefined, title);
+          } catch (retryError) {
+            reportStartFailure(retryError);
+          }
+        }).catch(() => {});
+      }
       throw error;
     } finally {
       startInProgress = false;
     }
   }, [devicePreferencesStatus, isSavingDevicePreferences, selectedDevices, setIsMeetingActive, setStatus, isRecording, isStarting, isStopping, isProcessing, isSaving]);
+  latestStartRef.current = start;
   return start;
 }
 

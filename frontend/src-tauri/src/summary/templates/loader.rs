@@ -81,11 +81,16 @@ fn read_bundled(directory: &Path, id: &str) -> Option<String> {
 
 fn read_personal(id: &str, personal: Option<&Path>, legacy: Option<&Path>) -> Option<String> {
     let filename = format!("{id}.json");
-    match personal.and_then(|path| read_template(path, &filename, "personal")) {
+    let content = match personal.and_then(|path| read_template(path, &filename, "personal")) {
         Some(content) if content == storage::REMOVED_TEMPLATE => None,
         Some(content) => Some(content),
         None => legacy.and_then(|path| read_template(path, &filename, "legacy")),
-    }
+    }?;
+    // A copy of a built-in template that nobody changed is not an override.
+    // Reading it as one would keep its old wording after every update.
+    let unchanged = serde_json::from_str::<Template>(&content)
+        .is_ok_and(|template| defaults::is_unchanged_builtin(id, &template));
+    (!unchanged).then_some(content)
 }
 
 pub fn get_template(id: &str) -> Result<Template, String> {
@@ -196,8 +201,10 @@ mod tests {
     #[test]
     fn bundled_templates_with_tasks_use_a_heading_the_action_parser_recognizes() {
         use crate::exports::markdown_notes::is_action_heading;
-        const TASK_FORMAT: &str =
-            "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified";
+        const TASK_FORMAT: &str = "| Task | Owner | Due |\n| --- | --- | --- |\n| Task in one sentence with its source tag | Name, or leave empty | YYYY-MM-DD, or leave empty |";
+        const EMPTY_CELL_GUIDANCE: &str = "Leave the Owner cell empty when no owner is named and leave the Due cell empty when no date is stated or unambiguously resolvable as YYYY-MM-DD; do not write \"Unassigned\", \"Not specified\", or a dash.";
+        const POST_MEETING_GUIDANCE: &str =
+            "Include only tasks that remain to be done after the meeting, not things done during it.";
 
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
         let ids = ids_in(Some(&directory), true);
@@ -230,11 +237,8 @@ mod tests {
                     section.title
                 );
                 assert!(
-                    section.instruction.contains("source tag")
-                        && section
-                            .instruction
-                            .contains("Write \"None noted.\" without a bullet if"),
-                    "Missing citation or empty-state guidance in {id}/{}",
+                    section.instruction.contains("source tag"),
+                    "Missing citation guidance in {id}/{}",
                     section.title
                 );
                 if is_action_heading(&section.title) {
@@ -243,17 +247,56 @@ mod tests {
                         Some(TASK_FORMAT),
                         "Wrong task format in {id}"
                     );
-                    assert!(section.instruction.contains("Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD"));
+                    assert!(
+                        section.instruction.contains(EMPTY_CELL_GUIDANCE),
+                        "Missing empty-cell guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section.instruction.contains(POST_MEETING_GUIDANCE),
+                        "Missing post-meeting task guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Put the supplied source tag at the end of the Task cell."),
+                        "Missing task-cell source tag guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Write \"None noted.\" without a table if none were agreed"),
+                        "Missing empty-table guidance in {id}/{}",
+                        section.title
+                    );
+                    if id == "standard_meeting" {
+                        assert!(
+                            section
+                                .instruction
+                                .contains("Do not list open questions here."),
+                            "Missing open-questions exclusion in standard_meeting"
+                        );
+                    }
+                } else {
+                    assert!(
+                        section
+                            .instruction
+                            .contains("Write \"None noted.\" without a bullet if"),
+                        "Missing empty-state guidance in {id}/{}",
+                        section.title
+                    );
+                    assert!(
+                        !section
+                            .item_format
+                            .as_ref()
+                            .or(section.example_item_format.as_ref())
+                            .is_some_and(|format| format.contains('|')),
+                        "Table in non-action section {id}/{}",
+                        section.title
+                    );
                 }
-                assert!(
-                    !section
-                        .item_format
-                        .as_ref()
-                        .or(section.example_item_format.as_ref())
-                        .is_some_and(|format| format.contains('|')),
-                    "Table in {id}/{}",
-                    section.title
-                );
             }
         }
     }
@@ -275,12 +318,23 @@ mod tests {
                 "Parking lot"
             ]
         );
-        let items = crate::exports::markdown_notes::parse_action_items(
+        let bullet_items = crate::exports::markdown_notes::parse_action_items(
             "**Action items**\n\n- Confirm the new date — Owner: Dana; Due: 2026-12-07",
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].owner.as_deref(), Some("Dana"));
-        assert_eq!(items[0].due_date.as_deref(), Some("2026-12-07"));
+        assert_eq!(bullet_items.len(), 1);
+        assert_eq!(bullet_items[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(bullet_items[0].due_date.as_deref(), Some("2026-12-07"));
+
+        let table_items = crate::exports::markdown_notes::parse_action_items(
+            "**Action items**\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Confirm the new date [00:01:05](#clawscribe-source-abc123) | Dana | 2026-12-07 |\n| Share release checklist | | |",
+        );
+        assert_eq!(table_items.len(), 2);
+        assert_eq!(table_items[0].task, "Confirm the new date");
+        assert_eq!(table_items[0].owner.as_deref(), Some("Dana"));
+        assert_eq!(table_items[0].due_date.as_deref(), Some("2026-12-07"));
+        assert_eq!(table_items[1].task, "Share release checklist");
+        assert_eq!(table_items[1].owner, None);
+        assert_eq!(table_items[1].due_date, None);
     }
 
     #[test]
@@ -313,6 +367,42 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_copy_of_a_built_in_template_does_not_hide_its_updates() {
+        use defaults::tests::STANDARD_MEETING_2026_11;
+        let personal = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let filename = "standard_meeting.json";
+        let read = || {
+            read_personal(
+                "standard_meeting",
+                Some(personal.path()),
+                Some(legacy.path()),
+            )
+        };
+
+        // Saved by an earlier version without a change, in either folder.
+        std::fs::write(legacy.path().join(filename), STANDARD_MEETING_2026_11).unwrap();
+        assert!(read().is_none());
+        std::fs::write(personal.path().join(filename), STANDARD_MEETING_2026_11).unwrap();
+        assert!(read().is_none());
+        // A copy of the current wording is no override either.
+        std::fs::write(personal.path().join(filename), defaults::STANDARD_MEETING).unwrap();
+        assert!(read().is_none());
+
+        // One changed word makes it the user's template again.
+        let changed = STANDARD_MEETING_2026_11.replace("Key Decisions", "Decisions");
+        std::fs::write(personal.path().join(filename), &changed).unwrap();
+        assert_eq!(read().as_deref(), Some(changed.as_str()));
+        // The old wording under a personal identifier is left alone.
+        std::fs::write(
+            personal.path().join("custom-review.json"),
+            STANDARD_MEETING_2026_11,
+        )
+        .unwrap();
+        assert!(read_personal("custom-review", Some(personal.path()), None).is_some());
+    }
+
+    #[test]
     fn corrected_bundled_filename_uses_the_shipped_id() {
         let dir = tempfile::tempdir().unwrap();
         let content = include_str!("../../../templates/psychiatric_session.json");
@@ -331,7 +421,10 @@ mod tests {
         let personal = tempfile::tempdir().unwrap();
         let legacy = tempfile::tempdir().unwrap();
         let filename = "standard_meeting.json";
-        std::fs::write(legacy.path().join(filename), defaults::STANDARD_MEETING).unwrap();
+        let mut changed: serde_json::Value =
+            serde_json::from_str(defaults::STANDARD_MEETING).unwrap();
+        changed["name"] = serde_json::json!("Team meeting notes");
+        std::fs::write(legacy.path().join(filename), changed.to_string()).unwrap();
         assert!(read_personal(
             "standard_meeting",
             Some(personal.path()),

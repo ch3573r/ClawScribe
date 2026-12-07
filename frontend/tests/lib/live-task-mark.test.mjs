@@ -75,7 +75,8 @@ function setup(invoke, listMarks = async () => []) {
 const taskButton = (nodes, label) => nodes.find(node => node.type === 'button' && node.props['aria-label'] === label);
 
 test('a live click saves the selected passage without a dialog or model and Undo removes that mark', async t => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  // Without requestAnimationFrame the reveal steps on timers and reads the clock.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const add = deferred();
   const calls = [];
   const app = setup((command, args) => {

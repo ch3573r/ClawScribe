@@ -25,12 +25,97 @@ import { addLiveTaskMark, listLiveTaskMarks, removeLiveTaskMark } from '@/servic
  * Uses TranscriptContext, ConfigContext, and RecordingStateContext internally.
  */
 
-type SessionMark = { mark: TaskMark; rowIds?: readonly string[] };
+export type SessionMark = { mark: TaskMark; rowIds?: readonly string[] };
 type SessionMarks = { sessionId: string; entries: SessionMark[] };
 
 function liveMarkMatches(entry: SessionMark, row: TranscriptSegmentData) {
   // A hydrated mark has persisted times but not the original live row IDs.
-  return entry.rowIds ? entry.rowIds.includes(row.id) : taskMarkOverlaps(entry.mark, row);
+  return entry.rowIds && entry.rowIds.length > 0 ? entry.rowIds.includes(row.id) : taskMarkOverlaps(entry.mark, row);
+}
+
+export function indexLiveTaskMarks(
+  segments: readonly TranscriptSegmentData[],
+  entries: readonly SessionMark[],
+): { taskMarksBySegment: Map<string, TaskMark[]>; unmatchedMarks: TaskMark[] } {
+  const bySegment = new Map<string, TaskMark[]>();
+  const unmatchedMarks: TaskMark[] = [];
+  if (entries.length === 0) return { taskMarksBySegment: bySegment, unmatchedMarks };
+
+  const segmentIds = new Set<string>();
+  let isMonotonicTimed = true;
+  let prevStart = -Infinity;
+  const prefixMaxEnd = new Array<number>(segments.length);
+  let runningMaxEnd = -Infinity;
+
+  for (let i = 0; i < segments.length; i++) {
+    const row = segments[i];
+    segmentIds.add(row.id);
+    const start = row.timestamp;
+    if (!Number.isFinite(start) || start < 0 || start < prevStart) {
+      isMonotonicTimed = false;
+    } else {
+      prevStart = start;
+      const end = row.endTime !== undefined && Number.isFinite(row.endTime) && row.endTime > start ? row.endTime : start;
+      if (end > runningMaxEnd) runningMaxEnd = end;
+      prefixMaxEnd[i] = runningMaxEnd;
+    }
+  }
+
+  const attach = (id: string, mark: TaskMark) => {
+    const matches = bySegment.get(id);
+    if (matches) matches.push(mark);
+    else bySegment.set(id, [mark]);
+  };
+
+  for (const entry of entries) {
+    if (entry.rowIds && entry.rowIds.length > 0) {
+      let matched = false;
+      const seen = entry.rowIds.length > 1 ? new Set<string>() : null;
+      for (const id of entry.rowIds) {
+        if (!segmentIds.has(id)) continue;
+        if (seen) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+        }
+        attach(id, entry.mark);
+        matched = true;
+      }
+      if (!matched) unmatchedMarks.push(entry.mark);
+      continue;
+    }
+
+    let matched = false;
+    if (isMonotonicTimed && segments.length > 0) {
+      const mark = entry.mark;
+      const lower = mark.start_seconds;
+      const upper = mark.end_seconds !== null && mark.end_seconds > lower ? mark.end_seconds : lower;
+      let lo = 0;
+      let hi = segments.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (prefixMaxEnd[mid] < lower) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = lo; i < segments.length; i++) {
+        const row = segments[i];
+        if (row.timestamp > upper) break;
+        if (taskMarkOverlaps(mark, row)) {
+          attach(row.id, mark);
+          matched = true;
+        }
+      }
+    } else {
+      for (const row of segments) {
+        if (taskMarkOverlaps(entry.mark, row)) {
+          attach(row.id, entry.mark);
+          matched = true;
+        }
+      }
+    }
+    if (!matched) unmatchedMarks.push(entry.mark);
+  }
+
+  return { taskMarksBySegment: bySegment, unmatchedMarks };
 }
 
 interface TranscriptPanelProps {
@@ -84,20 +169,10 @@ export function TranscriptPanel({
   const removing = useRef(new Set<string>());
   const [removingIds, setRemovingIds] = useState<ReadonlySet<string>>(new Set());
   const { taskMarksBySegment, unmatchedMarks } = useMemo(() => {
-    const bySegment = new Map<string, TaskMark[]>();
-    const unmatchedMarks: TaskMark[] = [];
-    if (marks?.sessionId === liveSession) {
-      for (const entry of marks.entries) {
-        const rows = segments.filter(row => liveMarkMatches(entry, row));
-        if (!rows.length) unmatchedMarks.push(entry.mark);
-        for (const { id } of rows) {
-          const matches = bySegment.get(id) ?? [];
-          matches.push(entry.mark);
-          bySegment.set(id, matches);
-        }
-      }
+    if (marks?.sessionId !== liveSession || marks.entries.length === 0) {
+      return { taskMarksBySegment: new Map<string, TaskMark[]>(), unmatchedMarks: [] as TaskMark[] };
     }
-    return { taskMarksBySegment: bySegment, unmatchedMarks };
+    return indexLiveTaskMarks(segments, marks.entries);
   }, [liveSession, marks, segments]);
 
   useEffect(() => {
@@ -167,7 +242,8 @@ export function TranscriptPanel({
     const passage = liveTaskMarkForSegment(currentSegments, segmentId, selection);
     if (!passage) return;
     const previous = marksRef.current;
-    const selectedRows = currentSegments.filter(row => passage.rowIds.includes(row.id));
+    const selectedIdSet = new Set(passage.rowIds);
+    const selectedRows = currentSegments.filter(row => selectedIdSet.has(row.id));
     if (previous?.sessionId === session && previous.entries.some(entry => selectedRows.some(row => liveMarkMatches(entry, row)))) {
       toast.error('Part of this passage is already marked as a task');
       return;

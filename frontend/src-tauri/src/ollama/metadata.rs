@@ -3,9 +3,15 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+
+static OLLAMA_METADATA_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .build()
+        .expect("Ollama metadata HTTP client configuration")
+});
 
 /// Model metadata containing context size and other details
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +74,8 @@ impl ModelMetadataCache {
         model_name: &str,
         endpoint: Option<&str>,
     ) -> Result<ModelMetadata, String> {
-        let cache_key = format!("{}::{}", model_name, endpoint.unwrap_or("default"));
+        let normalized_endpoint = super::ollama::normalize_endpoint(endpoint);
+        let cache_key = format!("{}::{}", model_name, normalized_endpoint);
 
         // Check cache first
         {
@@ -88,7 +95,12 @@ impl ModelMetadataCache {
 
         // Cache miss or expired - fetch from API
         tracing::info!("Fetching metadata for model: {}", model_name);
-        let metadata = fetch_model_info(&Client::new(), model_name, endpoint).await?;
+        let metadata = fetch_model_info(
+            &OLLAMA_METADATA_CLIENT,
+            model_name,
+            Some(&normalized_endpoint),
+        )
+        .await?;
 
         // Store in cache
         {
@@ -142,8 +154,8 @@ pub(crate) async fn fetch_model_info(
     model_name: &str,
     endpoint: Option<&str>,
 ) -> Result<ModelMetadata, String> {
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
-    let url = format!("{}/api/show", base_url.trim_end_matches('/'));
+    let base_url = super::ollama::normalize_endpoint(endpoint);
+    let url = format!("{base_url}/api/show");
 
     let payload = serde_json::json!({
         "name": model_name,

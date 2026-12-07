@@ -595,7 +595,9 @@ async fn small_selection_context(
                 let selected = store::SelectedRow::for_job(&job, id.clone());
                 let mut start = 0;
                 loop {
-                    let (text, total) = match store::body_window(pool, &selected, start).await {
+                    let (text, total) = match store::body_window_foreground(pool, &selected, start)
+                        .await
+                    {
                         Ok(row) => row,
                         Err(KnowledgeError::Busy | KnowledgeError::Cancelled) => return Ok(None),
                         Err(error) => return Err(error.to_string()),

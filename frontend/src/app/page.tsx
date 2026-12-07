@@ -1,11 +1,11 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
-import { useTranscripts } from '@/contexts/TranscriptContext';
+import { useTranscriptMeta } from '@/contexts/TranscriptContext';
 import { useTranscriptionConfig } from '@/contexts/ConfigContext';
 import { useLiveAssistanceOwner } from '@/contexts/LiveAssistanceContext';
 import { StatusOverlays } from '@/app/_components/StatusOverlays';
@@ -33,7 +33,8 @@ export default function Home() {
   useEffect(() => { recoveryDialogOpen.current = showRecoveryDialog; }, [showRecoveryDialog]);
 
   // Use contexts for state management
-  const { meetingTitle, setActiveRecordingTitle, transcripts } = useTranscripts();
+  // Subscribes to title and presence only, so Home does not re-render per live segment.
+  const { meetingTitle, setActiveRecordingTitle, hasTranscripts } = useTranscriptMeta();
   const { transcriptModelConfig, selectedDevices } = useTranscriptionConfig();
   const recordingState = useRecordingState();
   const liveAssistance = useLiveAssistanceOwner();
@@ -46,6 +47,9 @@ export default function Home() {
   const { sidebarOffset, isSidebarResizing, refetchMeetings, liveReadiness, nextMeetingTitle, setNextMeetingTitle,
     setIsMeetingActive, recordingActionReason } = useSidebar();
   const { modals, messages, showModal, hideModal, modelStartFailure, dismissModelStartFailure } = useModalState(transcriptModelConfig);
+  const handleTranscriptionError = useCallback((message: string) => {
+    showModal('errorAlert', message);
+  }, [showModal]);
   const isRecordingDisabled = isStarting || isStopping || isProcessing || isSaving;
   const recordingBusy = useRef(false);
   useEffect(() => { recordingBusy.current = isRecording || isRecordingDisabled; }, [isRecording, isRecordingDisabled]);
@@ -225,7 +229,7 @@ export default function Home() {
         onSaveOfflineTranscript={saveOfflineTranscript}
       />
       <div className="flex flex-1 overflow-hidden">
-        {isRecordingOrStarting || transcripts.length > 0 || isProcessingStop || isStopping ? (
+        {isRecordingOrStarting || hasTranscripts || isProcessingStop || isStopping ? (
           <>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {isRecording && recordingState.sessionId && !isRecordingDisabled && (
@@ -257,7 +261,7 @@ export default function Home() {
                         isRecording={recordingState.isRecording}
                         onRecordingStart={startFromHome}
                         onStopInitiated={() => recordingState.setStatus(RecordingStatus.STOPPING)}
-                        onTranscriptionError={(message) => showModal('errorAlert', message)}
+                        onTranscriptionError={handleTranscriptionError}
                         isRecordingDisabled={isRecordingDisabled || (!isRecording && Boolean(recordingActionReason))}
                         startDisabledReason={recordingActionReason}
                         isParentProcessing={isProcessingStop}
@@ -282,9 +286,7 @@ export default function Home() {
             meetingName={meetingTitle}
             onRecordingStart={startFromHome}
             onStopInitiated={() => recordingState.setStatus(RecordingStatus.STOPPING)}
-            onTranscriptionError={(message) => {
-              showModal('errorAlert', message);
-            }}
+            onTranscriptionError={handleTranscriptionError}
           />
         )}
       </div>

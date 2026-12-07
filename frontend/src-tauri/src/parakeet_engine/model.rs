@@ -1,4 +1,4 @@
-use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayView2, ArrayViewD};
+use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayView2, ArrayView3, ArrayViewD};
 use once_cell::sync::Lazy;
 use ort::execution_providers::CPUExecutionProvider;
 #[cfg(feature = "directml")]
@@ -70,6 +70,47 @@ fn an_encoder_cpu_fallback_keeps_the_decoder_on_cpu_and_reports_cpu() {
 
 static DECODE_SPACE_RE: Lazy<Result<Regex, regex::Error>> =
     Lazy::new(|| Regex::new(r"\A\s|\s\B|(\s)\b"));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedLogits {
+    token: i32,
+    duration_skip: Option<usize>,
+}
+
+fn decode_step_logits(logits: &[f32], vocab_size: usize, blank_idx: i32) -> DecodedLogits {
+    // For TDT models, split output into vocab logits and duration logits:
+    // output[:vocab_size] = vocabulary logits
+    // output[vocab_size:] = duration logits
+    let is_tdt = logits.len() > vocab_size;
+    let (vocab_logits, duration_logits) = if is_tdt {
+        let (v, d) = logits.split_at(vocab_size);
+        (v, Some(d))
+    } else {
+        (logits, None)
+    };
+
+    let token = vocab_logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(idx, _)| idx as i32)
+        .unwrap_or(blank_idx);
+
+    let duration_skip = duration_logits.map(|d| {
+        let dur_idx = d
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1)
+    });
+
+    DecodedLogits {
+        token,
+        duration_skip,
+    }
+}
 
 fn bounded_encoder_frames(
     encodings: ArrayViewD<'_, f32>,
@@ -522,7 +563,7 @@ impl ParakeetModel {
             .permuted_axes([0, 2, 1]);
 
         Ok((
-            encoder_output.to_owned().into_dyn(),
+            encoder_output.as_standard_layout().into_owned().into_dyn(),
             encoded_lengths.to_owned(),
         ))
     }
@@ -564,61 +605,74 @@ impl ParakeetModel {
         Ok((state1, state2))
     }
 
-    pub fn decode_step(
+    fn decode_step(
         &mut self,
         prev_tokens: &[i32],
-        prev_state: &DecoderState,
-        encoder_out: &ArrayViewD<f32>, // [time_steps, 1024]
-    ) -> Result<(ArrayD<f32>, DecoderState), ParakeetError> {
+        state: &mut DecoderState,
+        encoder_step: ArrayView3<'_, f32>, // [1, hidden, 1]
+    ) -> Result<DecodedLogits, ParakeetError> {
         log::trace!("Running Parakeet decoder inference...");
 
         // Get last token or blank_idx if empty
         let target_token = prev_tokens.last().copied().unwrap_or(self.blank_idx);
+        let target_data = [target_token];
+        let target_length_data = [1i32];
 
-        // Prepare inputs matching Python: encoder_out[None, :, None] -> [1, time_steps, 1]
-        let encoder_outputs = encoder_out
-            .to_owned()
-            .insert_axis(ndarray::Axis(0))
-            .insert_axis(ndarray::Axis(2));
-        let targets = Array2::from_shape_vec((1, 1), vec![target_token])?;
-        let target_length = Array1::from_vec(vec![1]);
-
-        let inputs = inputs![
-            "encoder_outputs" => TensorRef::from_array_view(encoder_outputs.view())?,
-            "targets" => TensorRef::from_array_view(targets.view())?,
-            "target_length" => TensorRef::from_array_view(target_length.view())?,
-            "input_states_1" => TensorRef::from_array_view(prev_state.0.view())?,
-            "input_states_2" => TensorRef::from_array_view(prev_state.1.view())?,
-        ];
-
-        let outputs = self.decoder_joint.run(inputs)?;
+        let outputs = {
+            let inputs = inputs![
+                "encoder_outputs" => TensorRef::from_array_view(encoder_step)?,
+                "targets" => TensorRef::from_array_view(([1usize, 1], target_data.as_slice()))?,
+                "target_length" => TensorRef::from_array_view(([1usize], target_length_data.as_slice()))?,
+                "input_states_1" => TensorRef::from_array_view(state.0.view())?,
+                "input_states_2" => TensorRef::from_array_view(state.1.view())?,
+            ];
+            self.decoder_joint.run(inputs)?
+        };
 
         let logits = outputs
             .get("outputs")
             .ok_or_else(|| ParakeetError::OutputNotFound("outputs".to_string()))?
-            .try_extract_array()?;
+            .try_extract_array::<f32>()?;
         log::trace!(
             "Parakeet Logits shape: {:?}, vocab_size: {}",
             logits.shape(),
             self.vocab_size
         );
-        let state1 = outputs
-            .get("output_states_1")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_1".to_string()))?
-            .try_extract_array()?;
-        let state2 = outputs
-            .get("output_states_2")
-            .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
-            .try_extract_array()?;
 
-        // Squeeze outputs like Python (remove batch dimension)
+        // Squeeze batch dimension and compute argmax directly on the borrowed view.
         let logits = logits.remove_axis(ndarray::Axis(0));
+        let logits_slice = logits.as_slice().ok_or_else(|| {
+            ParakeetError::Shape(ndarray::ShapeError::from_kind(
+                ndarray::ErrorKind::IncompatibleShape,
+            ))
+        })?;
+        let decoded = decode_step_logits(logits_slice, self.vocab_size, self.blank_idx);
 
-        // Convert ArrayD back to Array3 to match expected return type
-        let state1_3d = state1.to_owned().into_dimensionality::<ndarray::Ix3>()?;
-        let state2_3d = state2.to_owned().into_dimensionality::<ndarray::Ix3>()?;
+        // Only update LSTM state when a non-blank token is emitted.
+        if decoded.token != self.blank_idx {
+            let state1 = outputs
+                .get("output_states_1")
+                .ok_or_else(|| ParakeetError::OutputNotFound("output_states_1".to_string()))?
+                .try_extract_array::<f32>()?
+                .into_dimensionality::<ndarray::Ix3>()?;
+            let state2 = outputs
+                .get("output_states_2")
+                .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
+                .try_extract_array::<f32>()?
+                .into_dimensionality::<ndarray::Ix3>()?;
+            if state.0.shape() == state1.shape() {
+                state.0.assign(&state1);
+            } else {
+                state.0 = state1.to_owned();
+            }
+            if state.1.shape() == state2.shape() {
+                state.1.assign(&state2);
+            } else {
+                state.1 = state2.to_owned();
+            }
+        }
 
-        Ok((logits.to_owned(), (state1_3d, state2_3d)))
+        Ok(decoded)
     }
 
     pub fn recognize_batch(
@@ -656,6 +710,9 @@ impl ParakeetModel {
         if encodings_len == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        // Ensure standard layout once so every time step can be borrowed as a
+        // contiguous `[1, hidden, 1]` view without cloning inside the decode loop.
+        let encodings = encodings.as_standard_layout();
         let mut prev_state = self.create_decoder_state()?;
         let mut tokens = Vec::new();
         let mut timestamps = Vec::new();
@@ -664,57 +721,25 @@ impl ParakeetModel {
         let mut emitted_tokens = 0;
 
         while t < encodings_len {
-            let encoder_step = encodings.slice(ndarray::s![t, ..]);
-            // Convert to dynamic dimension to match decode_step parameter type
-            let encoder_step_dyn = encoder_step.to_owned().into_dyn();
-            let (probs, new_state) =
-                self.decode_step(&tokens, &prev_state, &encoder_step_dyn.view())?;
+            let encoder_step = encodings
+                .slice(ndarray::s![t, ..])
+                .insert_axis(ndarray::Axis(0))
+                .insert_axis(ndarray::Axis(2));
+            let decoded = self.decode_step(&tokens, &mut prev_state, encoder_step)?;
 
-            // For TDT models, split output into vocab logits and duration logits
-            // output[:vocab_size] = vocabulary logits
-            // output[vocab_size:] = duration logits
-            let vocab_logits_slice = probs.as_slice().ok_or_else(|| {
-                ParakeetError::Shape(ndarray::ShapeError::from_kind(
-                    ndarray::ErrorKind::IncompatibleShape,
-                ))
-            })?;
-
-            let is_tdt = probs.len() > self.vocab_size;
-            let (vocab_logits, duration_logits) = if is_tdt {
-                let (v, d) = vocab_logits_slice.split_at(self.vocab_size);
-                (v, Some(d))
-            } else {
-                (vocab_logits_slice, None)
-            };
-
-            // Get argmax token from vocabulary logits only
-            let token = vocab_logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(idx, _)| idx as i32)
-                .unwrap_or(self.blank_idx);
-
-            if token != self.blank_idx {
-                prev_state = new_state;
-                tokens.push(token);
+            if decoded.token != self.blank_idx {
+                tokens.push(decoded.token);
                 timestamps.push(t);
                 emitted_tokens += 1;
             }
 
-            if let Some(duration_logits) = duration_logits {
+            if let Some(mut skip) = decoded.duration_skip {
                 // TDT: advance by the model's predicted duration (frames to skip).
-                let dur_idx = duration_logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                let mut skip = TDT_DURATIONS.get(dur_idx).copied().unwrap_or(1);
-
                 // Ensure forward progress on blank-with-zero-duration, and cap
                 // same-frame emissions to avoid runaway repetition.
-                if skip == 0 && (token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
+                if skip == 0
+                    && (decoded.token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP)
+                {
                     skip = 1;
                 }
                 if skip > 0 {
@@ -723,7 +748,7 @@ impl ParakeetModel {
                 }
             } else {
                 // RNN-T greedy: advance one frame on blank or after emission cap.
-                if token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP {
+                if decoded.token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP {
                     t += 1;
                     emitted_tokens = 0;
                 }
@@ -820,9 +845,10 @@ impl ParakeetModel {
 #[cfg(test)]
 mod tests {
     use super::{
-        raise_quiet_segment, shift_timestamps, transcribe_with_empty_retry, ParakeetError,
-        TimestampedResult, SAMPLE_RATE,
+        bounded_encoder_frames, decode_step_logits, raise_quiet_segment, shift_timestamps,
+        transcribe_with_empty_retry, DecodedLogits, ParakeetError, TimestampedResult, SAMPLE_RATE,
     };
+    use ndarray::Array;
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
@@ -1083,5 +1109,95 @@ mod tests {
             }
         }
         shift_timestamps(&mut [], 0.3);
+    }
+
+    #[test]
+    fn decode_step_logits_handles_tdt_rnnt_and_blank_semantics() {
+        // TDT: 4 vocab logits + 5 duration logits; vocab argmax = 2, duration argmax = 3 -> skip 3.
+        let tdt_logits = [0.1, 0.5, 2.4, -1.0, 0.0, 0.2, 0.3, 1.9, 0.4];
+        assert_eq!(
+            decode_step_logits(&tdt_logits, 4, 3),
+            DecodedLogits {
+                token: 2,
+                duration_skip: Some(3),
+            }
+        );
+
+        // TDT with blank token and duration index 0 -> skip 0 (caller enforces forward progress).
+        let tdt_blank = [-0.5, 0.1, 0.2, 3.0, 5.0, 0.1, 0.1, 0.1, 0.1];
+        assert_eq!(
+            decode_step_logits(&tdt_blank, 4, 3),
+            DecodedLogits {
+                token: 3,
+                duration_skip: Some(0),
+            }
+        );
+
+        // TDT duration index past TDT_DURATIONS falls back to skip 1.
+        let tdt_extra_dur = [0.1, 0.9, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0];
+        assert_eq!(
+            decode_step_logits(&tdt_extra_dur, 4, 3),
+            DecodedLogits {
+                token: 1,
+                duration_skip: Some(1),
+            }
+        );
+
+        // RNN-T: vocab-only logits -> duration_skip is None.
+        let rnnt_logits = [0.1, 1.5, 0.4, 0.2];
+        assert_eq!(
+            decode_step_logits(&rnnt_logits, 4, 3),
+            DecodedLogits {
+                token: 1,
+                duration_skip: None,
+            }
+        );
+
+        // Empty logits fall back to blank_idx.
+        assert_eq!(
+            decode_step_logits(&[], 4, 3),
+            DecodedLogits {
+                token: 3,
+                duration_skip: None,
+            }
+        );
+    }
+
+    #[test]
+    fn permuted_encoder_output_yields_contiguous_step_views() {
+        // Simulate ORT encoder output [batch=1, hidden=4, time=3].
+        let raw = Array::from_shape_vec(
+            (1, 4, 3),
+            vec![
+                1.0, 2.0, 3.0, // hidden 0 across t=0..3
+                4.0, 5.0, 6.0, // hidden 1
+                7.0, 8.0, 9.0, // hidden 2
+                10.0, 11.0, 12.0, // hidden 3
+            ],
+        )
+        .unwrap();
+        let permuted = raw
+            .permuted_axes([0, 2, 1])
+            .as_standard_layout()
+            .into_owned()
+            .into_dyn();
+        let item = permuted.index_axis(ndarray::Axis(0), 0);
+        let (frames, clamped) = bounded_encoder_frames(item, 3).unwrap();
+        assert!(!clamped);
+        let frames = frames.as_standard_layout();
+
+        let expected = [
+            [1.0, 4.0, 7.0, 10.0],
+            [2.0, 5.0, 8.0, 11.0],
+            [3.0, 6.0, 9.0, 12.0],
+        ];
+        for (t, want) in expected.iter().enumerate() {
+            let step = frames
+                .slice(ndarray::s![t, ..])
+                .insert_axis(ndarray::Axis(0))
+                .insert_axis(ndarray::Axis(2));
+            assert_eq!(step.shape(), &[1, 4, 1]);
+            assert_eq!(step.as_slice(), Some(want.as_slice()));
+        }
     }
 }

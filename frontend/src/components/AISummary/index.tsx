@@ -10,6 +10,14 @@ import { copyPlainText } from '@/lib/copy-plain-text';
 
 const copyBlocks = (content: string) => copyPlainText(content, 'Summary blocks copied', 'Could not copy the summary blocks');
 
+function isTextControl(node: EventTarget | null): node is HTMLInputElement | HTMLTextAreaElement {
+  if (!node || typeof node !== 'object') return false;
+  if (typeof HTMLInputElement !== 'undefined' && node instanceof HTMLInputElement) return true;
+  if (typeof HTMLTextAreaElement !== 'undefined' && node instanceof HTMLTextAreaElement) return true;
+  const tagName = (node as { tagName?: unknown }).tagName;
+  return tagName === 'INPUT' || tagName === 'TEXTAREA';
+}
+
 interface Props {
   summary: Summary | null;
   status: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
@@ -64,6 +72,7 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
   const [lastSelectedBlock, setLastSelectedBlock] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [dragStartBlock, setDragStartBlock] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const hiddenInputRef = useRef<HTMLTextAreaElement>(null);
 
   // Undo and redo echo an existing entry back through the parent. Only a new
@@ -233,8 +242,13 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
     setLastSelectedBlock(null);
   }, [currentSummary, onSummaryChange, selectedBlocks]);
 
+  const hasNativeTextSelection = (target: EventTarget | null): boolean => {
+    if (!isTextControl(target) || target === hiddenInputRef.current) return false;
+    return target.selectionStart !== null && target.selectionEnd !== null && target.selectionStart !== target.selectionEnd;
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1 && !hasNativeTextSelection(e.target)) {
       // Handle multi-block deletion
       e.preventDefault();
       handleDeleteSelectedBlocks();
@@ -410,19 +424,41 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey)) {
-        if (e.key === 'z') {
+      const container = containerRef.current;
+      const target = e.target;
+      if (!container || !target || !container.contains(target as Node)) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      const isEditableInput = target !== hiddenInputRef.current && isTextControl(target);
+      const hasNativeSelection =
+        isEditableInput &&
+        target.selectionStart !== null &&
+        target.selectionEnd !== null &&
+        target.selectionStart !== target.selectionEnd;
+
+      if (e.metaKey || e.ctrlKey) {
+        if (key === 'z') {
           e.preventDefault();
           if (e.shiftKey) {
             handleRedo();
           } else {
             handleUndo();
           }
-        } else if (e.key === 'c') {
+        } else if (key === 'c') {
+          if (isEditableInput && (selectedBlocks.length <= 1 || hasNativeSelection)) {
+            return;
+          }
           const content = getSelectedBlocksContent();
           if (content) void copyBlocks(content);
         }
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedBlocks.length > 1) {
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        // Typing in a title or block field edits that field. Blocks handle a
+        // multi-block delete themselves; here it is for the hidden input.
+        if (selectedBlocks.length <= 1 || isEditableInput) {
+          return;
+        }
         e.preventDefault();
         handleDeleteSelectedBlocks();
       }
@@ -555,7 +591,7 @@ export const AISummary = ({ summary, status, error, onSummaryChange }: Props) =>
   }
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
 
       
       {selectedBlocks.length > 1 && (

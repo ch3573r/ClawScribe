@@ -19,9 +19,9 @@
     },
     {
       "title": "Action items",
-      "instruction": "List commitments and agreed leadership follow-ups. Use \"Unassigned\" when no owner is named and \"Not specified\" when no date is stated or unambiguously resolvable as YYYY-MM-DD. Copy the supplied source tag beside each task. Write \"None noted.\" without a bullet if none were agreed",
+      "instruction": "List commitments and agreed leadership follow-ups. Include only tasks that remain to be done after the meeting, not things done during it. Leave the Owner cell empty when no owner is named and leave the Due cell empty when no date is stated or unambiguously resolvable as YYYY-MM-DD; do not write \"Unassigned\", \"Not specified\", or a dash. Put the supplied source tag at the end of the Task cell. Write \"None noted.\" without a table if none were agreed",
       "format": "list",
-      "item_format": "- Task in one sentence — Owner: name or Unassigned; Due: YYYY-MM-DD or Not specified"
+      "item_format": "| Task | Owner | Due |\n| --- | --- | --- |\n| Task in one sentence with its source tag | Name, or leave empty | YYYY-MM-DD, or leave empty |"
     }
   ]
 }

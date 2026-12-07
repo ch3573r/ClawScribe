@@ -66,7 +66,6 @@ function transcriptView(initial, captureSegment = () => {}) {
       measureElement() {}, scrollToIndex: (...args) => scrolls.push(args),
     }) },
     '@/hooks/useAutoScroll': { useAutoScroll: () => ({ autoScroll: false, scrollToBottom() {} }) },
-    '@/hooks/useTranscriptStreaming': { useTranscriptStreaming: () => ({ streamingSegmentId: null, getDisplayText: segment => segment.text }) },
     'framer-motion': { motion: { div: 'div' }, AnimatePresence: 'Fragment' },
     './ConfidenceIndicator': { ConfidenceIndicator: 'ConfidenceIndicator' },
     './RecordingStatusBar': { RecordingStatusBar: 'RecordingStatusBar' },

@@ -57,7 +57,7 @@ function transcriptView(titleRegistration) {
     '@/services/indexedDBService': { indexedDBService: {
       saveMeetingMetadata: async () => {},
       updateMeetingTitle: async (...args) => { titleWrites.push(args); },
-      saveTranscript: async (id, update) => { cacheWrites.push([id, update.sequence_id]); },
+      saveTranscriptBatch: async (id, updates) => { for (const update of updates) cacheWrites.push([id, update.sequence_id]); },
     } },
   });
   return {

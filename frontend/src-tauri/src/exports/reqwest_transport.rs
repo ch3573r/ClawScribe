@@ -1,5 +1,8 @@
 //! Real reqwest-backed [`GraphTransport`] for live Microsoft Graph calls.
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::exports::transport::{
@@ -7,25 +10,59 @@ use crate::exports::transport::{
     TransportError,
 };
 
+static GRAPH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("failed to create reqwest client")
+});
+
+static GRAPH_CLIENT_NO_REDIRECTS: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("failed to create reqwest client")
+});
+
+/// Seconds the server asks to wait, from delta-seconds or an HTTP-date. The
+/// client decides whether the wait is short enough to sit out.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if value.is_empty() {
+        return None;
+    }
+    value.parse::<u64>().ok().or_else(|| {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|date| {
+                date.with_timezone(&chrono::Utc)
+                    .signed_duration_since(chrono::Utc::now())
+                    .num_seconds()
+                    .max(0) as u64
+            })
+    })
+}
+
 pub struct ReqwestGraphTransport {
     client: reqwest::Client,
 }
 
 impl ReqwestGraphTransport {
     pub fn new() -> Self {
-        Self::with_builder(reqwest::Client::builder())
+        Self {
+            client: GRAPH_CLIENT.clone(),
+        }
     }
 
     pub(super) fn without_redirects() -> Self {
-        Self::with_builder(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
-    }
-
-    fn with_builder(builder: reqwest::ClientBuilder) -> Self {
-        let client = builder
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to create reqwest client");
-        Self { client }
+        Self {
+            client: GRAPH_CLIENT_NO_REDIRECTS.clone(),
+        }
     }
 }
 
@@ -61,11 +98,7 @@ impl GraphTransport for ReqwestGraphTransport {
             .map_err(|e| TransportError::Network(e.to_string()))?;
 
         let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
+        let retry_after = parse_retry_after(resp.headers());
 
         let body = resp
             .text()
@@ -124,11 +157,7 @@ impl GraphTransport for ReqwestGraphTransport {
             .map_err(|e| TransportError::Network(e.to_string()))?;
 
         let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
+        let retry_after = parse_retry_after(resp.headers());
 
         let body = resp
             .bytes()
@@ -151,5 +180,61 @@ impl GraphTransport for ReqwestGraphTransport {
             error_message,
             body,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn parse_retry_after_handles_integers_whitespace_and_http_dates() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after(&headers), Some(120));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("  45  "));
+        assert_eq!(parse_retry_after(&headers), Some(45));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after(&headers), Some(0));
+
+        // Past RFC 2822 HTTP-date clamps to 0 seconds.
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(0));
+
+        // Future RFC 2822 HTTP-date resolves to positive remaining seconds.
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&future).unwrap());
+        let parsed = parse_retry_after(&headers).expect("future RFC 2822 date should parse");
+        assert!((100..=125).contains(&parsed), "unexpected delay: {parsed}");
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-date"));
+        assert_eq!(parse_retry_after(&headers), None);
+
+        // Oversized values and far-future dates parse without overflow; the
+        // client refuses to wait that long.
+        let limit = crate::exports::client::MAX_RETRY_AFTER_SECS;
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(u64::MAX));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("31 Dec 9999 23:59:59 GMT"),
+        );
+        assert!(parse_retry_after(&headers).is_some_and(|seconds| seconds > limit));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551616"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

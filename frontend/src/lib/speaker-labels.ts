@@ -34,12 +34,25 @@ export function normalizeSpeakerName(value: string): string | null {
   return name && name.length <= 64 ? name : null;
 }
 
+const rowTime = (row: SpeakerRow) =>
+  Number.isFinite(row.timestamp) && row.timestamp! >= 0 ? row.timestamp! : Infinity;
+
+function isSortedByTime(rows: readonly SpeakerRow[]): boolean {
+  let prev = -Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const t = rowTime(rows[i]);
+    if (t < prev) return false;
+    prev = t;
+  }
+  return true;
+}
+
 /** Include every loaded row for counts and a single first-appearance colour order. */
 export function buildSpeakerCatalog(rows: readonly SpeakerRow[]): SpeakerDetails[] {
   const catalog = new Map<string | null, SpeakerDetails>();
-  const time = (row: SpeakerRow) => Number.isFinite(row.timestamp) && row.timestamp! >= 0 ? row.timestamp! : Infinity;
+  const ordered = isSortedByTime(rows) ? rows : [...rows].sort((a, b) => rowTime(a) - rowTime(b));
   let named = 0;
-  for (const row of [...rows].sort((a, b) => time(a) - time(b))) {
+  for (const row of ordered) {
     const name = speakerLabel(row.speaker);
     const existing = catalog.get(name);
     if (existing) existing.count++;

@@ -159,12 +159,22 @@ impl Drop for QueueShared {
         if self.retain_files {
             return; // Recording recovery data belongs to the meeting, not this task.
         }
-        let mut active = ACTIVE_SPOOLS.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(&self.spool_dir);
-        if let Err(error) = fs::remove_dir_all(&self.spool_dir) {
-            if error.kind() != io::ErrorKind::NotFound {
-                log::warn!("Failed to remove transcription spool");
+        {
+            let mut active = ACTIVE_SPOOLS.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&self.spool_dir);
+        }
+        let spool_dir = std::mem::take(&mut self.spool_dir);
+        let remove = move || {
+            if let Err(error) = fs::remove_dir_all(&spool_dir) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    log::warn!("Failed to remove transcription spool");
+                }
             }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = handle.spawn_blocking(remove);
+        } else {
+            remove();
         }
     }
 }
@@ -540,39 +550,52 @@ impl TranscriptionQueueReceiver {
                 return self.read_next().await.map(Some);
             }
             if self.shared.closed.load(Ordering::Acquire) {
+                if self.next_read < self.shared.next_write.load(Ordering::Acquire) {
+                    return self.read_next().await.map(Some);
+                }
                 return Ok(None);
             }
 
-            // Hold a separate Arc while registering the waiter so the borrow
-            // does not overlap `read_next(&mut self)` on the re-check.
-            let shared = self.shared.clone();
-            let notified = shared.notify.notified();
-            if self.next_read < self.shared.next_write.load(Ordering::Acquire) {
-                drop(notified);
-                return self.read_next().await.map(Some);
+            // Pin and enable the waiter before re-checking `next_write` and
+            // `closed` so a concurrent `notify_waiters()` from sender drop
+            // cannot fire in between and lose the wakeup.
+            {
+                let shared = self.shared.clone();
+                let notified = shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.next_read < self.shared.next_write.load(Ordering::Acquire) {
+                    continue;
+                }
+                if self.shared.closed.load(Ordering::Acquire) {
+                    continue;
+                }
+                notified.await;
             }
-            if self.shared.closed.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            notified.await;
         }
     }
 
+    /// Not cancel-safe: the blocking task removes the spool file, so a caller
+    /// that drops `recv()` mid-read must not call it again (the dispatcher
+    /// stops after cancellation).
     async fn read_next(&mut self) -> io::Result<QueuedAudioChunk> {
         let path = queue_path(&self.shared.spool_dir, self.next_read);
-        let spool_bytes = fs::metadata(&path).map(|metadata| metadata.len())?;
-        let read_path = path.clone();
-        let (chunk, kind) = tokio::task::spawn_blocking(move || read_entry(&read_path))
-            .await
-            .map_err(|error| io::Error::other(format!("queue reader task failed: {error}")))??;
-        if !self.shared.retain_files {
-            fs::remove_file(path)?;
-        }
+        let retain_files = self.shared.retain_files;
+        let (chunk, kind, spool_bytes) = tokio::task::spawn_blocking(move || {
+            let spool_bytes = fs::metadata(&path)?.len();
+            let (chunk, kind) = read_entry(&path)?;
+            if !retain_files {
+                fs::remove_file(&path)?;
+            }
+            Ok::<_, io::Error>((chunk, kind, spool_bytes))
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("queue reader task failed: {error}")))??;
         self.next_read += 1;
         let audio_ms = chunk_audio_ms(&chunk);
         Ok(QueuedAudioChunk {
             chunk,
-            clear_source: !self.shared.retain_files && kind == ChunkKind::Tagged,
+            clear_source: !retain_files && kind == ChunkKind::Tagged,
             audio_ms,
             spool_bytes,
         })
@@ -944,5 +967,55 @@ mod tests {
         }
         assert!(receiver.recv().await.unwrap().is_none());
         assert_eq!(metrics.snapshot().chunks_in_queue, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_sender_wakes_racing_receiver_without_hanging() {
+        let root = tempfile::tempdir().unwrap();
+        for iteration in 0..200 {
+            let (sender, mut receiver, _) = transcription_queue_in(root.path()).unwrap();
+            let recv_task = tokio::spawn(async move { receiver.recv().await });
+            if iteration % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            drop(sender);
+            let result = tokio::time::timeout(Duration::from_secs(2), recv_task)
+                .await
+                .expect("receiver hung waiting for sender drop wakeup")
+                .expect("receiver task panicked")
+                .expect("receiver returned I/O error");
+            assert!(result.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_cleanup_removes_directory_on_drop_inside_tokio_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, mut receiver, _) = transcription_queue_in(root.path()).unwrap();
+        let spool_dir = sender.shared.spool_dir.clone();
+        assert!(spool_dir.is_dir());
+
+        sender.send(chunk(42)).await.unwrap();
+        let chunk_file = queue_path(&spool_dir, 0);
+        assert!(chunk_file.is_file());
+        let item = receiver.recv().await.unwrap().unwrap();
+        assert_eq!(item.chunk.chunk_id, 42);
+        assert!(!chunk_file.exists());
+
+        drop(sender);
+        assert!(spool_dir.is_dir(), "Receiver still owns the spool");
+        drop(receiver);
+        assert!(!ACTIVE_SPOOLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&spool_dir));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while spool_dir.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("spool directory was not removed after drop");
     }
 }

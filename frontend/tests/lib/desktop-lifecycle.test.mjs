@@ -189,7 +189,7 @@ function homeRecovery(t, initialMeetings, scan) {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => ({ refetchMeetings: async () => {} }) },
     '@/components/ui/dialog': components('Dialog', 'DialogContent', 'DialogDescription', 'DialogFooter', 'DialogHeader', 'DialogTitle'),
     '@/contexts/RecordingStateContext': { useRecordingState: () => ({ status: 'idle' }), RecordingStatus: {} },
-    '@/contexts/TranscriptContext': { useTranscripts: () => ({ transcripts: [] }) },
+    '@/contexts/TranscriptContext': { useTranscriptMeta: () => ({ hasTranscripts: false }) },
     '@/contexts/ConfigContext': { useTranscriptionConfig: () => ({ transcriptModelConfig: {} }) },
     '@/hooks/usePermissionCheck': { usePermissionCheck: () => ({}) },
     '@/hooks/useModalState': { useModalState: () => ({ modelStartFailure: null }) },

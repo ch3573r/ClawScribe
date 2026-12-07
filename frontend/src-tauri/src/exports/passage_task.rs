@@ -1059,4 +1059,34 @@ mod tests {
             ["Send the notes", "Book the room"]
         );
     }
+
+    #[tokio::test]
+    async fn regenerated_table_summaries_consume_one_matching_suggestion_per_marked_task() {
+        let pool = fixture().await;
+        add_task(&pool, MEETING, &["a".into()], task(), None)
+            .await
+            .unwrap();
+        let reviewed = load(&pool, MEETING).await.unwrap().unwrap();
+        let table = "\
+**Action items**
+
+| Task | Owner | Due |
+| --- | --- | --- |
+| Send  the notes [00:00:00](#clawscribe-source-abc123) | Dana | 2026-12-07 |";
+        let structured = serde_json::json!({"structured_meeting_output": {"action_items": [{"task": "Send the notes", "owner": "Dana", "due_date": "2026-12-07"}]}});
+        let matching = summary_suggestions(table, Some(&structured));
+        assert_eq!(matching.len(), 1);
+        assert!(remaining_suggestions(matching, &reviewed, &[], Some(&structured)).is_empty());
+
+        let repeated = format!("{table}\n| Send the notes | | |\n| Book the room | | |");
+        let remaining =
+            remaining_suggestions(summary_suggestions(&repeated, None), &reviewed, &[], None);
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|action| action.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Send the notes", "Book the room"]
+        );
+    }
 }
