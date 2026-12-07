@@ -48,3 +48,15 @@ test("a file rewritten between loads is transpiled again", (t) => {
   fs.writeFileSync(entry, "export const value: string = 'afterwards';\n");
   assert.equal(loadTsModule(entry).value, "afterwards");
 });
+
+test("an entry named by another spelling of its path is the instance its imports see", (t) => {
+  const directory = fixture(t, {
+    "entry.ts": "import { seenByHelper } from './helper';\nexport const marker = {};\nexport const check = () => seenByHelper() === marker;\n",
+    "helper.ts": "import * as entry from './entry';\nexport const seenByHelper = () => entry.marker;\n",
+  });
+  // Tests name entries relative to the frontend folder; imports resolve to
+  // normalized absolute paths. Without a common spelling the helper would
+  // load a second copy of the entry.
+  const spelledDifferently = `${directory}${path.sep}.${path.sep}entry.ts`;
+  assert.equal(loadTsModule(spelledDifferently).check(), true);
+});
