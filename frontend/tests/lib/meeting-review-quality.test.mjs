@@ -328,6 +328,8 @@ test('the meeting header overflow is the single recording-folder action', () => 
     './MeetingExportButtons': stubs('MeetingExportButtons'), './ReviewedActions': stubs('ReviewedActions'), './FollowUpEmail': stubs('FollowUpEmail'),
     './SeriesPreparation': stubs('SavedSeriesReview'), '@/components/ui/dropdown-menu': dropdown, '@/components/ui/button': stubs('Button'),
     '@/services/meetingActionsService': { getMeetingActionsOverview: async () => null },
+    '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+    '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
   });
   const { SummaryUpdaterButtonGroup } = loadTsModule('src/components/MeetingDetails/SummaryUpdaterButtonGroup.tsx', {
     'react/jsx-runtime': { jsx, jsxs: jsx }, '@/components/ui/dropdown-menu': dropdown,

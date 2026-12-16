@@ -7,12 +7,12 @@ import { useRouter } from 'next/navigation';
 import { useConfig } from '@/contexts/ConfigContext';
 import { isCloudModel, modelOptionLabel, useFileCloudDestination, useTranscriptionModels, type CloudDestination } from '@/hooks/useTranscriptionModels';
 import { importSummarySelection, useSummaryDestination, type ImportSummaryChoice } from '@/hooks/useSummaryDestination';
+import { CHECKING_DESTINATION, importSummaryDescription } from '@/components/settings/summary-destination-review';
 import type { AudioFileInfo, ImportQueueItem } from '@/hooks/useImportAudio';
 import { useBackgroundImportQueue } from '@/contexts/ImportDialogContext';
 import { errorText } from '@/lib/errorText';
 import { readPinnedSummaryLanguageDefault } from '@/lib/summary-language-preferences';
 import { fileLanguageOptions, fileLanguageSelection } from '@/lib/transcription-language';
-import { providerLabel } from '@/components/settings/provider-data';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -256,10 +256,9 @@ export function ImportAudioDialog({ open, onOpenChange, preselectedFiles }: Impo
                   onCheckedChange={checked => setSummaryChoice(checked === true && summaryDestination ? { fingerprint: summaryDestination.fingerprint } : 'off')} />
                 <div className="min-w-0">
                   <label htmlFor="import-summarize" className="text-sm font-medium">Generate a summary for each meeting</label>
-                  <p className="break-all text-xs text-muted-foreground">{summaryDestination ? summaryDestination.external
-                    ? `Sends the transcripts and notes context to ${providerLabel(summaryDestination.provider)} (${summaryDestination.endpoint}). The context includes each meeting’s local date and weekday, duration when known, and title when permitted.`
-                    : `Generates summaries locally with ${providerLabel(summaryDestination.provider)}.`
-                    : summaryError ?? 'Checking the summary provider…'}</p>
+                  <p className="break-all text-xs text-muted-foreground">{summaryDestination
+                    ? importSummaryDescription(summaryDestination)
+                    : summaryError ?? CHECKING_DESTINATION}</p>
                 </div>
               </div>
             </>}

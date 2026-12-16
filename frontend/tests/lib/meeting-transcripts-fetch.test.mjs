@@ -82,6 +82,7 @@ function caller(kind, failOffset = -1) {
     '@/lib/meetingTranscripts': { fetchAllMeetingTranscripts },
     '@/lib/meeting-summary': loadTsModule(sourcePath('lib/meeting-summary')),
     '@/lib/summary-job-status': loadTsModule(sourcePath('lib/summary-job-status')),
+    '@/lib/meeting-local-only': loadTsModule(sourcePath('lib/meeting-local-only')),
     '@/lib/transcriptFormatting': loadTsModule(sourcePath('lib/transcriptFormatting')),
     '@/lib/meetingDrafts': loadTsModule(sourcePath('lib/meetingDrafts'), { '@tauri-apps/api/core': { invoke } }),
     '@/lib/openExternal': {},

@@ -180,6 +180,8 @@ function homeRecovery(t, initialMeetings, scan) {
     './_components/SettingsModal': components('SettingsModals'),
     './_components/TranscriptPanel': components('TranscriptPanel'),
     './_components/ActiveRecordingTitle': components('ActiveRecordingTitle'),
+    '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+    '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
     '@/app/_components/StatusOverlays': components('StatusOverlays'),
     '@/components/HomeDashboard': components('HomeDashboard'),
     '@/components/LiveAssistancePanel': components('LiveAssistancePanel'),

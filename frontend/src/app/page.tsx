@@ -15,6 +15,8 @@ import { LiveAssistanceDock } from '@/components/LiveAssistanceDock';
 import { HomeDashboard } from '@/components/HomeDashboard';
 import { RecordingControls } from '@/components/RecordingControls';
 import { ActiveRecordingTitle } from './_components/ActiveRecordingTitle';
+import { KeepOnThisPcNote, KeepOnThisPcSwitch } from '@/components/KeepOnThisPc';
+import { useMeetingLocalOnly } from '@/hooks/useMeetingLocalOnly';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
@@ -34,13 +36,18 @@ export default function Home() {
 
   // Use contexts for state management
   // Subscribes to title and presence only, so Home does not re-render per live segment.
-  const { meetingTitle, setActiveRecordingTitle, hasTranscripts } = useTranscriptMeta();
+  const { meetingTitle, setActiveRecordingTitle, hasTranscripts, recordingBinding } = useTranscriptMeta();
   const { transcriptModelConfig, selectedDevices } = useTranscriptionConfig();
   const recordingState = useRecordingState();
   const liveAssistance = useLiveAssistanceOwner();
 
   // Extract status from global state
   const { status, isRecording, isStarting, isStopping, isProcessing, isSaving } = recordingState;
+  // Keep on this PC is stored under the ID the saved meeting will have. Only an ID
+  // announced together with the current session is used; otherwise the switch is hidden.
+  const keepRecordingId = isRecording && recordingState.sessionId && recordingBinding?.sessionId === recordingState.sessionId
+    ? recordingBinding.recordingId : null;
+  const recordingLocalOnly = useMeetingLocalOnly(keepRecordingId);
 
   // Hooks
   const { hasMicrophone } = usePermissionCheck();
@@ -232,8 +239,12 @@ export default function Home() {
           <>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {isRecording && recordingState.sessionId && !isRecordingDisabled && (
-                <div className="flex shrink-0 justify-center border-b border-border bg-card px-4 py-2">
-                  <ActiveRecordingTitle key={recordingState.sessionId} sessionId={recordingState.sessionId} onSaved={setActiveRecordingTitle} />
+                <div className="flex shrink-0 flex-col items-center gap-1 border-b border-border bg-card px-4 py-2">
+                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+                    <ActiveRecordingTitle key={recordingState.sessionId} sessionId={recordingState.sessionId} onSaved={setActiveRecordingTitle} />
+                    {keepRecordingId && <KeepOnThisPcSwitch control={recordingLocalOnly} id="recording-keep-on-this-pc" />}
+                  </div>
+                  {keepRecordingId && <KeepOnThisPcNote control={recordingLocalOnly} id="recording-keep-on-this-pc" className="text-center" />}
                 </div>
               )}
               <LiveAssistanceDock

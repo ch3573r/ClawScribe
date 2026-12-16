@@ -250,9 +250,10 @@ test('the mail client receives only the checked attendee and the edited draft on
   } finally { review.hooks.unmount(); }
 });
 
-function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } = {}) {
+function exportPreview(kind, { groups, summary = false, overall = 'succeeded', polishFailure, exportFailure } = {}) {
   const hooks = createHookHarness();
   const calls = [];
+  const notices = [];
   const items = [
     { localId: 'first', title: 'Send the report', owner: 'Dana', dueDate: null, details: 'Draft notes' },
     { localId: 'second', title: 'Check the plan', owner: null, dueDate: null },
@@ -265,11 +266,12 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
   };
   const send = async (...args) => {
     calls.push(['export', ...args]);
+    if (exportFailure) throw exportFailure;
     return { overall, items: [] };
   };
   const component = loadTsModule(`src/components/MeetingDetails/${filename}.tsx`, {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
-    'lucide-react': {}, sonner: { toast: { info() {}, success() {}, error(...args) { calls.push(['error', ...args]); } } },
+    'lucide-react': {}, sonner: { toast: { info(...args) { notices.push(['info', ...args]); }, success() {}, error(...args) { calls.push(['error', ...args]); } } },
     '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: { provider: 'openai', model: 'synthetic' } }) },
     '@/lib/exportDestinations': { getExportDestinations: () => ({ plannerAiPolish: true }) },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
@@ -293,6 +295,7 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
         polishPlannerTasks: async (meetingIds, provider, model, actions) => {
           calls.push(['polish', provider, model, JSON.parse(JSON.stringify(actions))]);
           assert.ok(Array.isArray(meetingIds) && meetingIds.length > 0 && meetingIds.every(Boolean));
+          if (polishFailure) throw polishFailure;
           return [{ title: 'Send reviewed report', details: 'Check the attachment.' }];
         },
       },
@@ -315,7 +318,7 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
     return typeof node.type === 'function' ? node.type(node.props) : node;
   }));
   const click = label => render().find(node => node.type === 'Button' && node.props.children === label).props.onClick();
-  return { hooks, calls, render, click };
+  return { hooks, calls, notices, render, click };
 }
 
 test('a failed Planner report keeps the preview and its edited task open', async t => {
@@ -399,4 +402,33 @@ test('bulk export only submits the confirmed rows under their own meeting IDs', 
   assert.deepEqual(review.calls.slice(3).map(([command, meetingId, , destination, tasks]) => [
     command, meetingId, destination, ...tasks.map(task => [task.localId, task.bucketId]),
   ]), [['export', 'a', 'plan', ['first', 'bucket']], ['export', 'c', 'plan', ['second', 'bucket']]]);
+});
+
+const KEPT_ON_THIS_PC = 'Keep on this PC is on for this meeting, so nothing was sent. Turn it off on the meeting page to allow this.';
+
+test('a polish or export refused for Keep on this PC shows the core text instead of a generic failure', async t => {
+  const refused = exportPreview('planner', { polishFailure: KEPT_ON_THIS_PC });
+  t.after(() => refused.hooks.unmount());
+  refused.render();
+  await flush();
+  refused.click('Polish selected with AI');
+  await flush();
+  assert.deepEqual(refused.calls.filter(([kind]) => kind === 'error'), [['error', KEPT_ON_THIS_PC]]);
+  assert.deepEqual(refused.notices, []);
+
+  const other = exportPreview('planner', { polishFailure: 'Provider unavailable' });
+  t.after(() => other.hooks.unmount());
+  other.render();
+  await flush();
+  other.click('Polish selected with AI');
+  await flush();
+  assert.deepEqual(other.notices, [['info', 'Could not polish tasks. Your draft is still available.']]);
+
+  const exported = exportPreview('todo', { exportFailure: KEPT_ON_THIS_PC });
+  t.after(() => exported.hooks.unmount());
+  exported.render();
+  await flush();
+  exported.click('Export 2 tasks');
+  await flush();
+  assert.deepEqual(exported.calls.filter(([kind]) => kind === 'error'), [['error', KEPT_ON_THIS_PC]]);
 });

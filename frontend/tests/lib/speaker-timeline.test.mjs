@@ -384,6 +384,8 @@ test('meeting header metadata displays the total segment count', () => {
     './ReviewedActions': { ReviewedActions: 'reviewed-actions' },
     './SeriesPreparation': { SavedSeriesReview: 'series-review' },
     './FollowUpEmail': { FollowUpEmail: 'follow-up-email' },
+    '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+    '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
     '@/components/ui/button': { Button: 'button' },
     '@/components/ui/dropdown-menu': {},
     '@tauri-apps/api/event': { listen: async () => () => {} },

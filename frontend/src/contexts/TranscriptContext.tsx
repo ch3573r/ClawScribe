@@ -26,6 +26,11 @@ export interface TranscriptActionsContextType {
 export interface TranscriptMetaContextType extends TranscriptActionsContextType {
   meetingTitle: string;
   currentMeetingId: string | null;
+  /**
+   * The running recording's library ID, paired with the live session that
+   * announced it. Known only from the start event, so it is null after a reload.
+   */
+  recordingBinding: { sessionId: string; recordingId: string } | null;
   hasTranscripts: boolean;
 }
 
@@ -49,6 +54,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
+  const [recordingBinding, setRecordingBinding] = useState<{ sessionId: string; recordingId: string } | null>(null);
 
   const { isRecording, sessionId } = useRecordingState();
   const transcriptsRef = useRef<Transcript[]>([]);
@@ -204,6 +210,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           (lastGeneration && compareGeneration(identity.generation, lastGeneration) <= 0)) return;
       lastGeneration = identity.generation;
       setCurrentMeetingId(cacheId);
+      setRecordingBinding({ sessionId: identity.id, recordingId: cacheId });
       const startedTitle = metadata.meeting_name?.trim();
       titledSession.current = startedTitle ? identity.id : null;
       const title = startedTitle || 'New Meeting';
@@ -323,8 +330,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     ...actionsValue,
     meetingTitle,
     currentMeetingId,
+    recordingBinding,
     hasTranscripts,
-  }), [actionsValue, meetingTitle, currentMeetingId, hasTranscripts]);
+  }), [actionsValue, meetingTitle, currentMeetingId, recordingBinding, hasTranscripts]);
 
   const value = useMemo<TranscriptContextType>(() => ({
     ...metaValue,

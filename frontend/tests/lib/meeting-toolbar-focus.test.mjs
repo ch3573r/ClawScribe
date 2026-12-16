@@ -29,6 +29,8 @@ const primitives = {
   './ReviewedActions': { ReviewedActions: 'reviewed-actions' },
   './SeriesPreparation': { SavedSeriesReview: 'series-review' },
   './FollowUpEmail': { FollowUpEmail: 'follow-up-email' },
+  '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+  '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
   './SavedLiveAnswers': { SavedLiveAnswers: 'saved-live-answers' },
   './MeetingChat': { MeetingChat: 'meeting-chat' },
   './SummarySources': { SummarySources: 'summary-sources' },

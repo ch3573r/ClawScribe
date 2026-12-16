@@ -16,6 +16,9 @@ import { meetingActionsLabel, REVIEWED_ACTIONS_CHANGED, type FollowUpDestination
 import { getMeetingActionsOverview } from '@/services/meetingActionsService';
 import { FollowUpEmail, type FollowUpEmailDraft } from './FollowUpEmail';
 import { SavedSeriesReview } from './SeriesPreparation';
+import { KeepOnThisPcNote, KeepOnThisPcSwitch } from '@/components/KeepOnThisPc';
+import { useMeetingLocalOnly } from '@/hooks/useMeetingLocalOnly';
+import { isKept } from '@/lib/meeting-local-only';
 
 export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFinishEditing, onChange, duration, segmentCount, disabled, getMarkdown, onOpenFolder, attendance, initialActionId, actionRequest, initialSeriesOpen, seriesDestination, emailDraft }: {
   meeting: { id: string; created_at: string; folder_path?: string | null };
@@ -38,6 +41,8 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
   const actionsRef = useRef<HTMLButtonElement>(null);
   const [actionOverview, setActionOverview] = useState<{ meetingId: string; status: MeetingActionsOverview } | null>(null);
   const overview = actionOverview?.meetingId === meeting.id ? actionOverview.status : null;
+  const localOnly = useMeetingLocalOnly(meeting.id);
+  const kept = isKept(localOnly.state, meeting.id);
   useEffect(() => {
     let active = true;
     let version = 0;
@@ -80,7 +85,9 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
         {seconds > 0 && <><span aria-hidden>·</span><span className="font-mono">{length}</span></>}
         <span aria-hidden>·</span><span className="shrink-0">{segmentCount} segments</span>
         <span aria-hidden>·</span><ProjectTags key={meeting.id} meetingId={meeting.id} compact />
+        <span aria-hidden>·</span><KeepOnThisPcSwitch control={localOnly} id="meeting-keep-on-this-pc" />
       </div>
+      <KeepOnThisPcNote control={localOnly} id="meeting-keep-on-this-pc" />
     </div>
     {attendance}
     <Button ref={actionsRef} variant="outline" className="shrink-0" aria-haspopup="dialog"
@@ -89,7 +96,8 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
       {overview?.hasSuggestions && <span aria-hidden className="h-2 w-2 rounded-full bg-primary" />}
     </Button>
     <MeetingExportButtons key={meeting.id} meetingId={meeting.id} meetingTitle={title} meetingCreatedAt={meeting.created_at} disabled={disabled} getMarkdown={getMarkdown}
-      onReviewActions={() => setActionsOpen(true)} onReviewEmail={() => setEmailOpen(true)} seriesDestination={seriesDestination} />
+      onReviewActions={() => setActionsOpen(true)} onReviewEmail={() => setEmailOpen(true)} seriesDestination={seriesDestination}
+      keptOnThisPc={kept} />
     <DropdownMenu><DropdownMenuTrigger asChild><ActionIcon ref={overflowRef} label="More meeting actions" className="h-9 w-9 shrink-0"><MoreHorizontal /></ActionIcon></DropdownMenuTrigger>
       <DropdownMenuContent align="end" onCloseAutoFocus={event => {
         if (retainActionFocusRef.current) event.preventDefault();
