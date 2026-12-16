@@ -337,7 +337,7 @@ mod tests {
         let polish = crate::summary::commands::polish_planner_tasks(
             handle.clone(),
             handle.state::<AppState>(),
-            "kept".into(),
+            vec!["other".into(), "kept".into()],
             "openai".into(),
             "synthetic-model".into(),
             vec![serde_json::from_value(serde_json::json!({"title": "Send the report"})).unwrap()],

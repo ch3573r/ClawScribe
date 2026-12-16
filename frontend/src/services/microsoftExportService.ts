@@ -443,11 +443,13 @@ export const microsoftExportService = {
   },
 
   async polishPlannerTasks(
+    meetingIds: string[],
     model: string,
     modelName: string,
     tasks: Array<{ title: string; owner: string | null; dueDate: string | null }>,
   ): Promise<PolishedPlannerTask[]> {
     return invoke<PolishedPlannerTask[]>("polish_planner_tasks", {
+      meetingIds,
       model,
       modelName,
       tasks,

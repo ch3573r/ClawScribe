@@ -789,7 +789,7 @@ pub struct PolishedPlannerTask {
 pub async fn polish_planner_tasks<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
-    meeting_id: String,
+    meeting_ids: Vec<String>,
     model: String,
     model_name: String,
     tasks: Vec<PlannerTaskDraft>,
@@ -797,8 +797,15 @@ pub async fn polish_planner_tasks<R: Runtime>(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
-    // Keep on this PC: a kept meeting's actions may only reach a local model.
-    let kept = crate::library::local_only::is_kept(state.db_manager.pool(), &meeting_id).await?;
+    // Keep on this PC: actions of a kept meeting may only reach a local model.
+    // The tasks can come from several meetings; one kept meeting decides.
+    if meeting_ids.is_empty() {
+        return Err("Invalid meeting ID.".into());
+    }
+    let mut kept = false;
+    for meeting_id in &meeting_ids {
+        kept |= crate::library::local_only::is_kept(state.db_manager.pool(), meeting_id).await?;
+    }
 
     // Build the polish prompt (same instructions for every provider).
     let system = "You turn raw meeting action items into clean Microsoft Planner tasks. \

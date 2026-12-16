@@ -290,8 +290,9 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
         exportSelectedPlannerTasks: send,
         exportSelectedToDoTasks: send,
         listBuckets: async () => [{ id: 'bucket', name: 'Bucket' }],
-        polishPlannerTasks: async (provider, model, actions) => {
+        polishPlannerTasks: async (meetingIds, provider, model, actions) => {
           calls.push(['polish', provider, model, JSON.parse(JSON.stringify(actions))]);
+          assert.ok(Array.isArray(meetingIds) && meetingIds.length > 0 && meetingIds.every(Boolean));
           return [{ title: 'Send reviewed report', details: 'Check the attachment.' }];
         },
       },

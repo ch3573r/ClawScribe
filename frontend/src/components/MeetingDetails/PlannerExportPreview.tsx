@@ -235,6 +235,7 @@ export function TaskExportPreview({
     void run("polishing", async current => {
       try {
         const polished = await microsoftExportService.polishPlannerTasks(
+          [...new Set(selected.map(({ group }) => group.meetingId))],
           modelConfig.provider, modelConfig.model,
           selected.map(({ row }) => ({ title: row.title, owner: row.item.owner, dueDate: row.item.dueDate })),
         );
