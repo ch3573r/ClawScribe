@@ -222,7 +222,18 @@ whose asynchronous registration finishes after the provider unmounts.
 Per-source workers run DSP and pass the capture position of each block to the
 mixer. The mixer uses a pause-adjusted 48 kHz timeline for both inputs, with
 bounded lookahead and silence where a source has no samples. Saving and live
-speech detection receive the same mixed windows.
+speech detection receive the same mixed windows. A resampled source holds a
+partial input block between packets; while it does, the mixer waits for that
+source, and the worker flushes the block after 200 ms without packets, so
+loopback that stops in silence is not cut when playback resumes.
+`RecordingState::record_capture_loss` is the single place that counts lost
+samples. Each counting site (handoff full, microphone gap, mixer queue full,
+late at the mixer, mixer overflow) passes its place, source, position and
+amount; the state merges adjacent losses, keeps up to 64 events in the capture
+details, logs one sanitized line per event at most once a second, and raises a
+live warning specific to the place. Other capture gaps use
+`mark_capture_incomplete`, which the saved details report as
+`other_capture_gaps`.
 
 `audio/transcription/queue.rs` serves both live recognition and the retained
 recording spool. Startup removes abandoned UUID-named temporary transcription
@@ -292,7 +303,11 @@ stopped recording ID. If a new recording starts, delayed work from the earlier
 Stop leaves the new session's state and navigation alone.
 `audio/outcome.rs` persists recording failures before the completion event;
 meeting/transcript/outcome database writes share a transaction. New schema is
-added through a migration; shipped migrations remain unchanged.
+added through a migration; shipped migrations remain unchanged. The capture
+details JSON carries total lost time, loss events and the longest system
+silence; older rows lack these fields and still load. `set_capture_reviewed`
+stores a per-meeting review time in `recording_outcomes.capture_reviewed_at`,
+and `list_archive_rows` exposes the lost time, other gaps and review state.
 
 `credentials.rs` supplies protected, provider-scoped references for legacy
 settings columns. Optional providers can fail independently without preventing

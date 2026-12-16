@@ -77,24 +77,39 @@ impl QueueWriteFailureTracker {
 #[derive(Default)]
 struct SystemAudioSilenceTracker {
     last_signal: Option<std::time::Instant>,
-    quiet: bool,
+    reported_ms: u64,
+    counted: bool,
 }
 
+/// How often the longest quiet stretch is written to the capture details.
+const SYSTEM_SILENCE_REPORT_MS: u64 = 1_000;
+
 impl SystemAudioSilenceTracker {
-    /// Returns true once per quiet period. WASAPI loopback can stop delivering
-    /// packets during normal silence, so this observation is diagnostic only.
-    fn update(&mut self, now: std::time::Instant, active: bool, audible: bool) -> bool {
-        if !active {
-            self.last_signal = None;
-        } else if audible || self.last_signal.is_none() {
-            self.last_signal = Some(now);
+    /// Returns the length of the current quiet stretch when it has grown by
+    /// a report step, and whether this report is the first at or above the
+    /// long-silence threshold. WASAPI loopback can stop delivering packets
+    /// during normal silence, so this observation is diagnostic only.
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        active: bool,
+        audible: bool,
+    ) -> Option<(u64, bool)> {
+        if !active || audible || self.last_signal.is_none() {
+            self.last_signal = active.then_some(now);
+            self.reported_ms = 0;
+            self.counted = false;
+            return None;
         }
-        let silent = self.last_signal.is_some_and(|last| {
-            now.saturating_duration_since(last) >= std::time::Duration::from_secs(15)
-        });
-        let began = silent && !self.quiet;
-        self.quiet = silent;
-        began
+        let quiet_ms = now.saturating_duration_since(self.last_signal?).as_millis() as u64;
+        if quiet_ms < self.reported_ms + SYSTEM_SILENCE_REPORT_MS {
+            return None;
+        }
+        self.reported_ms = quiet_ms;
+        let long = quiet_ms >= super::outcome::LONG_SYSTEM_SILENCE_MS;
+        let first_long = long && !self.counted;
+        self.counted |= long;
+        Some((quiet_ms, first_long))
     }
 }
 
@@ -326,8 +341,17 @@ struct SourceTimeline {
     end: u64,
 }
 
+/// Samples one `SourceTimeline::add` could not keep, with their positions.
+#[derive(Debug, Default, PartialEq)]
+struct MixerLoss {
+    late: usize,
+    late_at: u64,
+    overflow: usize,
+    overflow_at: u64,
+}
+
 impl SourceTimeline {
-    fn add(&mut self, cursor: u64, start: u64, data: Vec<f32>, capacity: usize) -> usize {
+    fn add(&mut self, cursor: u64, start: u64, data: Vec<f32>, capacity: usize) -> MixerLoss {
         // Source-local overlap can be introduced by correcting device-clock
         // drift. Keep the earlier samples at those overlapping positions.
         let unique_start = start.max(self.end);
@@ -336,8 +360,13 @@ impl SourceTimeline {
             .saturating_sub(unique_start)
             .min((start + data.len() as u64).saturating_sub(unique_start))
             as usize;
+        let mut loss = MixerLoss {
+            late,
+            late_at: if late > 0 { unique_start } else { 0 },
+            ..Default::default()
+        };
         if skip >= data.len() {
-            return late;
+            return loss;
         }
         self.end = start + data.len() as u64;
         let mut samples = VecDeque::from(data);
@@ -347,9 +376,12 @@ impl SourceTimeline {
             start: start + skip as u64,
             samples,
         });
-        let overflow = self.buffered.saturating_sub(capacity);
-        self.discard(overflow);
-        late + overflow
+        loss.overflow = self.buffered.saturating_sub(capacity);
+        if loss.overflow > 0 {
+            loss.overflow_at = self.pending.front().map_or(0, |block| block.start);
+            self.discard(loss.overflow);
+        }
+        loss
     }
 
     fn discard(&mut self, mut count: usize) {
@@ -415,7 +447,7 @@ impl AudioMixerRingBuffer {
         }
     }
 
-    fn add_samples(&mut self, device: DeviceType, start: u64, samples: Vec<f32>) -> usize {
+    fn add_samples(&mut self, device: DeviceType, start: u64, samples: Vec<f32>) -> MixerLoss {
         let source = match device {
             DeviceType::Microphone => &mut self.mic,
             DeviceType::System => &mut self.system,
@@ -535,6 +567,9 @@ struct CaptureResampler {
     output_frames: usize,
     revision: u64,
     slew: CaptureClockSlew,
+    // Revision and placed end of a run that an idle flush finished. The next
+    // packet starts a new run from there, as after a delivery gap.
+    flushed: Option<(u64, f64)>,
 }
 
 impl CaptureResampler {
@@ -548,7 +583,29 @@ impl CaptureResampler {
             output_frames: 0,
             revision: 0,
             slew: CaptureClockSlew::default(),
+            flushed: None,
         }
+    }
+
+    /// True while a partial input block waits for more input.
+    fn holds_input(&self) -> bool {
+        self.engine.is_some() && self.start.is_some() && !self.pending.is_empty()
+    }
+
+    /// Emit the held block and filter tail now and end the run. Loopback stops
+    /// sending packets while nothing plays; without this, the block waited for
+    /// the next packet and reached the mixer after it had passed its position.
+    fn flush_idle(&mut self, rate: u32) -> Option<TimedPcm> {
+        if !self.holds_input() {
+            return None;
+        }
+        let start = self.start?;
+        let tail = self.finish(rate);
+        let placed_end = start + self.output_frames as f64 / f64::from(CAPTURE_SAMPLE_RATE);
+        let revision = self.revision;
+        self.reset();
+        self.flushed = Some((revision, placed_end));
+        tail
     }
 
     fn reset(&mut self) {
@@ -561,6 +618,7 @@ impl CaptureResampler {
         self.resampled_frames = 0;
         self.output_frames = 0;
         self.slew = CaptureClockSlew::default();
+        self.flushed = None;
     }
 
     fn process(
@@ -588,6 +646,13 @@ impl CaptureResampler {
                 self.slew
                     .observe(timestamp - expected, mono.len() as f64 / f64::from(rate));
             }
+        } else if let Some((flushed_revision, placed_end)) = self.flushed.take() {
+            // Same placement as a run ended by a gap or a resume.
+            timestamp = if missing_frames > 0 && revision == flushed_revision {
+                timestamp.max(placed_end + missing_frames as f64 / f64::from(rate))
+            } else {
+                timestamp.max(placed_end)
+            };
         }
 
         self.start.get_or_insert(timestamp);
@@ -906,6 +971,18 @@ impl AudioCapture {
         );
         for span in audio.into_iter().flatten() {
             self.emit_processed(span, &mut send);
+        }
+    }
+
+    pub(super) fn holds_unflushed_audio(&self) -> bool {
+        self.resampler.lock().unwrap().holds_input()
+    }
+
+    /// Deliver audio the resampler holds while the source sends no packets.
+    pub(super) fn flush_idle(&self, send: impl FnOnce(AudioChunk) -> Result<()>) {
+        let tail = self.resampler.lock().unwrap().flush_idle(self.sample_rate);
+        if let Some(span) = tail {
+            self.emit_processed(span, send);
         }
     }
 
@@ -1306,11 +1383,24 @@ impl AudioPipeline {
                     }
 
                     let start = (chunk.timestamp * f64::from(self.sample_rate)).round() as u64;
-                    let dropped =
-                        self.ring_buffer
-                            .add_samples(chunk.device_type, start, chunk.data);
-                    if dropped > 0 {
-                        self.state.record_sample_loss(dropped);
+                    let source = chunk.device_type.clone();
+                    let loss = self
+                        .ring_buffer
+                        .add_samples(chunk.device_type, start, chunk.data);
+                    for (place, position, samples) in [
+                        (
+                            super::outcome::CaptureLossPlace::MixerLate,
+                            loss.late_at,
+                            loss.late,
+                        ),
+                        (
+                            super::outcome::CaptureLossPlace::MixerOverflow,
+                            loss.overflow_at,
+                            loss.overflow,
+                        ),
+                    ] {
+                        self.state
+                            .record_capture_loss(place, &source, position, samples as u64);
                     }
                     false
                 }
@@ -1369,14 +1459,14 @@ impl AudioPipeline {
                 }
             }
 
-            if system_audio_silence.update(
+            if let Some((quiet_ms, first_long)) = system_audio_silence.update(
                 std::time::Instant::now(),
                 self.state.is_active()
                     && self.state.get_system_device().is_some()
                     && !self.state.source_is_missing(&DeviceType::System),
                 system_audible,
             ) {
-                self.state.record_system_silence();
+                self.state.observe_system_silence(quiet_ms, first_long);
             }
         }
 
@@ -2009,29 +2099,51 @@ mod system_audio_silence_tests {
     }
 
     #[test]
-    fn a_quiet_period_requires_a_selected_device_and_the_grace_period() {
+    fn a_quiet_period_requires_a_selected_device_and_a_long_stretch() {
+        let long = super::super::outcome::LONG_SYSTEM_SILENCE_MS / 1_000;
         let mut tracker = SystemAudioSilenceTracker::default();
         let start = std::time::Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        assert!(!tracker.update(at(0), false, false));
-        assert!(!tracker.update(at(15), true, false));
-        assert!(!tracker.update(at(29), true, false));
-        assert!(tracker.update(at(30), true, false));
-        assert!(!tracker.update(at(31), true, false));
+        assert_eq!(tracker.update(at(0), false, false), None);
+        assert_eq!(tracker.update(at(15), true, false), None);
+        // A 20-second monologue is measured but is not a quiet period.
+        assert_eq!(tracker.update(at(35), true, false), Some((20_000, false)));
+        assert_eq!(
+            tracker.update(at(15 + long - 1), true, false),
+            Some(((long - 1) * 1_000, false))
+        );
+        assert_eq!(
+            tracker.update(at(15 + long), true, false),
+            Some((long * 1_000, true))
+        );
+        assert_eq!(
+            tracker.update(at(15 + long + 60), true, false),
+            Some(((long + 60) * 1_000, false))
+        );
     }
 
     #[test]
     fn system_audio_can_go_quiet_again_and_pause_resets_the_clock() {
+        let long = super::super::outcome::LONG_SYSTEM_SILENCE_MS / 1_000;
         let mut tracker = SystemAudioSilenceTracker::default();
         let start = std::time::Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        assert!(!tracker.update(at(0), true, true));
-        assert!(tracker.update(at(15), true, false));
-        assert!(!tracker.update(at(16), true, true));
-        assert!(tracker.update(at(31), true, false));
-        assert!(!tracker.update(at(32), false, false));
-        assert!(!tracker.update(at(120), true, false));
-        assert!(tracker.update(at(135), true, false));
+        assert_eq!(tracker.update(at(0), true, true), None);
+        assert_eq!(
+            tracker.update(at(long), true, false),
+            Some((long * 1_000, true))
+        );
+        assert_eq!(tracker.update(at(long + 1), true, true), None);
+        assert_eq!(
+            tracker.update(at(2 * long + 1), true, false),
+            Some((long * 1_000, true))
+        );
+        assert_eq!(tracker.update(at(2 * long + 2), false, false), None);
+        assert_eq!(tracker.update(at(3 * long), true, false), None);
+        assert_eq!(
+            tracker.update(at(3 * long + 30), true, false),
+            Some((30_000, false))
+        );
     }
 }
 
@@ -2119,7 +2231,13 @@ mod queue_failure_tests {
         let mut mixer = AudioMixerRingBuffer::new(48_000);
         let mut samples = vec![0.5; 7];
         samples.extend(vec![0.25; mixer.max_buffer_size]);
-        assert_eq!(mixer.add_samples(DeviceType::System, 0, samples), 7);
+        assert_eq!(
+            mixer.add_samples(DeviceType::System, 0, samples),
+            MixerLoss {
+                overflow: 7,
+                ..Default::default()
+            }
+        );
         assert_eq!(mixer.system.buffered, mixer.max_buffer_size);
         let (_, _, system) = mixer.extract_window(0, [false; 2]).unwrap();
         assert_eq!(system[..7], [0.0; 7]);
@@ -2137,7 +2255,11 @@ mod queue_failure_tests {
         );
         assert_eq!(
             mixer.add_samples(DeviceType::Microphone, 580, vec![0.2; 30]),
-            20
+            MixerLoss {
+                late: 20,
+                late_at: 580,
+                ..Default::default()
+            }
         );
         mixer.add_samples(DeviceType::Microphone, 700, vec![0.3; 100]);
         mixer.add_samples(DeviceType::System, 1_000, vec![0.1; 600]);
@@ -2188,13 +2310,61 @@ mod queue_failure_tests {
 
         assert_eq!(
             mixer.add_samples(DeviceType::Microphone, 0, vec![0.5; 600]),
-            0
+            MixerLoss::default()
         );
         mic_progress.pending_packets.store(0, Ordering::Release);
         let (start, mic, system) = mixer.extract_window(1_050, protected).unwrap();
         assert_eq!(start, 0);
         assert_eq!(mic, vec![0.5; 600]);
         assert_eq!(system, vec![0.25; 600]);
+    }
+
+    #[test]
+    fn an_idle_flush_delivers_the_held_block_before_the_mixer_passes_it() {
+        use super::super::recording_state::CaptureProgress;
+        use std::sync::atomic::Ordering;
+
+        let params = SincInterpolationParameters {
+            sinc_len: 256,
+            f_cutoff: 0.95,
+            interpolation: SincInterpolationType::Linear,
+            oversampling_factor: 256,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let engine =
+            SincFixedIn::<f32>::new(48_000.0 / 44_100.0, 2.0, params, RESAMPLER_CHUNK_SIZE, 1)
+                .unwrap();
+        let mut capture = CaptureResampler::new(Some(engine));
+        // 0.5 s of output that stops: 22,050 frames leave a partial block.
+        let mut placed = 0;
+        for packet in 0..50 {
+            let [_, span] = capture.process(vec![0.2; 441], 44_100, packet as f64 * 0.01, 0, 0);
+            placed += span.map_or(0, |(_, data)| data.len());
+        }
+        assert!(capture.holds_input());
+        let (start, tail) = capture.flush_idle(44_100).unwrap();
+        assert!(!capture.holds_input());
+        assert_eq!(placed + tail.len(), 24_000);
+        assert!((start + tail.len() as f64 / 48_000.0 - 0.5).abs() < 1e-6);
+        // Playback resumes 1.2 s later: a new run at the packet's own time.
+        let [old_tail, span] = capture.process(vec![0.2; 441], 44_100, 1.7, 0, 52_920);
+        assert!(old_tail.is_none());
+        assert!(span.is_none() && capture.start == Some(1.7));
+
+        // While a worker holds audio, the mixer waits for it.
+        let state = RecordingState::new();
+        let progress = Arc::new(CaptureProgress::default());
+        state.register_capture_progress(DeviceType::System, &progress);
+        progress.holding.store(true, Ordering::Release);
+        assert_eq!(
+            state.sources_with_pending_capture(u64::MAX / 2, 0),
+            [false, true]
+        );
+        progress.holding.store(false, Ordering::Release);
+        assert_eq!(
+            state.sources_with_pending_capture(u64::MAX / 2, 0),
+            [false, false]
+        );
     }
 
     #[test]

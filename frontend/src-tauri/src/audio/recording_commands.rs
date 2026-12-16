@@ -2012,6 +2012,7 @@ async fn stop_audio_capture<R: Runtime>(
         capture_incomplete |= manager.get_state().capture_incomplete();
         if stop_result.is_err() {
             capture_incomplete = true;
+            manager.get_state().mark_capture_incomplete();
             warn!("Audio pipeline did not finish cleanly; preserving recovery data");
         }
     } else {
@@ -2182,11 +2183,7 @@ fn snapshot_stopped_transcript(
     let capture_details = manager.map(|manager| {
         let mut details = manager
             .get_state()
-            .health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .details
-            .clone();
+            .capture_details_for_outcome(capture_incomplete);
         details.unfinished_segments = drain.unfinished_segments;
         details.empty_live_transcript = super::outcome::EmptyLiveTranscript::from_live_result(
             transcribes,
@@ -2396,6 +2393,7 @@ async fn finalize_recording_files<R: Runtime>(
         recording_files_incomplete,
         recovery_files_elsewhere: false,
         capture_details,
+        capture_reviewed_at: None,
     };
     if let (false, Some(folder)) = (finalization_returned, meeting_folder) {
         let disk_outcome = outcome.clone();

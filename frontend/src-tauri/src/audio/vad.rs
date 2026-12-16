@@ -12,6 +12,12 @@ const VAD_SAMPLE_RATE: u32 = 16000;
 const VAD_FRAME_MS: u64 = 30;
 const PRE_SPEECH_PAD_MS: u64 = 300;
 const MIN_SPEECH_TIME_MS: u64 = 250;
+/// A short reply such as "Ja" or the "No" of "No, thanks" has about 240 ms of
+/// voiced frames, often just under `MIN_SPEECH_TIME_MS`; the first quiet frame
+/// then discarded it. Speech this long is kept when the model is clearly sure
+/// it is speech, which noise and clicks do not reach.
+const SHORT_SPEECH_TIME_MS: u64 = 120;
+const SHORT_SPEECH_MIN_MEAN_PROBABILITY: f32 = 0.85;
 // Keep the pre-roll and trim in batches during silence.
 const IDLE_HISTORY_SAMPLES: usize = ms_to_samples(PRE_SPEECH_PAD_MS as usize);
 const IDLE_TRIM_INTERVAL_SAMPLES: usize = ms_to_samples(1_000);
@@ -270,6 +276,16 @@ struct Utterance {
     // Absolute start of the PCM that has yet to be emitted.
     next_sample: usize,
     confirmed: bool,
+    // Speech probability summed over the frames before confirmation.
+    probability_sum: f32,
+    frames: u32,
+}
+
+impl Utterance {
+    fn clearly_voiced(&self) -> bool {
+        self.frames > 0
+            && self.probability_sum / self.frames as f32 >= SHORT_SPEECH_MIN_MEAN_PROBABILITY
+    }
 }
 
 /// Processes audio in 30ms chunks but returns complete speech segments
@@ -286,6 +302,10 @@ pub struct ContinuousVadProcessor {
     processed_samples: usize,
     silent_samples: usize,
     max_segment_samples: Option<usize>,
+    // Voiced time after which clearly voiced speech is confirmed early.
+    short_speech_samples: Option<usize>,
+    #[cfg(test)]
+    probability_trace: Option<Vec<f32>>,
 }
 
 impl ContinuousVadProcessor {
@@ -348,7 +368,18 @@ impl ContinuousVadProcessor {
             processed_samples: 0,
             silent_samples: 0,
             max_segment_samples,
+            short_speech_samples: Some(ms_to_samples(SHORT_SPEECH_TIME_MS as usize)),
+            #[cfg(test)]
+            probability_trace: None,
         })
+    }
+
+    /// Confirm speech exactly as the pinned Silero session does, for tests
+    /// that compare against it.
+    #[cfg(test)]
+    fn without_short_speech_rule(mut self) -> Self {
+        self.short_speech_samples = None;
+        self
     }
 
     #[cfg(test)]
@@ -524,6 +555,10 @@ impl ContinuousVadProcessor {
             }
         };
 
+        #[cfg(test)]
+        if let Some(trace) = &mut self.probability_trace {
+            trace.push(probability);
+        }
         let config = *self.session.config_mut();
         let frame_start = self.processed_samples;
         self.processed_samples += chunk_len;
@@ -545,6 +580,8 @@ impl ContinuousVadProcessor {
                     voiced_start_sample: frame_start,
                     next_sample: start,
                     confirmed: false,
+                    probability_sum: probability,
+                    frames: 1,
                 });
             } else {
                 self.trim_idle_history();
@@ -554,8 +591,19 @@ impl ContinuousVadProcessor {
 
         if !speech.confirmed {
             let min_speech = ms_to_samples(config.min_speech_time.as_millis() as usize);
-            // Match Silero's strict duration check, excluding the trigger frame.
-            if frame_start - speech.voiced_start_sample > min_speech {
+            let voiced = frame_start - speech.voiced_start_sample;
+            if !quiet {
+                speech.probability_sum += probability;
+                speech.frames += 1;
+            }
+            // Match Silero's strict duration check, excluding the trigger
+            // frame. Clearly voiced speech is confirmed sooner, so a short
+            // reply survives the quiet frame that ends it.
+            let early = self
+                .short_speech_samples
+                .is_some_and(|short| voiced > short.min(min_speech))
+                && speech.clearly_voiced();
+            if voiced > min_speech || early {
                 speech.confirmed = true;
                 debug!(
                     "VAD: Speech started at {}ms",
@@ -1036,7 +1084,8 @@ mod tests {
                 redemption_ms,
                 Some(cap_ms),
             )
-            .unwrap();
+            .unwrap()
+            .without_short_speech_rule();
             let mut actual = Vec::new();
             for chunk in audio.chunks(16_000) {
                 actual.extend(processor.process_audio(chunk).unwrap());
@@ -1686,5 +1735,287 @@ mod tests {
         }
         actual_48k.extend(chunked_48k.flush().unwrap());
         assert_segments_match(&actual_48k, &expected_48k);
+    }
+
+    /// 16 kHz mono PCM16 WAV, as written by Windows speech synthesis.
+    fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut offset = 12;
+        while offset + 8 <= bytes.len() {
+            let id = &bytes[offset..offset + 4];
+            let len =
+                u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            if id == b"data" {
+                let end = (offset + 8 + len).min(bytes.len());
+                return bytes[offset + 8..end]
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+                    .collect();
+            }
+            offset += 8 + len + (len & 1);
+        }
+        panic!("No PCM data in fixture");
+    }
+
+    fn upsample_3x(samples: &[f32]) -> Vec<f32> {
+        (0..samples.len() * 3)
+            .map(|index| {
+                let first = samples[index / 3];
+                let next = samples.get(index / 3 + 1).copied().unwrap_or(0.0);
+                first + (next - first) * (index % 3) as f32 / 3.0
+            })
+            .collect()
+    }
+
+    fn room_noise(samples: usize, seed: &mut u32) -> Vec<f32> {
+        (0..samples)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (*seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002
+            })
+            .collect()
+    }
+
+    /// Probe: a question, a pause, then a short reply, fed to the live VAD in
+    /// the mixer's 600 ms windows at 48 kHz. Set CLAWSCRIBE_VAD_CLIPS to a
+    /// folder of 16 kHz mono WAV clips named `<lang>_question.wav` and
+    /// `<lang>_<reply>.wav`. Prints, per reply, the segments that overlap it.
+    #[test]
+    #[ignore = "requires local synthetic speech clips"]
+    fn short_reply_probe() {
+        let folder = std::path::PathBuf::from(
+            std::env::var_os("CLAWSCRIBE_VAD_CLIPS").expect("Set CLAWSCRIBE_VAD_CLIPS"),
+        );
+        let gain: f32 =
+            std::env::var("CLAWSCRIBE_VAD_GAIN").map_or(1.0, |value| value.parse().unwrap());
+        let mut names: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".wav") && !name.contains("question"))
+            .collect();
+        names.sort();
+        let mut found = 0;
+        for name in &names {
+            let language = &name[..2];
+            let question = upsample_3x(&read_wav_16k(
+                &folder.join(format!("{language}_question.wav")),
+            ));
+            let reply: Vec<f32> = upsample_3x(&read_wav_16k(&folder.join(name)))
+                .into_iter()
+                .map(|sample| sample * gain)
+                .collect();
+            let voiced: Vec<usize> = reply
+                .iter()
+                .enumerate()
+                .filter(|(_, sample)| sample.abs() > 0.02 * gain)
+                .map(|(index, _)| index)
+                .collect();
+            let (onset, offset) = (voiced[0], *voiced.last().unwrap());
+            for at_stop in [false, true] {
+                let mut seed = 7;
+                let mut stream = room_noise(48_000, &mut seed);
+                stream.extend(question.iter().map(|sample| sample * gain));
+                stream.extend(room_noise(57_600, &mut seed));
+                let reply_start = stream.len();
+                stream.extend(
+                    reply
+                        .iter()
+                        .zip(room_noise(reply.len(), &mut seed))
+                        .map(|(sample, noise)| sample + noise),
+                );
+                stream.extend(room_noise(if at_stop { 4_800 } else { 96_000 }, &mut seed));
+                let mut vad = ContinuousVadProcessor::new_with_max_segment_duration(
+                    48_000,
+                    400,
+                    Some(12_000),
+                )
+                .unwrap();
+                vad.probability_trace = Some(Vec::new());
+                let mut segments = Vec::new();
+                for window in stream.chunks(28_800) {
+                    segments.extend(vad.process_audio(window).unwrap());
+                }
+                segments.extend(vad.flush().unwrap());
+                let onset_ms = (reply_start + onset) as f64 / 48.0;
+                let offset_ms = (reply_start + offset) as f64 / 48.0;
+                let overlapping: Vec<_> = segments
+                    .iter()
+                    .filter(|segment| {
+                        segment.end_timestamp_ms > onset_ms
+                            && segment.start_timestamp_ms < offset_ms
+                    })
+                    .map(|segment| {
+                        format!(
+                            "[{:.0}..{:.0}] starts_before_voice={}",
+                            segment.start_timestamp_ms - onset_ms,
+                            segment.end_timestamp_ms - offset_ms,
+                            segment.start_timestamp_ms <= onset_ms
+                        )
+                    })
+                    .collect();
+                found += usize::from(!overlapping.is_empty());
+                let trace = vad.probability_trace.take().unwrap();
+                let first_frame = (onset_ms / 30.0) as usize;
+                let last_frame = ((offset_ms / 30.0) as usize + 2).min(trace.len());
+                let probabilities: Vec<_> = trace[first_frame.saturating_sub(2)..last_frame]
+                    .iter()
+                    .map(|probability| format!("{probability:.2}"))
+                    .collect();
+                println!(
+                    "{name} at_stop={at_stop} voice_ms={:.0} segments={overlapping:?} total_segments={} probabilities={}",
+                    offset_ms - onset_ms,
+                    segments.len(),
+                    probabilities.join(" ")
+                );
+            }
+        }
+        println!("replies with a segment: {found}/{}", names.len() * 2);
+    }
+
+    fn narration_slice(start_ms: usize, len_ms: usize) -> Vec<f32> {
+        include_bytes!("pc_test_samples/de.s16le")
+            [2 * ms_to_samples(start_ms)..2 * ms_to_samples(start_ms + len_ms)]
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0)
+            .collect()
+    }
+
+    #[test]
+    fn a_short_clear_reply_is_kept_and_noise_bursts_are_not() {
+        let mut audio = vec![0.0; ms_to_samples(600)];
+        let reply_start = audio.len();
+        audio.extend(narration_slice(1_650, 150));
+        audio.resize(audio.len() + ms_to_samples(1_200), 0.0);
+
+        // The pinned session drops speech shorter than the minimum at its first dip.
+        let mut reference = VadSession::new({
+            let mut processor = ContinuousVadProcessor::new(VAD_SAMPLE_RATE, 400).unwrap();
+            *processor.session.config_mut()
+        })
+        .unwrap();
+        let mut reference_segments = 0;
+        for frame in audio.chunks(480) {
+            reference_segments += reference
+                .process(frame)
+                .unwrap()
+                .into_iter()
+                .filter(|transition| matches!(transition, VadTransition::SpeechEnd { .. }))
+                .count();
+        }
+        assert_eq!(reference_segments, 0);
+
+        let mut vad = ContinuousVadProcessor::new(VAD_SAMPLE_RATE, 400).unwrap();
+        let mut segments = vad.process_audio(&audio).unwrap();
+        segments.extend(vad.flush().unwrap());
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].start_timestamp_ms <= samples_to_ms(reply_start));
+        assert!(segments[0].end_timestamp_ms >= samples_to_ms(reply_start + ms_to_samples(150)));
+
+        for (name, burst) in noise_bursts()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("breath"))
+        {
+            let mut seed = 3;
+            let mut stream = room_noise(48_000, &mut seed);
+            stream.extend(
+                burst
+                    .iter()
+                    .zip(room_noise(burst.len(), &mut seed))
+                    .map(|(a, b)| a + b),
+            );
+            stream.extend(room_noise(96_000, &mut seed));
+            let mut vad =
+                ContinuousVadProcessor::new_with_max_segment_duration(48_000, 400, Some(12_000))
+                    .unwrap();
+            let mut segments = vad.process_audio(&stream).unwrap();
+            segments.extend(vad.flush().unwrap());
+            assert!(segments.is_empty(), "{name} produced a speech segment");
+        }
+    }
+
+    /// Non-speech bursts in room noise. Each is fed to a fresh live VAD.
+    fn noise_bursts() -> Vec<(&'static str, Vec<f32>)> {
+        let rate = 48_000usize;
+        let mut seed = 11u32;
+        let mut white = |samples: usize, amplitude: f32| -> Vec<f32> {
+            (0..samples)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * amplitude
+                })
+                .collect()
+        };
+        let smooth = |samples: Vec<f32>, width: usize| -> Vec<f32> {
+            (0..samples.len())
+                .map(|index| {
+                    let start = index.saturating_sub(width);
+                    samples[start..=index].iter().sum::<f32>() / (index - start + 1) as f32
+                })
+                .collect()
+        };
+        let decay = |samples: Vec<f32>| -> Vec<f32> {
+            let len = samples.len() as f32;
+            samples
+                .into_iter()
+                .enumerate()
+                .map(|(index, sample)| sample * (1.0 - index as f32 / len).powi(2))
+                .collect()
+        };
+        let mut taps = Vec::new();
+        for _ in 0..5 {
+            taps.extend(decay(white(rate / 50, 0.5)));
+            taps.extend(vec![0.0; rate * 13 / 100]);
+        }
+        let clicks: Vec<f32> = (0..rate / 5)
+            .map(|index| if index % (rate / 100) == 0 { 0.8 } else { 0.0 })
+            .collect();
+        let beep: Vec<f32> = (0..rate / 5)
+            .map(|index| 0.3 * (std::f32::consts::TAU * 1_000.0 * index as f32 / rate as f32).sin())
+            .collect();
+        vec![
+            ("white_150ms_0.1", white(rate * 15 / 100, 0.1)),
+            ("white_250ms_0.3", white(rate / 4, 0.3)),
+            ("white_400ms_0.3", white(rate * 2 / 5, 0.3)),
+            ("cough_like_250ms", decay(smooth(white(rate / 4, 0.8), 12))),
+            ("breath_like_400ms", smooth(white(rate * 2 / 5, 0.15), 40)),
+            ("keyboard_taps", taps),
+            ("click_train_200ms", clicks),
+            ("beep_1khz_200ms", beep),
+        ]
+    }
+
+    #[test]
+    #[ignore = "measurement probe; prints speech probabilities for noise bursts"]
+    fn noise_burst_probe() {
+        for (name, burst) in noise_bursts() {
+            let mut seed = 3;
+            let mut stream = room_noise(48_000, &mut seed);
+            stream.extend(
+                burst
+                    .iter()
+                    .zip(room_noise(burst.len(), &mut seed))
+                    .map(|(a, b)| a + b),
+            );
+            stream.extend(room_noise(96_000, &mut seed));
+            let mut vad =
+                ContinuousVadProcessor::new_with_max_segment_duration(48_000, 400, Some(12_000))
+                    .unwrap();
+            vad.probability_trace = Some(Vec::new());
+            let mut segments = Vec::new();
+            for window in stream.chunks(28_800) {
+                segments.extend(vad.process_audio(window).unwrap());
+            }
+            segments.extend(vad.flush().unwrap());
+            let trace = vad.probability_trace.take().unwrap();
+            let active: Vec<_> = trace[30..(30 + burst.len() / 1_440 + 3).min(trace.len())]
+                .iter()
+                .map(|probability| format!("{probability:.2}"))
+                .collect();
+            println!(
+                "{name} segments={} probabilities={}",
+                segments.len(),
+                active.join(" ")
+            );
+        }
     }
 }

@@ -697,6 +697,9 @@ pub fn run() {
                 return Ok(());
             }
             log::info!("Application setup complete");
+            // Leftover provider scratch folders of an earlier run can hold
+            // transcript text; remove them in the background.
+            summary::cli_scratch::spawn_startup_sweep();
             library::backup_schedule::start(_app.handle().clone());
             #[cfg(windows)]
             windows_lifecycle::install(_app.handle());
@@ -952,6 +955,7 @@ pub fn run() {
             set_native_theme,
             get_transcription_status,
             audio::outcome::get_recording_outcome,
+            audio::outcome::set_capture_reviewed,
             resolve_meeting_audio_file,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_acceleration_status,
