@@ -58,7 +58,8 @@ export interface ReviewedActionEdit {
   done?: FieldEdit<boolean>;
 }
 
-export interface SavedAction extends OpenAction {
+/** A saved action as the core returns it, without the Open actions list fields. */
+export interface SavedAction extends Omit<OpenAction, "suggested" | "exportedTo"> {
   details?: string;
   legacyAction?: { id: string; titleHash: string } | null;
 }
@@ -76,6 +77,22 @@ export function getMeetingActionsOverview(meetingId: string, markdown: string) {
 
 export function editReviewedActions(meetingId: string, edits: ReviewedActionEdit[]) {
   return invoke<SavedAction[]>("edit_reviewed_meeting_actions", { meetingId, edits });
+}
+
+/** Change one saved action from Open actions. The core refuses actions that
+ * were exported to Microsoft 365. */
+export function editOpenReviewedAction(meetingId: string, edit: ReviewedActionEdit) {
+  return invoke<SavedAction>("edit_open_reviewed_action", { meetingId, edit });
+}
+
+/** Save one suggestion from the notes as a reviewed action. */
+export function acceptSuggestedAction(meetingId: string, suggestionId: string) {
+  return invoke<SavedAction>("accept_suggested_meeting_action", { meetingId, suggestionId });
+}
+
+/** Hide one suggestion from the notes for this meeting. */
+export function dismissSuggestedAction(meetingId: string, suggestionId: string) {
+  return invoke<void>("dismiss_suggested_meeting_action", { meetingId, suggestionId });
 }
 
 export function savePreviewedSummaryActions(meetingId: string, markdown: string, edits: SummaryActionEdit[]) {

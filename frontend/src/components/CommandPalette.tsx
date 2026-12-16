@@ -130,7 +130,7 @@ export function CommandPalette() {
                 router.push(meetingActionUrl(row.meetingId, row.action.id, false));
               })}>
               <CalendarCheck aria-hidden="true" /><span className="min-w-0"><span className="block truncate">{row.action.title}</span>
-                <span className="block truncate text-xs text-muted-foreground">{displayMeetingTitle(row.meetingTitle)}</span></span>
+                <span className="block truncate text-xs text-muted-foreground">{row.action.suggested && "Suggested · "}{displayMeetingTitle(row.meetingTitle)}</span></span>
             </CommandItem>)}
           </CommandGroup>}
           {sections.length > 0 && <CommandGroup heading="Settings">

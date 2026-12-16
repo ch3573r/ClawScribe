@@ -58,7 +58,8 @@ Meeting memory conversation leaves the question and sending under your control.
 In **Meetings → Open actions**, filter unfinished reviewed actions by owner
 text, inclusive due dates, or a reviewed recurring series. Due-date filters
 hide actions without a date. **Review action** opens its saved meeting and
-focuses its **Done** control. Choose **Save actions** to commit an edit or
+focuses its **Done** control; for a suggestion it opens the meeting's
+**Actions** dialog. Choose **Save actions** to commit an edit or
 completion. Open the meeting's **Export** menu to review selected tasks for
 Planner or Microsoft To Do. The action source is available when the reviewed
 action was saved with a citation.

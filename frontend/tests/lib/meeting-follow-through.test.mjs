@@ -94,11 +94,16 @@ test('bulk export groups selected open actions by meeting and preserves stable i
   ]);
 });
 
-test('the header count describes open actions and flags unreviewed suggestions', () => {
-  const { meetingActionsLabel } = loadTsModule('src/lib/meeting-follow-through.ts');
+test('the header count names open and suggested actions plainly', () => {
+  const { meetingActionsLabel, meetingActionsText } = loadTsModule('src/lib/meeting-follow-through.ts');
+  assert.equal(meetingActionsText(null), 'Actions');
   assert.equal(meetingActionsLabel(null), 'Actions');
-  assert.equal(meetingActionsLabel({ openCount: 0, hasSuggestions: true }), 'Actions (0), new summary suggestions');
-  assert.equal(meetingActionsLabel({ openCount: 3, hasSuggestions: false }), 'Actions (3)');
+  assert.equal(meetingActionsText({ openCount: 2, hasSuggestions: true, suggestedCount: 3 }), 'Actions (2) · 3 suggested');
+  assert.equal(meetingActionsLabel({ openCount: 2, hasSuggestions: true, suggestedCount: 3 }), 'Actions (2), 3 suggested');
+  assert.equal(meetingActionsText({ openCount: 0, hasSuggestions: true, suggestedCount: 1 }), 'Actions (0) · 1 suggested');
+  // Only completed checklist items left in the notes: nothing to review.
+  assert.equal(meetingActionsText({ openCount: 3, hasSuggestions: true, suggestedCount: 0 }), 'Actions (3)');
+  assert.equal(meetingActionsLabel({ openCount: 3, hasSuggestions: false, suggestedCount: 0 }), 'Actions (3)');
 });
 
 const jsx = (type, props) => ({ type, props });
@@ -125,7 +130,7 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
       calls.push([command, JSON.parse(JSON.stringify(args))]);
       return command === 'list_open_reviewed_actions'
         ? { rows: [{ action, meetingId: 'meeting', meetingTitle: 'Review', createdAt: '2026-11-25' }], series: [], hasMore: false }
-        : [];
+        : { ...action, ...args.edit, owner: args.edit.owner?.to ?? action.owner, dueDate: args.edit.dueDate?.to ?? action.dueDate, done: args.edit.done?.to ?? action.done };
     } },
     '@/components/ui/button': primitives('Button'),
     '@/components/ui/checkbox': primitives('Checkbox'),
@@ -135,6 +140,7 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
     '@/components/ui/page-section': primitives('PageSection'),
     '@/components/ui/dropdown-menu': primitives('DropdownMenu DropdownMenuContent DropdownMenuItem DropdownMenuTrigger'),
     '@/components/ui/select': primitives('Select SelectContent SelectItem SelectTrigger SelectValue'),
+    '@/components/ui/tooltip': primitives('Tooltip TooltipContent TooltipTrigger'),
     '@/components/MeetingDetails/PlannerExportPreview': primitives('PlannerExportPreview'),
     '@/components/MeetingDetails/ToDoExportPreview': primitives('ToDoExportPreview'),
   });
@@ -157,17 +163,17 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
   fields[0].props.onChange({ target: { value: ' Pat ' } });
   render().row.find(node => node.type === 'DateInput').props.onChange('2026-11-28');
   await render().row.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-  assert.deepEqual(calls.at(-1), ['edit_reviewed_meeting_actions', {
-    meetingId: 'meeting', edits: [{ id: 'stable', owner: { from: 'Dana', to: 'Pat' }, dueDate: { from: null, to: '2026-11-28' } }],
+  assert.deepEqual(calls.at(-1), ['edit_open_reviewed_action', {
+    meetingId: 'meeting', edit: { id: 'stable', owner: { from: 'Dana', to: 'Pat' }, dueDate: { from: null, to: '2026-11-28' } },
   }]);
   render();
   await tick();
   render().row.find(node => node.props['aria-label']?.startsWith('Done:')).props.onCheckedChange(true);
   await flush();
-  assert.deepEqual(calls.at(-1)[1].edits, [{ id: 'stable', done: { from: false, to: true } }]);
+  assert.deepEqual(calls.at(-1), ['edit_open_reviewed_action', { meetingId: 'meeting', edit: { id: 'stable', done: { from: false, to: true } } }]);
   assert.equal(undo.label, 'Undo');
   await undo.onClick();
-  assert.deepEqual(calls.at(-1)[1].edits, [{ id: 'stable', done: { from: true, to: false } }]);
+  assert.deepEqual(calls.at(-1)[1].edit, { id: 'stable', done: { from: true, to: false } });
 });
 
 function emailReview(close, { recipients = [{ name: 'Dana', email: 'dana@example.com' }, { name: 'Pat', email: 'pat@example.com' }], initialDraft } = {}) {

@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { formatArchiveDate } from "@/lib/archive-review";
 import { type MeetingCalendarLink, MICROSOFT_CALENDAR_CLEARED } from "@/lib/meetingCalendar";
-import { draftSeriesNotes, meetingActionUrl, SERIES_NOTES_LIMIT, SERIES_REVIEW_CHANGED, type FollowUpDestination, type SeriesOccurrence, type SeriesPreferences } from "@/lib/meeting-follow-through";
+import { draftSeriesNotes, exportedActionNotice, exportedDestinations, meetingActionUrl, SERIES_NOTES_LIMIT, SERIES_REVIEW_CHANGED, type FollowUpDestination, type SeriesOccurrence, type SeriesPreferences } from "@/lib/meeting-follow-through";
 import { MEETING_SERIES_TEMPLATE_CHANGED } from "@/lib/meetingCalendarStore";
 import { LANGUAGE_OPTIONS } from "@/lib/summary-languages";
 import type { TemplateInfo } from "@/hooks/meeting-details/useTemplates";
@@ -37,10 +37,18 @@ function PreparationBrief({ occurrences, close }: { occurrences: SeriesOccurrenc
       </h3>
       {occurrence.approvedNotes && <p className="whitespace-pre-wrap break-words text-sm">{occurrence.approvedNotes}</p>}
       {!!occurrence.actions.length && <ul className="space-y-1">
-        {occurrence.actions.map(action => <li key={action.id} className="flex items-start justify-between gap-2 text-sm">
-          <span className="min-w-0 break-words">{action.title}{action.owner ? ` · ${action.owner}` : ""}{action.dueDate ? ` · Due ${action.dueDate}` : ""}</span>
-          <Button variant="ghost" size="sm" asChild><Link onClick={close} href={meetingActionUrl(occurrence.meetingId, action.id, false)}>Review action</Link></Button>
-        </li>)}
+        {occurrence.actions.map(action => {
+          const exported = exportedDestinations(action);
+          return <li key={action.id} className="flex items-start justify-between gap-2 text-sm">
+            <span className="min-w-0 break-words">
+              {action.title}{action.owner ? ` · ${action.owner}` : ""}{action.dueDate ? ` · Due ${action.dueDate}` : ""}
+              {action.suggested && <span className="block text-xs text-muted-foreground">Suggested</span>}
+              {exported.length > 0 && <span className="block text-xs text-muted-foreground">{exportedActionNotice(exported)}</span>}
+            </span>
+            {/* A suggestion's link opens the meeting's Actions dialog, which offers "Add summary suggestions". */}
+            <Button variant="ghost" size="sm" asChild><Link onClick={close} href={meetingActionUrl(occurrence.meetingId, action.id, false)}>Review action</Link></Button>
+          </li>;
+        })}
       </ul>}
     </article>)}
   </section>;

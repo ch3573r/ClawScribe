@@ -12,7 +12,7 @@ import { ReviewedActions } from './ReviewedActions';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { formatArchiveDate } from '@/lib/archive-review';
-import { meetingActionsLabel, REVIEWED_ACTIONS_CHANGED, type FollowUpDestination, type MeetingActionsOverview } from '@/lib/meeting-follow-through';
+import { meetingActionsLabel, meetingActionsText, REVIEWED_ACTIONS_CHANGED, type FollowUpDestination, type MeetingActionsOverview } from '@/lib/meeting-follow-through';
 import { getMeetingActionsOverview } from '@/services/meetingActionsService';
 import { FollowUpEmail, type FollowUpEmailDraft } from './FollowUpEmail';
 import { SavedSeriesReview } from './SeriesPreparation';
@@ -20,19 +20,21 @@ import { KeepOnThisPcNote, KeepOnThisPcSwitch } from '@/components/KeepOnThisPc'
 import { useMeetingLocalOnly } from '@/hooks/useMeetingLocalOnly';
 import { isKept } from '@/lib/meeting-local-only';
 
-export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFinishEditing, onChange, duration, segmentCount, disabled, getMarkdown, onOpenFolder, attendance, initialActionId, actionRequest, initialSeriesOpen, seriesDestination, emailDraft }: {
+export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFinishEditing, onChange, duration, segmentCount, disabled, getMarkdown, onOpenFolder, attendance, initialActionId, initialActionsOpen, actionRequest, initialSeriesOpen, seriesDestination, emailDraft }: {
   meeting: { id: string; created_at: string; folder_path?: string | null };
   title: string; isEditing: boolean; onStartEditing: () => void; onFinishEditing: () => void;
   onChange: (title: string) => void; duration?: number; segmentCount: number; disabled: boolean;
   getMarkdown: () => Promise<string>; onOpenFolder: () => Promise<void>;
   attendance?: ReactNode;
   initialActionId?: string | null;
+  /** Opens the Actions dialog without a saved action to focus, as a suggestion's link does. */
+  initialActionsOpen?: boolean;
   actionRequest?: string | null;
   initialSeriesOpen?: boolean;
   seriesDestination?: FollowUpDestination | null;
   emailDraft?: FollowUpEmailDraft | null;
 }) {
-  const [actionsOpen, setActionsOpen] = useState(!!initialActionId);
+  const [actionsOpen, setActionsOpen] = useState(!!initialActionId || !!initialActionsOpen);
   const [targetActionId, setTargetActionId] = useState(initialActionId);
   const [seriesOpen, setSeriesOpen] = useState(!!initialSeriesOpen);
   const [emailOpen, setEmailOpen] = useState(false);
@@ -68,8 +70,8 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
   }, [meeting.id, getMarkdown, disabled]);
   useEffect(() => {
     setTargetActionId(initialActionId);
-    if (initialActionId) setActionsOpen(true);
-  }, [initialActionId, actionRequest]);
+    if (initialActionId || initialActionsOpen) setActionsOpen(true);
+  }, [initialActionId, initialActionsOpen, actionRequest]);
   useEffect(() => {
     if (initialSeriesOpen) setSeriesOpen(true);
   }, [initialSeriesOpen]);
@@ -90,10 +92,9 @@ export function MeetingHeader({ meeting, title, isEditing, onStartEditing, onFin
       <KeepOnThisPcNote control={localOnly} id="meeting-keep-on-this-pc" />
     </div>
     {attendance}
-    <Button ref={actionsRef} variant="outline" className="shrink-0" aria-haspopup="dialog"
+    <Button ref={actionsRef} variant="outline" className="shrink-0 tabular-nums" aria-haspopup="dialog"
       aria-label={meetingActionsLabel(overview)} onClick={() => setActionsOpen(true)}>
-      <ListTodo aria-hidden />{overview ? `Actions (${overview.openCount})` : 'Actions'}
-      {overview?.hasSuggestions && <span aria-hidden className="h-2 w-2 rounded-full bg-primary" />}
+      <ListTodo aria-hidden />{meetingActionsText(overview)}
     </Button>
     <MeetingExportButtons key={meeting.id} meetingId={meeting.id} meetingTitle={title} meetingCreatedAt={meeting.created_at} disabled={disabled} getMarkdown={getMarkdown}
       onReviewActions={() => setActionsOpen(true)} onReviewEmail={() => setEmailOpen(true)} seriesDestination={seriesDestination}

@@ -41,7 +41,7 @@ import { useRouter } from 'next/navigation';
 import { ChevronLeft } from 'lucide-react';
 import { isActiveSummary, type SummaryJobSnapshot } from '@/lib/summary-job-status';
 import type { SubscribeToSummary } from '@/lib/summary-updates';
-import { meetingActionUrl, SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
+import { isSuggestedActionId, meetingActionUrl, SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
 import { getMeetingCalendar, MEETING_SERIES_TEMPLATE_CHANGED } from '@/lib/meetingCalendarStore';
 import { MICROSOFT_CALENDAR_CLEARED } from '@/lib/meetingCalendar';
 
@@ -468,7 +468,8 @@ export default function PageContent({
       <EvidenceRoute token={evidenceToken} meetingId={meeting.id} audioReady={isAudioReady} audioStatus={audioStatus} audioError={audioPlayer.error} onReveal={revealEvidence} onPlay={playEvidence} />
       {savedSourceToken && <SavedSearchRoute key={savedSourceToken} token={savedSourceToken} meetingId={meeting.id} onBookmark={setFocusedBookmark} onPlay={isAudioReady ? playPassage : undefined} />}
       <MeetingHeader meeting={meeting} title={meetingData.meetingTitle} isEditing={meetingData.isEditingTitle}
-        initialActionId={archiveAction === 'actions' ? actionId : null}
+        initialActionId={archiveAction === 'actions' && !isSuggestedActionId(actionId) ? actionId : null}
+        initialActionsOpen={archiveAction === 'actions'}
         actionRequest={archiveAction === 'actions' ? actionRequest : null}
         initialSeriesOpen={archiveAction === 'series'}
         seriesDestination={series?.destination}

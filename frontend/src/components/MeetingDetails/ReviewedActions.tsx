@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ResolvedSummarySource } from "./SummarySources";
 import type { MeetingExportHistory } from "@/services/microsoftExportService";
+import { exportedActionNotice } from "@/lib/meeting-follow-through";
 
 interface ReviewedAction {
   id: string;
@@ -201,7 +202,7 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
                   <Input id={`action-title-${action.id}`} aria-label="Task" required={keep} readOnly={locked} aria-describedby={locked ? `action-exported-${action.id}` : undefined} maxLength={255} value={action.title}
                     className={`h-8 ${keep ? "" : "text-muted-foreground line-through"} ${locked ? "bg-muted/40" : ""}`}
                     onChange={event => update(action.id, { title: event.target.value })} />
-                  {locked && <p id={`action-exported-${action.id}`} className="mt-0.5 truncate text-xs text-muted-foreground">Now in {exported.join(" and ")}. Change or complete it there.</p>}
+                  {locked && <p id={`action-exported-${action.id}`} className="mt-0.5 truncate text-xs text-muted-foreground">{exportedActionNotice(exported)}</p>}
                 </div>
                 <Input id={`action-owner-${action.id}`} aria-label="Owner" placeholder={locked ? "" : "Owner"} readOnly={locked} maxLength={160} className={locked ? "h-8 bg-muted/40" : "h-8"} value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
                 <div className="min-w-0">

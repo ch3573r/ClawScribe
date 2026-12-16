@@ -93,6 +93,7 @@ test('open actions show the due text where the due date would be', async t => {
       .map(entry => entry.split(' ')).map(([file, name]) => [`@/components/ui/${file}`, names(name)])),
     '@/components/ui/dropdown-menu': names('DropdownMenu DropdownMenuContent DropdownMenuItem DropdownMenuTrigger'),
     '@/components/ui/select': names('Select SelectContent SelectItem SelectTrigger SelectValue'),
+    '@/components/ui/tooltip': names('Tooltip TooltipContent TooltipTrigger'),
     '@/components/MeetingDetails/PlannerExportPreview': names('PlannerExportPreview'),
     '@/components/MeetingDetails/ToDoExportPreview': names('ToDoExportPreview'),
   });
