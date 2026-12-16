@@ -73,8 +73,10 @@ const MainContent: React.FC<MainContentProps> = ({ children, recoveryLibrary }) 
   const { sidebarOffset, isSidebarResizing } = useSidebar();
   return (
     <main
+      id="main-content"
+      tabIndex={-1}
       style={{ marginLeft: sidebarOffset }}
-      className={`flex flex-col h-[calc(100vh-var(--titlebar-height))] min-h-0 flex-1 overflow-hidden ${isSidebarResizing ? '' : 'transition-all duration-300'}`}
+      className={`flex flex-col focus:outline-none h-[calc(100vh-var(--titlebar-height))] min-h-0 flex-1 overflow-hidden ${isSidebarResizing ? '' : 'transition-all duration-300'}`}
     >
       <RecordingHealthBanner />
       <SavingRecordingBanner />

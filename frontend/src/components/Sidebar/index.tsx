@@ -22,7 +22,8 @@ import { useRouter, usePathname } from "next/navigation";
 import { useSidebar } from "./SidebarProvider";
 import { ConfirmationModal } from "../ConfirmationModel/confirmation-modal";
 import { meetingDraft } from "@/lib/meetingDrafts";
-import { groupMeetings, shortMeetingDate } from "@/lib/sidebarMeetings";
+import { groupMeetings, shortMeetingDate, sidebarRowKey } from "@/lib/sidebarMeetings";
+import { displayMeetingTitle } from "@/lib/meeting-title";
 import { Meta, StatusText } from "@/components/ui/settings-layout";
 import { NextUpCard } from "./NextUpCard";
 import { SidebarImportStatus } from "./SidebarImportStatus";
@@ -69,6 +70,20 @@ declare global {
   interface Window {
     openSettings?: () => void;
   }
+}
+
+const ROW_KEYS_HINT_ID = "sidebar-row-keys";
+
+/** Arrow keys move within a meeting row; F2 renames and Delete moves to Trash. */
+function handleRowKeyDown(event: React.KeyboardEvent<HTMLElement>, rename: () => void, trash: () => void) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const targets = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[data-row-action]"));
+  const result = sidebarRowKey(event.key, targets.indexOf(event.target as HTMLElement), targets.length);
+  if (!result) return;
+  event.preventDefault();
+  if ("focus" in result) targets[result.focus]?.focus();
+  else if (result.action === "rename") rename();
+  else trash();
 }
 
 interface SidebarItem {
@@ -445,10 +460,18 @@ const Sidebar: React.FC = () => {
       setCurrentMeeting({ id: item.id, title: item.title });
       router.push(`/meeting-details?id=${encodeURIComponent(item.id)}`);
     };
+    const shownTitle = displayMeetingTitle(item.title);
+    const titleHighlights = shownTitle === item.title && titleMatches.get(item.id)?.title === item.title
+      ? titleMatches.get(item.id)?.highlights : undefined;
+    const askToTrash = () => {
+      setDeleteFiles(true);
+      setDeleteTarget({ id: item.id, title: item.title });
+    };
 
     return (
       <div key={item.id}>
         <div
+          onKeyDown={isMeetingItem ? (event) => handleRowKeyDown(event, () => handleEditStart(item.id, item.title), askToTrash) : undefined}
           className={`group relative flex h-9 items-center rounded-md border transition ${
             isActive
               ? "border-primary/25 bg-primary/10 text-sidebar-foreground"
@@ -461,32 +484,36 @@ const Sidebar: React.FC = () => {
             type="button"
             onClick={open}
             aria-current={isActive ? "page" : undefined}
+            aria-describedby={isMeetingItem ? ROW_KEYS_HINT_ID : undefined}
+            data-row-action
             className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <File className={`h-4 w-4 shrink-0 ${isActive ? "text-primary" : "text-muted-foreground"}`} aria-hidden="true" />
-            <span className="min-w-0 flex-1 truncate text-sm text-sidebar-foreground" title={item.title}><SearchSnippet text={item.title} highlights={titleMatches.get(item.id)?.title === item.title ? titleMatches.get(item.id)?.highlights : undefined} /></span>
+            <span className="min-w-0 flex-1 truncate text-sm text-sidebar-foreground" title={shownTitle}><SearchSnippet text={shownTitle} highlights={titleHighlights} /></span>
             <Meta className={`shrink-0 ${isMeetingItem ? "group-focus-within:invisible group-hover:invisible" : ""}`}>
               {shortMeetingDate(item.created_at)}
             </Meta>
           </button>
           {isMeetingItem && (
             <div className="absolute right-1 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded-md bg-sidebar-hover group-focus-within:flex group-hover:flex">
+              {/* One tab stop per row: these are reached with the arrow keys. */}
               <Button
                 variant="ghost"
+                tabIndex={-1}
+                data-row-action
                 onClick={() => handleEditStart(item.id, item.title)}
                 className="whitespace-normal h-auto gap-0 [&_svg]:size-3.5 rounded-md p-1.5 text-muted-foreground hover:bg-sidebar-hover hover:text-sidebar-foreground"
-                aria-label={`Edit title of ${item.title}`}
+                aria-label={`Edit title of ${shownTitle}`}
               >
                 <Pencil className="h-3.5 w-3.5" />
               </Button>
               <Button
                 variant="ghost"
-                onClick={() => {
-                  setDeleteFiles(true);
-                  setDeleteTarget({ id: item.id, title: item.title });
-                }}
+                tabIndex={-1}
+                data-row-action
+                onClick={askToTrash}
                 className="whitespace-normal h-auto gap-0 [&_svg]:size-3.5 rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                aria-label={`Move ${item.title} to Trash`}
+                aria-label={`Move ${shownTitle} to Trash`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -555,7 +582,7 @@ const Sidebar: React.FC = () => {
     .slice(0, searchQuery || showAllMeetings ? undefined : 8);
   const meetingGroups = groupMeetings(visibleMeetings);
   const idleRecordingButtonClass =
-    "border border-primary/40 bg-gradient-to-br from-primary to-primary/70 text-primary-foreground shadow-[0_0_28px_hsl(var(--primary)/0.28)] hover:border-primary/50 hover:shadow-[0_0_36px_hsl(var(--primary)/0.42)]";
+    "border border-primary/40 bg-accent-gradient text-primary-foreground shadow-[0_0_28px_hsl(var(--primary)/0.28)] hover:border-primary/50 hover:[filter:var(--primary-hover-filter)] hover:shadow-[0_0_36px_hsl(var(--primary)/0.42)]";
 
   return (
     <div className="fixed left-0 top-[var(--titlebar-height)] z-40 h-[calc(100vh-var(--titlebar-height))]">
@@ -698,6 +725,7 @@ const Sidebar: React.FC = () => {
               }}>Ask about these results</Button>}
 
               <div className="flex-1 space-y-3 overflow-y-auto pr-1 custom-scrollbar">
+                <VisuallyHidden id={ROW_KEYS_HINT_ID}>Right arrow reaches rename and Move to Trash. F2 renames.</VisuallyHidden>
                 {meetingGroups.map((group) => (
                   <section key={group.label} aria-label={group.label}>
                     <div className="mb-1 px-1 text-xs text-muted-foreground">{group.label}</div>
@@ -837,11 +865,7 @@ const Sidebar: React.FC = () => {
             >
               Cancel
             </Button>
-            <Button
-              variant="ghost"
-              onClick={handleEditConfirm}
-              className="whitespace-normal h-auto gap-0 hover:text-primary-foreground px-4 py-2 text-sm font-medium text-primary-foreground bg-primary hover:bg-primary/90 rounded-md transition-colors"
-            >
+            <Button onClick={handleEditConfirm}>
               Save
             </Button>
           </DialogFooter>

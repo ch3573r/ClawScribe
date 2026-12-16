@@ -21,6 +21,7 @@ import { Languages, ChevronDown, ChevronUp, Loader2, Search, Sparkles, X } from 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
+import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Copy } from 'lucide-react';
 import { FollowUpEmail } from './FollowUpEmail';
 import { SavedLiveAnswers } from './SavedLiveAnswers';
@@ -146,10 +147,13 @@ export function SummaryPanel({
 }: SummaryPanelProps) {
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [compactToolbar, setCompactToolbar] = useState(true);
+  // Narrow panes keep one row: Copy moves into the overflow menu and
+  // Regenerate shows its icon only.
+  const [tightToolbar, setTightToolbar] = useState(false);
   useEffect(() => {
     const node = toolbarRef.current;
     if (!node) return;
-    const measure = () => setCompactToolbar(node.clientWidth < 700);
+    const measure = () => { setCompactToolbar(node.clientWidth < 700); setTightToolbar(node.clientWidth < 460); };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
@@ -464,8 +468,8 @@ export function SummaryPanel({
               {saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? 'Saved' : saveState === 'error' ? 'Save failed — edits retained' : 'Unsaved changes'}
             </span>}
           </div>
-          {aiSummary && <Button variant="ghost" size="sm" aria-label="Copy summary" title="Copy summary" onClick={() => void onCopySummary()}><Copy aria-hidden="true" />{!compactToolbar && 'Copy summary'}</Button>}
-          <SummaryGeneratorButtonGroup compact={compactToolbar} modelConfig={modelConfig} setModelConfig={setModelConfig} onSaveModelConfig={onSaveModelConfig}
+          {aiSummary && !tightToolbar && <Button variant="ghost" size="sm" aria-label="Copy summary" title="Copy summary" onClick={() => void onCopySummary()}><Copy aria-hidden="true" />{!compactToolbar && 'Copy summary'}</Button>}
+          <SummaryGeneratorButtonGroup compact={compactToolbar} tight={tightToolbar} modelConfig={modelConfig} setModelConfig={setModelConfig} onSaveModelConfig={onSaveModelConfig}
             onActionsCloseAutoFocus={event => {
               if (retainFindFocusRef.current) {
                 event.preventDefault();
@@ -479,6 +483,7 @@ export function SummaryPanel({
             showRegenerate={hasSummary && !details.transcriptChanged && transcripts.length > 0}
             isCheckingModels={checkingModels} generationDisabled={generationDisabled}
             onOpenModelSettings={onOpenModelSettings} languageSlot={languageSlot}
+            menuItems={aiSummary && tightToolbar ? <DropdownMenuItem onSelect={() => void onCopySummary()}><Copy className="mr-2 h-4 w-4" aria-hidden="true" />Copy summary</DropdownMenuItem> : undefined}
             actionsSlot={<SummaryUpdaterButtonGroup isSaving={isSaving} isDirty={saveState !== 'saved' || isTitleDirty} onSave={onSaveAll}
               onFind={() => { retainFindFocusRef.current = true; openSummaryFind(); }} hasSummary={hasSummary} disabled={isSummaryLoading} onReplace={() => setReplaceOpen(true)}
               onRestore={hasPreviousSummary ? () => void onRestorePrevious() : undefined} />} />

@@ -78,11 +78,7 @@ export function PermissionWarning({
               </Button>
             )}
             {isMacOS && !hasSystemAudio && (
-              <Button
-                variant="ghost"
-                onClick={openScreenRecordingSettings}
-                className="h-auto whitespace-normal inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-primary-foreground bg-primary hover:bg-primary rounded-md transition-colors hover:text-primary-foreground"
-              >
+              <Button onClick={openScreenRecordingSettings} className="h-auto whitespace-normal">
                 <Speaker className="h-4 w-4" />
                 Open screen recording settings
               </Button>

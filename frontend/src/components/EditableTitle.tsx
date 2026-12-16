@@ -5,6 +5,7 @@ import { ActionIcon } from './MeetingDetails/ActionIcon';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Textarea } from '@/components/ui/textarea';
+import { displayMeetingTitle } from "@/lib/meeting-title";
 
 interface EditableTitleProps {
   meetingTitle?: boolean;
@@ -55,10 +56,10 @@ export const EditableTitle: React.FC<EditableTitleProps> = ({
   ) : (
     <h1 className="min-w-0 text-xl font-semibold leading-7">
       <Tooltip open={truncated ? undefined : false}><TooltipTrigger asChild>
-        <Button variant="ghost" disabled={disabled} onClick={onStartEditing} aria-label={`Edit meeting title: ${title}`} className="block h-auto w-full min-w-0 justify-start p-0 text-left text-xl font-semibold hover:bg-muted">
-          <span ref={labelRef} className="block truncate">{title}</span>
+        <Button variant="ghost" disabled={disabled} onClick={onStartEditing} aria-label={`Edit meeting title: ${displayMeetingTitle(title)}`} className="block h-auto w-full min-w-0 justify-start p-0 text-left text-xl font-semibold hover:bg-muted">
+          <span ref={labelRef} className="block truncate">{displayMeetingTitle(title)}</span>
         </Button>
-      </TooltipTrigger>{truncated && <TooltipContent className="max-w-xl">{title}</TooltipContent>}</Tooltip>
+      </TooltipTrigger>{truncated && <TooltipContent className="max-w-xl">{displayMeetingTitle(title)}</TooltipContent>}</Tooltip>
     </h1>
   );
 

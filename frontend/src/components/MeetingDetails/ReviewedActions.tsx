@@ -4,10 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { DateInput } from "@/components/ui/date-input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ResolvedSummarySource } from "./SummarySources";
 import type { MeetingExportHistory } from "@/services/microsoftExportService";
 
@@ -49,6 +51,9 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [source, setSource] = useState<{ actionId: string; passage: ResolvedSummarySource } | null>(null);
+  // Rows the user unticked are left out when saving, like Remove.
+  const [excluded, setExcluded] = useState<Set<string>>(() => new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const pending = useRef(false);
 
   useEffect(() => {
@@ -60,6 +65,8 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
     setError("");
     setNotice("");
     setSource(null);
+    setExcluded(new Set());
+    setExpanded(new Set());
     setHistory([]);
     setHistoryError(false);
     void invoke<MeetingExportHistory[]>("get_meeting_export_history", { meetingId }).then(items => {
@@ -111,11 +118,22 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
     setActions(previous => [...previous, { id: globalThis.crypto.randomUUID(), title: "", owner: null, dueDate: null, done: false, sourceKey: null, legacyAction: null }]);
   }
 
+  function toggle(set: Set<string>, id: string, on: boolean) {
+    const next = new Set(set);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  }
+
   function removeAction(action: ReviewedAction) {
     const { id, legacyAction } = action;
     if (legacyAction) setDismissed(previous => [...previous, { id, legacyAction }]);
     setActions(rows => rows.filter(row => row.id !== id));
+    setExcluded(set => toggle(set, id, false));
   }
+
+  const kept = actions.filter(action => !excluded.has(action.id));
+  const keptDismissed = [...dismissed, ...actions.flatMap(action =>
+    excluded.has(action.id) && action.legacyAction ? [{ id: action.id, legacyAction: action.legacyAction }] : [])];
 
   function inspectSource(action: ReviewedAction) {
     void run(async () => {
@@ -125,8 +143,11 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
     });
   }
 
+  const exportedTo = (action: ReviewedAction) =>
+    [...new Set(history.filter(item => item.actionId === action.id && item.status === "succeeded").map(item => item.destination))];
+
   return <Dialog open={open} onOpenChange={value => { if (!pending.current) onOpenChange(value); }}>
-    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl" onCloseAutoFocus={event => {
+    <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-4xl" onCloseAutoFocus={event => {
       if (onReturnFocus) {
         event.preventDefault();
         onReturnFocus();
@@ -140,62 +161,77 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
       {!loaded && (error
         ? <Button type="button" variant="outline" onClick={() => setReload(value => value + 1)}>Retry loading</Button>
         : <p role="status" className="text-sm text-muted-foreground">Loading meeting actions…</p>)}
-      {loaded && <form className="space-y-4" onSubmit={event => {
+      {loaded && <form className="flex min-h-0 flex-1 flex-col gap-3" onSubmit={event => {
         event.preventDefault();
         void run(async () => {
-          await invoke("save_reviewed_meeting_actions", { meetingId, actions, dismissed, expectedRevision: revision });
+          await invoke("save_reviewed_meeting_actions", { meetingId, actions: kept, dismissed: keptDismissed, expectedRevision: revision });
           onOpenChange(false);
         });
       }}>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" disabled={busy || actions.length >= 250} onClick={addAction}>Add action</Button>
           <Button type="button" variant="outline" disabled={busy || actions.length >= 250} onClick={importSuggestions}>Add summary suggestions</Button>
+          {actions.length > 1 && <div className="ml-auto flex items-center gap-1">
+            <Button type="button" variant="ghost" size="sm" disabled={busy || excluded.size === 0} onClick={() => setExcluded(new Set())}>Select all</Button>
+            <Button type="button" variant="ghost" size="sm" disabled={busy || excluded.size === actions.length} onClick={() => setExcluded(new Set(actions.map(action => action.id)))}>Select none</Button>
+          </div>}
         </div>
         {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
         {historyError && <p role="status" className="text-sm text-muted-foreground">Export history is unavailable. You can still edit your actions.</p>}
         {targetActionId && !actions.some(action => action.id === targetActionId) && <p role="status" className="text-sm text-muted-foreground">The selected action is no longer saved.</p>}
         {!actions.length && <p className="text-sm text-muted-foreground">No actions saved for this meeting.</p>}
-        {actions.map(action => <fieldset key={action.id} disabled={busy} className="space-y-2 rounded-md border border-border p-3">
-          <Label htmlFor={`action-title-${action.id}`}>Task</Label>
-          {[...new Set(history.filter(item => item.actionId === action.id && item.status === "succeeded").map(item => item.destination))]
-            .map(destination => <p key={destination} className="text-xs text-muted-foreground">Exported to {destination}</p>)}
-          <Input id={`action-title-${action.id}`} required maxLength={255} value={action.title} onChange={event => update(action.id, { title: event.target.value })} />
-          <div className="space-y-1">
-            <Label htmlFor={`action-details-${action.id}`}>Details</Label>
-            <Textarea id={`action-details-${action.id}`} rows={2} maxLength={4000} value={action.details ?? ""}
-              onChange={event => update(action.id, { details: event.target.value || null })}
-              onKeyDown={event => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-                event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
-              }} />
+        {actions.length > 0 && <div className="min-h-0 flex-1 overflow-y-auto rounded-md border border-border">
+          <div aria-hidden="true" className="sticky top-0 z-10 grid grid-cols-[1.5rem_minmax(0,1fr)_9rem_10rem_2.5rem_2rem] items-center gap-2 border-b border-border bg-background px-2 py-1.5 text-xs text-muted-foreground">
+            <span>Keep</span><span>Task</span><span>Owner</span><span>Due</span><span>Done</span><span />
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <Label htmlFor={`action-owner-${action.id}`}>Owner</Label>
-              <Input id={`action-owner-${action.id}`} maxLength={160} value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor={`action-date-${action.id}`}>Due date</Label>
-              <Input id={`action-date-${action.id}`} type="date" value={action.dueDate ?? ""} onChange={event => update(action.id, { dueDate: event.target.value || null })} />
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Checkbox id={`action-done-${action.id}`} checked={action.done} onCheckedChange={checked => update(action.id, { done: checked === true })} />
-            <Label htmlFor={`action-done-${action.id}`}>Done</Label>
-            {action.sourceKey && <Button type="button" size="sm" variant="ghost" onClick={() => inspectSource(action)}>View source</Button>}
-            <Button type="button" size="sm" variant="ghost" className="ml-auto" aria-label={action.title ? `Remove ${action.title}` : "Remove blank action"} onClick={() => removeAction(action)}>Remove</Button>
-          </div>
-          {source?.actionId === action.id && <div className="space-y-2">
-            {source.passage.stale && <p role="status" className="text-sm text-muted-foreground">{action.source && !action.legacyAction
-              ? "This passage has changed since the task was marked."
-              : "This passage has changed since the action was suggested."}</p>}
-            <blockquote className="whitespace-pre-wrap break-words border-l-2 border-primary pl-3 text-sm">{source.passage.text}</blockquote>
-          </div>}
-        </fieldset>)}
-        <DialogFooter>
+          <ul>{actions.map(action => {
+            const keep = !excluded.has(action.id);
+            const open = expanded.has(action.id);
+            const name = action.title || "blank action";
+            const exported = exportedTo(action);
+            return <li key={action.id} className={`border-b border-border last:border-b-0 ${keep ? "" : "bg-muted/40"}`}>
+              <fieldset disabled={busy} className="grid grid-cols-[1.5rem_minmax(0,1fr)_9rem_10rem_2.5rem_2rem] items-center gap-2 px-2 py-1.5">
+                <Checkbox aria-label={`Keep ${name}`} checked={keep} onCheckedChange={checked => setExcluded(set => toggle(set, action.id, checked !== true))} />
+                <div className="min-w-0">
+                  <Input id={`action-title-${action.id}`} aria-label="Task" required={keep} maxLength={255} value={action.title} className={keep ? "h-8" : "h-8 text-muted-foreground line-through"}
+                    onChange={event => update(action.id, { title: event.target.value })} />
+                  {exported.map(destination => <p key={destination} className="mt-0.5 truncate text-xs text-muted-foreground">Exported to {destination}</p>)}
+                </div>
+                <Input id={`action-owner-${action.id}`} aria-label="Owner" placeholder="Owner" maxLength={160} className="h-8" value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
+                <DateInput id={`action-date-${action.id}`} aria-label="Due date" className="h-8" value={action.dueDate} onChange={dueDate => update(action.id, { dueDate })} />
+                <Checkbox id={`action-done-${action.id}`} aria-label={`Done: ${name}`} className="justify-self-center" checked={action.done} onCheckedChange={checked => update(action.id, { done: checked === true })} />
+                <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-expanded={open} aria-controls={`action-more-${action.id}`}
+                  aria-label={open ? `Hide details for ${name}` : `Show details for ${name}`} onClick={() => setExpanded(set => toggle(set, action.id, !open))}>
+                  {open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+                </Button>
+              </fieldset>
+              {open && <fieldset id={`action-more-${action.id}`} disabled={busy} className="space-y-2 px-2 pb-3 pl-10">
+                <Label htmlFor={`action-details-${action.id}`}>Details</Label>
+                <Textarea id={`action-details-${action.id}`} rows={2} maxLength={4000} value={action.details ?? ""}
+                  onChange={event => update(action.id, { details: event.target.value || null })}
+                  onKeyDown={event => {
+                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }} />
+                <div className="flex flex-wrap items-center gap-2">
+                  {action.sourceKey && <Button type="button" size="sm" variant="ghost" onClick={() => inspectSource(action)}>View source</Button>}
+                  <Button type="button" size="sm" variant="ghost" className="ml-auto" aria-label={action.title ? `Remove ${action.title}` : "Remove blank action"} onClick={() => removeAction(action)}>Remove</Button>
+                </div>
+                {source?.actionId === action.id && <div className="space-y-2">
+                  {source.passage.stale && <p role="status" className="text-sm text-muted-foreground">{action.source && !action.legacyAction
+                    ? "This passage has changed since the task was marked."
+                    : "This passage has changed since the action was suggested."}</p>}
+                  <blockquote className="whitespace-pre-wrap break-words border-l-2 border-primary pl-3 text-sm">{source.passage.text}</blockquote>
+                </div>}
+              </fieldset>}
+            </li>;
+          })}</ul>
+        </div>}
+        <DialogFooter className="items-center gap-2">
+          {actions.length > 0 && <p className="mr-auto text-xs text-muted-foreground" role="status">{kept.length} of {actions.length} selected</p>}
           <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button type="submit" disabled={busy || actions.some(action => !action.title.trim())}>Save actions</Button>
+          <Button type="submit" disabled={busy || kept.some(action => !action.title.trim())}>Save actions</Button>
         </DialogFooter>
       </form>}
     </DialogContent>

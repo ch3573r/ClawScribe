@@ -251,7 +251,7 @@ export function SpeakerDiarizationDialog({
             </>
           )}
           {result && !isProcessing && !error && (
-            <Button onClick={() => onOpenChange(false)} className="bg-primary hover:bg-primary/90">
+            <Button onClick={() => onOpenChange(false)}>
               Close
             </Button>
           )}

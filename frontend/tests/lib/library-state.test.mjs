@@ -21,6 +21,7 @@ test('bookmark changes reload once through the event and preserve the list while
     '@/components/ui/dialog': { Dialog: 'dialog', DialogContent: 'dialog-content', DialogHeader: 'dialog-header', DialogTitle: 'dialog-title', DialogDescription: 'dialog-description' },
     '@/components/ui/input': { Input: 'input' },
     '@/components/ui/switch': { Switch: 'switch' },
+    '@/components/ui/dropdown-menu': { DropdownMenu: 'menu', DropdownMenuTrigger: 'menu-trigger', DropdownMenuContent: 'menu-content', DropdownMenuItem: 'menu-item' }, 
     '@/components/ui/accordion': { Accordion: 'accordion', AccordionContent: 'accordion-content', AccordionItem: 'accordion-item', AccordionTrigger: 'accordion-trigger' }, sonner: { toast: { error() {} } },
     '@tauri-apps/api/core': { invoke: async command => {
       if (command === 'list_meeting_bookmarks') { const read = deferred(); reads.push(read); return read.promise; }
@@ -32,6 +33,8 @@ test('bookmark changes reload once through the event and preserve the list while
   });
   const render = () => hooks.render(() => MeetingBookmarks({ meetingId: 'meeting' }));
   const button = name => flatten(render()).find(node => node.type === 'button' && text(node) === name);
+  // Rename and Remove live in each bookmark's row menu.
+  const menuItem = name => flatten(render()).find(node => node.type === 'menu-item' && text(node) === name);
   // The add dialog is a form, so Enter and the button both submit it.
   const submit = () => flatten(render()).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   render(); await flush();
@@ -41,11 +44,11 @@ test('bookmark changes reload once through the event and preserve the list while
   assert.equal(reads.length, 2); assert.match(text(render()), /Bookmarks \(1\)/);
   assert.equal(registrations, 1);
   reads[1].resolve([{ id: 'mark', seconds: 10, label: 'Decision' }, { id: 'new', seconds: 20, label: 'Follow-up' }]); await flush();
-  button('Rename').props.onClick();
+  menuItem('Rename').props.onSelect();
   await button('Save').props.onClick(); await flush();
   assert.equal(reads.length, 3); assert.match(text(render()), /Bookmarks \(2\)/);
   reads[2].resolve([{ id: 'mark', seconds: 10, label: 'Updated' }]); await flush();
-  await button('Remove').props.onClick(); await flush();
+  menuItem('Remove').props.onSelect(); await flush();
   assert.equal(reads.length, 4); assert.match(text(render()), /Bookmarks \(1\)/);
   reads[3].resolve([]); await flush();
   assert.doesNotMatch(text(render()), /Bookmarks \(0\)/);
@@ -116,6 +119,7 @@ test('bookmarks load, retry, and refresh after writes when event registration fa
     '@/components/ui/dialog': { Dialog: 'dialog', DialogContent: 'dialog-content', DialogHeader: 'dialog-header', DialogTitle: 'dialog-title', DialogDescription: 'dialog-description' },
     '@/components/ui/input': { Input: 'input' },
     '@/components/ui/switch': { Switch: 'switch' },
+    '@/components/ui/dropdown-menu': { DropdownMenu: 'menu', DropdownMenuTrigger: 'menu-trigger', DropdownMenuContent: 'menu-content', DropdownMenuItem: 'menu-item' }, 
     '@/components/ui/accordion': { Accordion: 'accordion', AccordionContent: 'accordion-content', AccordionItem: 'accordion-item', AccordionTrigger: 'accordion-trigger' }, sonner: { toast: { error() {} } },
     '@tauri-apps/api/core': { invoke: async command => {
       if (command === 'list_meeting_bookmarks') {
@@ -160,6 +164,7 @@ test('a subscription failure after navigation does not load the previous meeting
     '@/components/ui/dialog': { Dialog: 'dialog', DialogContent: 'dialog-content', DialogHeader: 'dialog-header', DialogTitle: 'dialog-title', DialogDescription: 'dialog-description' },
     '@/components/ui/input': { Input: 'input' },
     '@/components/ui/switch': { Switch: 'switch' },
+    '@/components/ui/dropdown-menu': { DropdownMenu: 'menu', DropdownMenuTrigger: 'menu-trigger', DropdownMenuContent: 'menu-content', DropdownMenuItem: 'menu-item' }, 
     '@/components/ui/accordion': { Accordion: 'accordion', AccordionContent: 'accordion-content', AccordionItem: 'accordion-item', AccordionTrigger: 'accordion-trigger' }, sonner: { toast: { error() {} } },
     '@tauri-apps/api/core': { invoke: async command => {
       if (command === 'get_meeting_summary_bookmarks') return false;

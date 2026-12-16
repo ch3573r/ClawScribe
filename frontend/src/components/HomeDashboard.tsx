@@ -32,6 +32,7 @@ import {
 } from "@/lib/audioDevicePreferences";
 import { LIVE_MODEL_FAILURE_MESSAGE, transcriptionSettingsPath } from "@/lib/start-error";
 import { useCloudTranscription } from "@/hooks/useCloudTranscription";
+import { displayMeetingTitle } from "@/lib/meeting-title";
 
 interface HomeDashboardProps {
   isRecording: boolean;
@@ -359,7 +360,7 @@ export function HomeDashboard({
                     </span>
                     <span className="min-w-0">
                       <span className="block truncate text-sm font-medium text-foreground">
-                        {meeting.title}
+                        {displayMeetingTitle(meeting.title)}
                       </span>
                       <span className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                         <Clock3 className="!h-3.5 !w-3.5" />

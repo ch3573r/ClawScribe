@@ -17,6 +17,7 @@ import { archiveRecordingFacts, archiveReview, formatArchiveDate, visibleSelecti
 import { MEETING_SERIES_TEMPLATE_CHANGED } from "@/lib/meetingCalendarStore";
 import { ArchiveAudioRemoval, type ArchiveMeeting } from "./ArchiveAudioRemoval";
 import type { BulkAction } from "./ArchiveBulkActions";
+import { displayMeetingTitle } from "@/lib/meeting-title";
 
 const selectionLimit = 100;
 function meetingHref(id: string, action: ArchiveAction = "review") {
@@ -166,9 +167,9 @@ export function ArchiveMeetingRows({
       <div className="min-w-0 flex-1">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Link href={href} onClick={open} className={`block w-fit max-w-full ${hrefClass}`}>{renderTitle?.(meeting) ?? meeting.title}</Link>
+            <Link href={href} onClick={open} className={`block w-fit max-w-full ${hrefClass}`}>{renderTitle?.(meeting) ?? displayMeetingTitle(meeting.title)}</Link>
           </TooltipTrigger>
-          <TooltipContent className="max-w-sm break-words">{meeting.title}</TooltipContent>
+          <TooltipContent className="max-w-sm break-words">{displayMeetingTitle(meeting.title)}</TooltipContent>
         </Tooltip>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span>{formatArchiveDate(meeting.created_at)}</span>

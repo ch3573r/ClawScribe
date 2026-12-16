@@ -113,13 +113,17 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, [setSidebarWidth]);
+  const pathname = usePathname();
+  // The meeting page needs the width for transcript and notes side by side, so
+  // the sidebar folds away there below 1200 px. The toggle still opens it.
+  const onMeetingPage = pathname === '/meeting-details';
   useEffect(() => {
-    const compact = window.matchMedia('(max-width: 899px)');
+    const compact = window.matchMedia(onMeetingPage ? '(max-width: 1199px)' : '(max-width: 899px)');
     const update = () => setIsCollapsed(compact.matches);
     update();
     compact.addEventListener('change', update);
     return () => compact.removeEventListener('change', update);
-  }, []);
+  }, [onMeetingPage]);
   const [meetings, updateMeetings] = useState<CurrentMeeting[]>([]);
   // Set when the library could not be loaded, so a failure is not shown as an empty library.
   const [meetingsError, setMeetingsError] = useState<string | null>(null);
@@ -147,7 +151,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const recordingActionReason = recordingActionBlock(recording, startReason);
   const start = useStartRecordingSession(setIsMeetingActive);
 
-  const pathname = usePathname();
   const sidebarOffset = isCollapsed || pathname === '/settings' ? '4rem' : `${sidebarWidth}px`;
 
   // Extract fetchMeetings as a reusable function

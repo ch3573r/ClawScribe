@@ -314,6 +314,15 @@ export default function RootLayout({
       <body className="font-sans antialiased">
         <ThemeInitializer />
         {showOnboarding === false && <AppShortcuts />}
+        {showOnboarding === false && (
+          <a
+            href="#main-content"
+            onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}
+            className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-[calc(var(--titlebar-height)+0.5rem)] focus:z-[100] focus:rounded-md focus:bg-popover focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-popover-foreground focus:shadow-md focus:outline-none focus:ring-2 focus:ring-ring"
+          >
+            Skip to content
+          </a>
+        )}
         <AppTitlebar />
         <RetranscriptionProvider>
           <RecordingStateProvider>

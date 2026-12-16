@@ -25,6 +25,8 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
     '@/components/ui/input': names('Input'),
     '@/components/ui/label': names('Label'),
     '@/components/ui/textarea': names('Textarea'),
+    '@/components/ui/date-input': names('DateInput'),
+    'lucide-react': names('ChevronDown ChevronRight'),
     '@/components/ui/dialog': names('Dialog DialogContent DialogDescription DialogFooter DialogHeader DialogTitle'),
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       calls.push([command, args]);
@@ -50,11 +52,13 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   await flush();
   item('Input', 'action-title-saved-id').props.onChange({ target: { value: 'Bericht morgen senden' } });
   item('Input', 'action-owner-saved-id').props.onChange({ target: { value: 'Dana' } });
+  assert.equal(item('Textarea', 'action-details-saved-id'), undefined, 'details stay behind the row expander');
+  render().find(node => node.type === 'Button' && node.props['aria-label'] === 'Show details for Bericht morgen senden').props.onClick();
   const details = item('Textarea', 'action-details-saved-id');
   assert.equal(details.props.value, 'Include the dates.');
   assert.equal(details.props.maxLength, 4000);
   details.props.onChange({ target: { value: 'Confirm the dates.\nInclude the agenda.' } });
-  item('Input', 'action-date-saved-id').props.onChange({ target: { value: '2026-11-30' } });
+  item('DateInput', 'action-date-saved-id').props.onChange('2026-11-30');
   item('Checkbox', 'action-done-saved-id').props.onCheckedChange(true);
   render().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   await flush();
@@ -71,8 +75,44 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   render();
   await flush();
   assert.equal(item('Input', 'action-title-saved-id').props.value, 'Bericht morgen senden');
+  assert.equal(item('DateInput', 'action-date-saved-id').props.value, '2026-11-30');
+  render().find(node => node.type === 'Button' && node.props['aria-label'] === 'Show details for Bericht morgen senden').props.onClick();
   assert.equal(item('Textarea', 'action-details-saved-id').props.value, 'Confirm the dates.\nInclude the agenda.');
   assert.equal(calls.filter(([command]) => command === 'get_meeting_export_history').length, 2);
   assert.ok(render().some(node => node.type === 'p' && node.props.children?.includes('Planner')));
   assert.deepEqual(calls.filter(([command]) => command !== 'get_meeting_export_history').map(([command]) => command), ['get_reviewed_action_editor', 'suggest_meeting_actions', 'save_reviewed_meeting_actions', 'get_reviewed_action_editor']);
+});
+
+test('unticked suggestions are left out of the save and Select all and Select none cover every row', async () => {
+  const harness = createHookHarness();
+  const rows = Array.from({ length: 3 }, (_, index) => ({ id: `row-${index}`, title: `Task ${index}`, details: null, owner: null, dueDate: null, done: false, sourceKey: null, legacyAction: index === 2 ? { id: 'legacy-2', titleHash: '1'.repeat(16) } : null }));
+  let saved = null;
+  const { ReviewedActions } = loadTsModule('src/components/MeetingDetails/ReviewedActions.tsx', {
+    react: harness.react,
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    '@/components/ui/button': names('Button'), '@/components/ui/checkbox': names('Checkbox'), '@/components/ui/input': names('Input'),
+    '@/components/ui/label': names('Label'), '@/components/ui/textarea': names('Textarea'), '@/components/ui/date-input': names('DateInput'),
+    'lucide-react': names('ChevronDown ChevronRight'),
+    '@/components/ui/dialog': names('Dialog DialogContent DialogDescription DialogFooter DialogHeader DialogTitle'),
+    '@tauri-apps/api/core': { invoke: async (command, args) => {
+      if (command === 'get_meeting_export_history') return [];
+      if (command === 'get_reviewed_action_editor') return { actions: rows, revision: 'r' };
+      if (command === 'save_reviewed_meeting_actions') saved = args;
+    } },
+  });
+  const render = () => nodes(harness.render(() => ReviewedActions({ open: true, onOpenChange() {}, meetingId: 'meeting', getMarkdown: async () => '' })));
+  render(); await flush();
+  const button = label => render().find(node => node.type === 'Button' && node.props.children === label);
+  const keep = title => render().find(node => node.type === 'Checkbox' && node.props['aria-label'] === `Keep ${title}`);
+  assert.equal(button('Select all').props.disabled, true);
+  button('Select none').props.onClick();
+  assert.ok(['Task 0', 'Task 1', 'Task 2'].every(title => keep(title).props.checked === false));
+  button('Select all').props.onClick();
+  assert.ok(['Task 0', 'Task 1', 'Task 2'].every(title => keep(title).props.checked === true));
+  keep('Task 1').props.onCheckedChange(false);
+  keep('Task 2').props.onCheckedChange(false);
+  render().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  await flush();
+  assert.deepEqual(saved.actions.map(action => action.id), ['row-0']);
+  assert.equal(JSON.stringify(saved.dismissed), JSON.stringify([{ id: 'row-2', legacyAction: rows[2].legacyAction }]), 'an unticked suggestion is dismissed like Remove');
 });

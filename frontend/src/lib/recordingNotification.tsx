@@ -38,7 +38,7 @@ export async function showRecordingNotification(): Promise<void> {
               <span className="select-none text-muted-foreground">Don&apos;t show this again</span>
             </label>
             <Button
-              variant="ghost"
+              size="sm"
               onClick={async () => {
                 if (dontShowAgain) {
                   await invoke('set_recording_notification_preference', { enabled: false });
@@ -46,7 +46,7 @@ export async function showRecordingNotification(): Promise<void> {
                 }
                 toast.dismiss(toastId);
               }}
-              className="h-auto whitespace-normal w-full px-3 py-1.5 bg-primary text-primary-foreground text-xs rounded hover:bg-primary/90 transition-colors font-medium hover:text-primary-foreground"
+              className="h-auto w-full whitespace-normal py-1.5"
             >
               I&apos;ve notified participants
             </Button>

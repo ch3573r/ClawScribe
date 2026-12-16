@@ -253,7 +253,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     ? 'flex items-center gap-3 bg-transparent p-0 shadow-none'
     : 'flex items-center space-x-2 bg-card rounded-full shadow-sm px-4 py-2';
   const startButtonClassName = isDashboard
-    ? `h-16 w-16 p-0 [&_svg]:!size-[26px] flex items-center justify-center rounded-full text-primary-foreground hover:text-primary-foreground shadow-[0_0_34px_hsl(var(--primary)/0.42)] transition-all relative ${isStartPending || isProcessing || isRecordingDisabled ? 'bg-muted cursor-not-allowed' : 'bg-gradient-to-br from-primary to-primary/70 hover:scale-105 hover:shadow-[0_0_44px_hsl(var(--primary)/0.6)]'}`
+    ? `h-16 w-16 p-0 [&_svg]:!size-[26px] flex items-center justify-center rounded-full text-primary-foreground hover:text-primary-foreground shadow-[0_0_34px_hsl(var(--primary)/0.42)] transition-all relative ${isStartPending || isProcessing || isRecordingDisabled ? 'bg-muted cursor-not-allowed' : 'bg-accent-gradient hover:scale-105 hover:shadow-[0_0_44px_hsl(var(--primary)/0.6)]'}`
     : `w-12 h-12 p-0 [&_svg]:!size-5 flex items-center justify-center ${isStartPending || isProcessing ? 'bg-muted text-foreground hover:text-foreground' : 'bg-destructive hover:bg-destructive/90 text-destructive-foreground hover:text-destructive-foreground'} rounded-full transition-colors relative`;
   const secondaryButtonClassName = isDashboard
     ? `h-12 w-12 p-0 flex items-center justify-center rounded-full border border-border text-foreground hover:text-accent-foreground transition-colors relative ${isPausing || isResuming || isStopping ? 'bg-muted text-muted-foreground hover:text-muted-foreground' : 'bg-muted hover:bg-accent'}`

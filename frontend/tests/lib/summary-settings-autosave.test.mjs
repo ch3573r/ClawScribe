@@ -569,7 +569,7 @@ test('fetched compatible provider settings survive a rerender and an unrelated a
   } finally { app.hooks.unmount(); }
 });
 
-test('Codex preview checks the stored setup without writing it and disables sign-out when signed out', async () => {
+test('Codex preview checks the stored setup without writing it and offers only sign-in when signed out', async () => {
   const responses = {
     codex_get_config: { processing: { codex: { model: 'fixture-codex', timeoutSeconds: 900 } } },
     codex_check_installation: { found: true, authStatus: 'unauthenticated' },
@@ -593,7 +593,7 @@ test('Codex preview checks the stored setup without writing it and disables sign
     assert.ok(codexCalls().includes('codex_check_installation'));
     assert.ok(!codexCalls().includes('codex_save_config'));
     assert.equal(button('Sign in with ChatGPT').props.disabled, false);
-    assert.equal(button('Sign out').props.disabled, true);
+    assert.equal(button('Sign out'), undefined);
   } finally { app.hooks.unmount(); }
 });
 

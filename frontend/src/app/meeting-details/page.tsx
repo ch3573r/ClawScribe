@@ -167,11 +167,7 @@ function MeetingDetailsContent() {
       <div className="flex h-full items-center justify-center">
         <div className="text-center">
           <p className="text-destructive mb-4">{error}</p>
-          <Button
-            variant="ghost"
-            onClick={() => router.push('/')}
-            className="h-auto gap-0 whitespace-normal text-base font-normal px-4 py-2 bg-primary text-primary-foreground rounded hover:bg-primary hover:text-primary-foreground"
-          >
+          <Button onClick={() => router.push('/')}>
             Go back
           </Button>
         </div>
@@ -232,13 +228,14 @@ function MeetingDetailsContent() {
 }
 
 function RecordingCaptureDetails({ details }: { details: CaptureDetails }) {
-  const items = [
-    details.backend,
+  const notes = [
     details.dropped_samples > 0 ? 'Some samples were dropped during capture.' : null,
     details.system_silence_periods > 0 ? 'System audio was quiet for one or more periods.' : null,
   ].filter(Boolean);
-  return items.length > 0
-    ? <p className="shrink-0 border-b border-border px-4 py-2 text-xs text-muted-foreground">{items.join(' ')}</p>
+  // The engine name has no full stop of its own, so it gets one before any note.
+  const text = [details.backend ? `${details.backend}${notes.length ? '.' : ''}` : null, ...notes].filter(Boolean).join(' ');
+  return text
+    ? <p className="shrink-0 border-b border-border px-4 py-2 text-xs text-muted-foreground">{text}</p>
     : null;
 }
 

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { PageSection } from "@/components/ui/page-section";
 import { ConfirmationModal } from "@/components/ConfirmationModel/confirmation-modal";
 import { openStorageDialog } from "@/lib/storage-dialog-controller";
+import { displayMeetingTitle } from "@/lib/meeting-title";
 
 interface TrashedMeeting {
   id: string;
@@ -103,7 +104,7 @@ export function MeetingTrash() {
     {!!meetings?.length && <ul className="mt-3 divide-y divide-border">
       {meetings.map(meeting => <li key={meeting.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
         <div className="min-w-0">
-          <p className="break-words text-sm font-medium">{meeting.title || "Untitled meeting"}</p>
+          <p className="break-words text-sm font-medium">{displayMeetingTitle(meeting.title) || "Untitled meeting"}</p>
           <p className="mt-1 text-xs text-muted-foreground">Moved {localTime(meeting.deleted_at)} · Expires {localTime(meeting.expires_at)}</p>
         </div>
         <div className="flex flex-wrap gap-2">

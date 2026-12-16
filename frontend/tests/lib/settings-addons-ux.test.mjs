@@ -91,6 +91,13 @@ test('the account row shows who is signed in with Connected and Sign out, and no
   assert.ok(!nodes(tree).find(node=>node.type==='Button'&&text(node).includes('Sign in')));app.unmount();
 });
 
+test('while the first status check runs, the account row says so and offers neither sign-in nor sign-out',()=>{
+  const app=microsoft('MicrosoftAccountCard',{}, {connection:{state:'not_connected',userDisplayName:null,userEmail:null},ms:{statusPending:true}});
+  const tree=app.render();
+  assert.match(text(tree),/Checking your Microsoft account/);assert.doesNotMatch(text(tree),/Not signed in|Signed out/);
+  assert.ok(!nodes(tree).find(node=>node.type==='Button'&&/Sign in|Sign out/.test(text(node))));app.unmount();
+});
+
 test('signed out, the account row offers one sign-in action and says what it unlocks',()=>{
   const app=microsoft('MicrosoftAccountCard',{}, {connection:{state:'not_connected',userDisplayName:null,userEmail:null}});
   const tree=app.render();

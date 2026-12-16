@@ -133,3 +133,50 @@ test('Tailwind keeps destructive text separate from button fill, including opaci
   assert.match(declarations['.focus-visible\\:ring-ring:focus-visible'],/--focus-ring/);
   assert.match(declarations['.focus-visible\\:ring-2:focus-visible'],/var\(--tw-shadow, 0 0 #0000\)/,'Focus utilities must preserve the shared shadow fallback');
 });
+
+// Filled primary surfaces: the solid accent and both ends of the accent gradient,
+// at rest and under the hover filter, for the default theme accent and every pick.
+const linear=value=>value<=0.04045?value/12.92:((value+0.055)/1.055)**2.4;
+const gamma=value=>Math.min(1,Math.max(0,value<=0.0031308?12.92*value:1.055*value**(1/2.4)-0.055));
+function toOklab(color) {
+  const [r,g,b]=color.map(linear);
+  const l=Math.cbrt(0.4122214708*r+0.5363325363*g+0.0514459929*b),m=Math.cbrt(0.2119034982*r+0.6806995451*g+0.1073969566*b),s=Math.cbrt(0.0883024619*r+0.2817188376*g+0.6299787005*b);
+  return [0.2104542553*l+0.793617785*m-0.0040720468*s,1.9779984951*l-2.428592205*m+0.4505937099*s,0.0259040371*l+0.7827717662*m-0.808675766*s];
+}
+function fromOklab([L,a,b]) {
+  const l=(L+0.3963377774*a+0.2158037573*b)**3,m=(L-0.1055613458*a-0.0638541728*b)**3,s=(L-0.0894841775*a-1.291485548*b)**3;
+  return [4.0767416621*l-3.3077115913*m+0.2309699292*s,-1.2684380046*l+2.6097574011*m-0.3413193965*s,-0.0041960863*l-0.7034186147*m+1.707614701*s].map(gamma);
+}
+const mixOklab=(a,b,weight)=>{const x=toOklab(a),y=toOklab(b);return fromOklab(x.map((value,i)=>value*(1-weight)+y[i]*weight));};
+
+test('primary labels reach 4.5:1 on every filled primary surface for each accent in both themes',t=>{
+  const overrides={};
+  const previous=globalThis.document;
+  globalThis.document={documentElement:{style:{
+    setProperty(name,value){overrides[name]=value;},
+    removeProperty(name){delete overrides[name];},
+  }}};
+  t.after(()=>{globalThis.document=previous;});
+  const {applyAccent,DEFAULT_ACCENT_ID}=loadTsModule('src/lib/theme.ts');
+  const report=[];
+  for(const accent of accentColors) {
+    applyAccent(accent.id);
+    for(const dark of [false,true]) {
+      const vars={...tokens(dark),...overrides};
+      const label=rgb('var(--primary-foreground)',vars),fill=rgb('var(--primary)',vars);
+      const shade=vars['--primary-fill-shade']==='black'?[0,0,0]:[1,1,1];
+      assert.match(vars['--primary-fill-shade'],/^(white|black)$/);
+      const ends=[vars['--primary-fill-from'],vars['--primary-fill-to']].map(value=>mixOklab(fill,shade,Number.parseFloat(value)/100));
+      const hover=Number(/^brightness\(([\d.]+)\)$/.exec(vars['--primary-hover-filter'])?.[1]);
+      assert.ok(hover>0,`${accent.id}: hover filter must be a brightness value`);
+      const surfaces={solid:fill,from:ends[0],to:ends[1],hoverFrom:ends[0].map(value=>Math.min(1,value*hover)),hoverTo:ends[1].map(value=>Math.min(1,value*hover))};
+      const ratios=Object.fromEntries(Object.entries(surfaces).map(([name,surface])=>[name,contrast(label,surface)]));
+      const lowest=Math.min(...Object.values(ratios));
+      report.push(`${dark?'dark ':'light'} ${accent.id.padEnd(8)} ${Object.entries(ratios).map(([name,ratio])=>`${name} ${ratio.toFixed(2)}`).join(', ')}`);
+      assert.ok(lowest>=4.5,`${dark?'dark':'light'} ${accent.id}: primary label ${lowest.toFixed(2)}:1`);
+    }
+  }
+  console.log(report.join('\n'));
+  applyAccent(DEFAULT_ACCENT_ID);
+  assert.deepEqual(overrides,{});
+});

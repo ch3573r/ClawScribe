@@ -210,7 +210,7 @@ function summaryPanel(t, initial = {}) {
     '@/components/LanguagePickerPopover': stubs('LanguagePickerPopover'), '@/hooks/useRecentLanguages': { useRecentLanguages: () => ({ addRecent() {} }) },
     '@/components/ui/input': stubs('Input'), '@/components/ui/button': stubs('Button'), '@/components/ui/textarea': stubs('Textarea'),
     '@/components/ui/tooltip': stubs('Tooltip TooltipTrigger TooltipContent'), '@/components/ui/popover': stubs('Popover PopoverTrigger PopoverContent'),
-    '@/components/ui/dialog': dialogs, '@/components/ui/progress': stubs('Progress'),
+    '@/components/ui/dialog': dialogs, '@/components/ui/progress': stubs('Progress'), '@/components/ui/dropdown-menu': stubs('DropdownMenuItem'),
     '@/lib/summary-language-preferences': { readMeetingSummaryLanguage: async () => ({ language: null, storage: 'metadata' }) },
     '@/lib/summary-find': { collectSummaryRanges: (root, query) => root.ranges.filter(range => range.label.includes(query)) },
     sonner: { toast: { success() {}, error() {} } },

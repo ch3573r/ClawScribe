@@ -55,9 +55,13 @@ export function MicrosoftAccountCard({ ms }: { ms: Microsoft }) {
   const unavailable = ms.connection.unavailableExports ?? [];
   const missing = ms.connection.missingScopes ?? [];
 
+  const checking = ms.statusPending && !connected && !connecting;
   let title = "Not signed in";
   let description = "Sign in to export to OneNote, OneDrive, Planner and To Do, and to look up calendar events";
-  if (connected) {
+  if (checking) {
+    title = "Microsoft 365";
+    description = "Checking your Microsoft account…";
+  } else if (connected) {
     title = `Signed in as ${name}`;
     description = ms.connection.userEmail && ms.connection.userEmail !== name
       ? `${ms.connection.userEmail} · exports and calendar lookups use this account`
@@ -85,6 +89,8 @@ export function MicrosoftAccountCard({ ms }: { ms: Microsoft }) {
             <StatusText tone="active"><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />Waiting for browser</StatusText>
             <Button type="button" variant="outline" size="sm" onClick={ms.cancelSignIn}>Cancel sign-in</Button>
           </>
+        ) : checking ? (
+          <StatusText tone="active"><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />Checking…</StatusText>
         ) : (
           <>
             <StatusText tone={state === "expired" ? "warning" : "off"}>{state === "expired" ? "Expired" : "Signed out"}</StatusText>
