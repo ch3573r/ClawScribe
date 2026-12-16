@@ -3028,6 +3028,8 @@ mod tests {
             "knowledge_vectors",
             "knowledge_vector_aliases",
             "licensing",
+            // Derived from notes and saved actions, rebuilt when missing.
+            "meeting_action_suggestions",
             "pending_meeting_file_cleanup",
             "recording_calendar_drafts",
             "recording_library_deletions",
@@ -3118,6 +3120,61 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((count, bytes), (129, 129 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_action_suggestion_survives_a_backup_round_trip() {
+        use crate::exports::actions;
+        let source = crate::database::transcript_edits::tests::fixture().await;
+        let notes = serde_json::json!({
+            "markdown": "## Action items\n- Angebot senden @Björn\n- Bericht schreiben"
+        })
+        .to_string();
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES ('review-test', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(&notes).execute(&source).await.unwrap();
+        let open = actions::open_suggestions(&notes, None).unwrap();
+        assert_eq!(open.len(), 2);
+        actions::dismiss_suggestion(&source, "review-test", &open[0].row_id())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO meeting_action_suggestions VALUES ('review-test', 1, '[]')")
+            .execute(&source)
+            .await
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("library.zip");
+        let records = tempfile::tempdir_in(temp.path()).unwrap();
+        let (manifest, folders) = snapshot_current(&source, records.path()).await.unwrap();
+        assert!(!manifest.tables.contains_key("meeting_action_suggestions"));
+        write_archive_impl(
+            &archive,
+            manifest,
+            folders,
+            Some(temp.path()),
+            Some(records.path()),
+            false,
+        )
+        .unwrap();
+        let (manifest, stage) = unpack(&archive, temp.path(), &HashSet::new()).unwrap();
+        let target = empty_conversation_destination().await;
+        import_manifest_with_documents(&target, manifest, stage, temp.path())
+            .await
+            .unwrap();
+        let restored: String =
+            sqlx::query_scalar("SELECT reviewed_actions FROM meetings WHERE id = 'review-test'")
+                .fetch_one(&target)
+                .await
+                .unwrap();
+        let left = actions::open_suggestions(&notes, Some(&restored)).unwrap();
+        assert_eq!(
+            left.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["Bericht schreiben"]
+        );
+        let cached: i64 = sqlx::query_scalar("SELECT count(*) FROM meeting_action_suggestions")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+        assert_eq!(cached, 0, "the derived cache is rebuilt, not restored");
     }
 
     #[tokio::test]

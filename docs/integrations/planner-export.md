@@ -14,7 +14,8 @@ summaries can misread ownership, due dates, or action boundaries.
    opens the saved list. Choose **Add summary suggestions**, review the actions,
    and save before reopening the export.
    Suggestions available only in structured summary output go through this
-   review. Completed summary checklist items stay out of export.
+   review. Completed summary checklist items stay out of export. A suggestion
+   accepted in **Open actions** is a saved action and exports like one.
 4. User reviews, edits, and deselects tasks.
 5. User selects a plan and bucket, or creates a bucket when available.
 6. ClawScribe creates only the selected tasks.

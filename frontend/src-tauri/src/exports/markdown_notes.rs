@@ -489,7 +489,7 @@ fn suggestion(
         return None;
     }
     let owner = owner
-        .map(|cell| SOURCE_LINK.replace_all(cell, "").trim().to_owned())
+        .map(owner_cell)
         .filter(|name| !is_owner_placeholder(name));
     let owner = if inline_owner {
         owner
@@ -529,6 +529,26 @@ fn suggestion(
         source_key: source_key(text),
         due_text,
     })
+}
+
+/// The `@` that starts a mention, as in "@Jürgen"; not the one of an address.
+static MENTION_AT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(^|[^\p{L}\p{N}._-])@(\p{L})").expect("valid mention regex"));
+
+/// An explicit owner (a table cell or a structured `owner`) without emphasis
+/// markers or the `@` of a mention: "**Björn**" and "@Jürgen" name Björn and
+/// Jürgen.
+fn owner_cell(cell: &str) -> String {
+    let text = SOURCE_LINK.replace_all(cell, "");
+    let text = text
+        .trim()
+        .trim_matches(|ch| matches!(ch, '*' | '_' | '`'))
+        .trim();
+    MENTION_AT
+        .replace_all(text, "${1}${2}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn mention(text: &str) -> Option<String> {
@@ -1372,6 +1392,24 @@ Separately, the team also reviewed the budget and noted:
         );
         // Unchanged titles keep the identity of earlier reviews.
         assert_eq!(actions[0].task, "Angebot senden @Björn bis 15.01.2027");
+    }
+
+    #[test]
+    fn owner_cells_drop_emphasis_and_mention_signs_and_keep_umlauts() {
+        let markdown = "## Action items\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send budget | **Björn** | 15.01.2027 |\n| Check status | @Jürgen | KW 3 |\n| Plan | @Björn, @Jürgen | |\n| Invoice | billing@contoso.example | |";
+        let rows: Vec<_> = parse_action_suggestions(markdown)
+            .into_iter()
+            .map(|row| (row.action.owner, row.action.due_date, row.due_text))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("Björn".into()), Some("2027-01-15".into()), None),
+                (Some("Jürgen".into()), None, Some("KW 3".into())),
+                (Some("Björn, Jürgen".into()), None, None),
+                (Some("billing@contoso.example".into()), None, None),
+            ]
+        );
     }
 
     #[test]

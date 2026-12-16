@@ -263,6 +263,192 @@ pub(crate) async fn get_reviewed_action_editor(
 pub(crate) struct MeetingActionsOverview {
     open_count: usize,
     has_suggestions: bool,
+    /// Open action items in the notes that are neither saved nor dismissed.
+    suggested_count: usize,
+}
+
+const SUGGESTION_PREFIX: &str = "suggested:";
+pub(crate) const SUGGESTION_GONE: &str =
+    "This suggestion is no longer in the notes. Reload the actions.";
+
+/// An open action item in a meeting's saved notes that is neither saved nor
+/// dismissed. Its identity is the normalized title hash the Actions dialog
+/// uses; the position only tells two copies of one title apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenSuggestion {
+    pub local_id: String,
+    pub title_hash: String,
+    pub title: String,
+    pub owner: Option<String>,
+    pub due_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_text: Option<String>,
+    pub source_key: Option<String>,
+}
+
+impl OpenSuggestion {
+    /// The row ID that the accept and dismiss commands take back.
+    pub(crate) fn row_id(&self) -> String {
+        format!("{SUGGESTION_PREFIX}{}:{}", self.local_id, self.title_hash)
+    }
+}
+
+fn parse_suggestion_id(id: &str) -> Option<LegacyAction> {
+    let (local_id, title_hash) = id.strip_prefix(SUGGESTION_PREFIX)?.split_once(':')?;
+    let reference = LegacyAction {
+        id: local_id.to_owned(),
+        title_hash: title_hash.to_owned(),
+    };
+    valid_suggestion(&reference).then_some(reference)
+}
+
+fn notes_markdown(summary: Option<&serde_json::Value>) -> Option<&str> {
+    summary?.get("markdown")?.as_str()
+}
+
+/// The open suggestions of the saved notes, computed exactly as the Actions
+/// dialog's "Add summary suggestions" does.
+fn open_suggestion_rows(
+    summary: Option<&serde_json::Value>,
+    saved: &SavedActions,
+) -> Vec<ReviewedAction> {
+    let Some(markdown) = notes_markdown(summary) else {
+        return Vec::new();
+    };
+    remaining_suggestions(
+        summary_suggestions(markdown, summary),
+        &saved.actions,
+        &saved.dismissed,
+        summary,
+    )
+    .into_iter()
+    .filter(|row| !row.done)
+    .collect()
+}
+
+/// Open suggestions from the raw saved summary result and the raw saved
+/// actions of one meeting.
+pub(crate) fn open_suggestions(
+    summary: &str,
+    reviewed: Option<&str>,
+) -> Result<Vec<OpenSuggestion>, String> {
+    let saved = reviewed.map(decode_saved).transpose()?.unwrap_or_default();
+    let summary: serde_json::Value =
+        serde_json::from_str(summary).map_err(|_| "Could not read saved summary")?;
+    Ok(open_suggestion_rows(Some(&summary), &saved)
+        .into_iter()
+        .filter_map(|row| {
+            let legacy = row.legacy_action?;
+            Some(OpenSuggestion {
+                local_id: legacy.id,
+                title_hash: legacy.title_hash,
+                title: row.title,
+                owner: row.owner,
+                due_date: row.due_date,
+                due_text: row.due_text,
+                source_key: row.source_key,
+            })
+        })
+        .collect())
+}
+
+/// The current suggestion that `wanted` names: the same position and title,
+/// else, after the notes were regenerated, the first open copy of the title.
+fn find_suggestion(
+    summary: Option<&serde_json::Value>,
+    saved: &SavedActions,
+    wanted: &LegacyAction,
+) -> Result<ReviewedAction, String> {
+    let rows = open_suggestion_rows(summary, saved);
+    let same_title = |row: &&ReviewedAction| {
+        row.legacy_action.as_ref().map(|l| &l.title_hash) == Some(&wanted.title_hash)
+    };
+    rows.iter()
+        .filter(same_title)
+        .find(|row| row.legacy_action.as_ref() == Some(wanted))
+        .or_else(|| rows.iter().find(same_title))
+        .cloned()
+        .ok_or_else(|| SUGGESTION_GONE.into())
+}
+
+async fn summary_in(
+    transaction: &mut Transaction<'static, Sqlite>,
+    meeting_id: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT result FROM summary_processes WHERE meeting_id = ?")
+            .bind(meeting_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| "Could not read saved summary")?
+            .flatten();
+    raw.map(|raw| serde_json::from_str(&raw).map_err(|_| "Could not read saved summary".into()))
+        .transpose()
+}
+
+/// Save one suggestion as a reviewed action, as if it were added with "Add
+/// summary suggestions" and saved in the Actions dialog. Other suggestions of
+/// the meeting stay suggestions.
+pub(crate) async fn accept_suggestion(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    suggestion_id: &str,
+) -> Result<ReviewedAction, String> {
+    let wanted = parse_suggestion_id(suggestion_id).ok_or(SUGGESTION_GONE)?;
+    let (mut transaction, mut saved) = begin_action_save(pool, meeting_id, None).await?;
+    let summary = summary_in(&mut transaction, meeting_id).await?;
+    let mut action = find_suggestion(summary.as_ref(), &saved, &wanted)?;
+    if let (Some(key), Some(summary)) = (action.source_key.as_deref(), summary.as_ref()) {
+        action.source = sources::sources_in_result(summary)?
+            .into_iter()
+            .find(|source| source.key == key && source.valid_reference());
+    }
+    saved.actions.push(action.clone());
+    persist_actions(transaction, meeting_id, saved).await?;
+    Ok(action)
+}
+
+/// Dismiss one suggestion for this meeting. It is stored with the meeting's
+/// other dismissals, which the Actions dialog also honors.
+pub(crate) async fn dismiss_suggestion(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    suggestion_id: &str,
+) -> Result<(), String> {
+    let wanted = parse_suggestion_id(suggestion_id).ok_or(SUGGESTION_GONE)?;
+    let (mut transaction, mut saved) = begin_action_save(pool, meeting_id, None).await?;
+    let summary = summary_in(&mut transaction, meeting_id).await?;
+    let action = find_suggestion(summary.as_ref(), &saved, &wanted)?;
+    saved.dismissed.push(DismissedSuggestion {
+        id: uuid::Uuid::new_v4().to_string(),
+        legacy_action: action.legacy_action.ok_or(SUGGESTION_GONE)?,
+    });
+    persist_actions(transaction, meeting_id, saved).await
+}
+
+#[tauri::command]
+pub(crate) async fn accept_suggested_meeting_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    suggestion_id: String,
+) -> Result<ReviewedAction, String> {
+    let action = accept_suggestion(state.db_manager.pool(), &meeting_id, &suggestion_id).await?;
+    let _ = app.emit("reviewed-actions-changed", &meeting_id);
+    Ok(action)
+}
+
+#[tauri::command]
+pub(crate) async fn dismiss_suggested_meeting_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    suggestion_id: String,
+) -> Result<(), String> {
+    dismiss_suggestion(state.db_manager.pool(), &meeting_id, &suggestion_id).await?;
+    let _ = app.emit("reviewed-actions-changed", &meeting_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -286,15 +472,16 @@ async fn meeting_actions_overview(
         .and_then(|value| value.get("markdown"))
         .and_then(|value| value.as_str())
         .unwrap_or(markdown);
+    let remaining = remaining_suggestions(
+        summary_suggestions(markdown, summary.as_ref()),
+        &saved.actions,
+        &saved.dismissed,
+        summary.as_ref(),
+    );
     Ok(MeetingActionsOverview {
         open_count: saved.actions.iter().filter(|action| !action.done).count(),
-        has_suggestions: !remaining_suggestions(
-            summary_suggestions(markdown, summary.as_ref()),
-            &saved.actions,
-            &saved.dismissed,
-            summary.as_ref(),
-        )
-        .is_empty(),
+        has_suggestions: !remaining.is_empty(),
+        suggested_count: remaining.iter().filter(|row| !row.done).count(),
     })
 }
 
@@ -326,7 +513,13 @@ pub(crate) struct ReviewedActionEdit {
     due_date: Option<FieldEdit<Option<String>>>,
 }
 
-async fn edit_actions(
+impl ReviewedActionEdit {
+    pub(crate) fn action_id(&self) -> &str {
+        &self.id
+    }
+}
+
+pub(crate) async fn edit_actions(
     pool: &SqlitePool,
     meeting_id: &str,
     edits: Vec<ReviewedActionEdit>,
@@ -1118,6 +1311,14 @@ mod tests {
             .unwrap();
         assert!(overview.has_suggestions);
         assert_eq!(overview.open_count, 0);
+        assert_eq!(overview.suggested_count, 1);
+        // A checked item in the notes is not an open suggestion.
+        let checked = format!("{markdown}\n- [x] Book the room\n- Share the agenda");
+        let counted = meeting_actions_overview(&pool, "review-test", &checked)
+            .await
+            .unwrap();
+        assert_eq!(counted.suggested_count, 2);
+        assert_eq!(serde_json::to_value(&counted).unwrap()["suggestedCount"], 2);
         let mut actions =
             remaining_suggestions(summary_suggestions(markdown, None), &[], &[], None);
         save(&pool, "review-test", actions.clone(), vec![])
@@ -1128,6 +1329,7 @@ mod tests {
             .unwrap();
         assert!(!overview.has_suggestions);
         assert_eq!(overview.open_count, 1);
+        assert_eq!(overview.suggested_count, 0);
         actions[0].done = true;
         save(&pool, "review-test", actions, vec![]).await.unwrap();
         let overview = meeting_actions_overview(&pool, "review-test", markdown)

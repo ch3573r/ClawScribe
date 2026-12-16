@@ -63,6 +63,15 @@ completion. Open the meeting's **Export** menu to review selected tasks for
 Planner or Microsoft To Do. The action source is available when the reviewed
 action was saved with a citation.
 
+Action items in finished notes that you have not saved or dismissed appear
+in Open actions marked as suggested, with their owner and due date from the
+notes. **Accept** saves one as a reviewed action, the same as saving it in the
+meeting's **Actions** dialog; **Dismiss** hides it for that meeting, also in
+the dialog. A dismissed item comes back only when regenerated notes word its
+task differently. Only accepted actions can be exported. An action exported
+to Planner or Microsoft To Do shows where it went and is changed or completed
+there; the **Exported** filter hides such actions.
+
 During live assistance, choose **Save answer to meeting notes** on a completed
 reply. **Saved live answers** in the saved meeting shows the provider, the
 finalized-through time, and the original excerpts from the recording. Citations
