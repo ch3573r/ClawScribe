@@ -1126,7 +1126,8 @@ async fn real_devices() {
 /// fixture, with no device, model or playback.
 #[tokio::test(flavor = "multi_thread")]
 async fn dry_run_without_devices() {
-    const DRY_CHUNKS: u32 = 20;
+    const DRY_SECONDS: f64 = 2.0;
+    const CHUNKS_PER_SECOND: f64 = 10.0;
     const CHUNK_SAMPLES: usize = 4_800; // 100 ms at 48 kHz
     let _serial = super::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
     let _isolation = Isolation::take();
@@ -1138,26 +1139,39 @@ async fn dry_run_without_devices() {
     let (audio, recording_id, folder) =
         smoke_hooks::start_fixture(&smoke.handle(), smoke.recordings.clone()).unwrap();
     assert!(folder.starts_with(root.path()));
-    // Paced like a capture. The saver receives one mixed stream, as the
-    // pipeline sends it: two tones standing in for microphone and system.
-    for chunk in 0..DRY_CHUNKS {
-        let data = (0..CHUNK_SAMPLES)
-            .map(|n| {
-                let t = (chunk as usize * CHUNK_SAMPLES + n) as f32 / 48_000.0;
-                let tone = |hz: f32| (2.0 * std::f32::consts::PI * hz * t).sin();
-                0.05 * (tone(220.0) + tone(330.0))
-            })
-            .collect();
-        audio
-            .send(AudioChunk {
-                data,
-                sample_rate: 48_000,
-                timestamp: f64::from(chunk) * 0.1,
-                chunk_id: u64::from(chunk),
-                device_type: RecordingDeviceType::Microphone,
-            })
-            .await
-            .unwrap();
+    // Fed by the clock, like a capture device: however slowly a busy machine
+    // runs this loop, the audio supplied is as long as the time that passed,
+    // so the length check measures the save and not the pacing. The saver
+    // receives one mixed stream, as the pipeline sends it: two tones standing
+    // in for microphone and system.
+    let fed_from = Instant::now();
+    let mut chunk: u32 = 0;
+    loop {
+        let elapsed = fed_from.elapsed().as_secs_f64();
+        let due = (elapsed * CHUNKS_PER_SECOND) as u32;
+        while chunk < due {
+            let data = (0..CHUNK_SAMPLES)
+                .map(|n| {
+                    let t = (chunk as usize * CHUNK_SAMPLES + n) as f32 / 48_000.0;
+                    let tone = |hz: f32| (2.0 * std::f32::consts::PI * hz * t).sin();
+                    0.05 * (tone(220.0) + tone(330.0))
+                })
+                .collect();
+            audio
+                .send(AudioChunk {
+                    data,
+                    sample_rate: 48_000,
+                    timestamp: f64::from(chunk) / CHUNKS_PER_SECOND,
+                    chunk_id: u64::from(chunk),
+                    device_type: RecordingDeviceType::Microphone,
+                })
+                .await
+                .unwrap();
+            chunk += 1;
+        }
+        if elapsed >= DRY_SECONDS {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(audio);
