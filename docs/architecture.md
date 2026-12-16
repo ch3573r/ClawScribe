@@ -273,7 +273,17 @@ A busy slot leaves the repair and its original files available for retry.
 Cached live rows still provide transcript recovery when available. The webview
 marks them saved only after the core returns success. A detached cache entry
 uses a durable meeting ID so a retry after a lost response returns the same meeting.
-Unsuccessful attempts retain the recovery entry and originals. Final transcript, audio and
+Unsuccessful attempts retain the recovery entry and originals. A failed audio
+rebuild reports its likely cause (low free space, or a recording too long for
+the WAV fallback) and allows a transcript-only save on request. That save does
+not encode again, leaves the capture files untouched, flags the meeting's audio
+as failed, and the scan later offers the saved meeting for audio repair. The
+startup disk scan visits each recording root newest first, unsaved folders
+before saved ones, and reads a saved folder only while capture files remain. It
+stays bounded in time and folders; an incomplete scan returns its reason and the
+number of listed folders it did not check, and a wider, still bounded scan can
+be requested. Roots that cannot be read are returned with a reason, except a
+built-in default folder that does not exist. Final transcript, audio and
 metadata writes are independent. Stopped duration and completion time are
 persisted before encoding, using the existing error status until finalization
 succeeds; capture gaps and artifact-save failures have
