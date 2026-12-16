@@ -20,6 +20,7 @@ function createView({ fromRecording = false, outcome = null } = {}) {
     'react/jsx-runtime': { jsx, jsxs: jsx },
     './page-content': { default: 'PageContent', __esModule: true },
     '@/components/ui/button': { Button: 'button' },
+    '@/components/MeetingDetails/CaptureLossNotice': { CaptureLossNotice: 'CaptureLossNotice' },
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => sidebar },
     'next/navigation': { useRouter: () => router, useSearchParams: () => ({ get: key => key === 'id' ? meetingId : fromRecording ? 'recording' : null }) },
     '@/contexts/ConfigContext': { useConfig: () => ({ isAutoSummary: true }) },
@@ -58,19 +59,67 @@ function createView({ fromRecording = false, outcome = null } = {}) {
 }
 
 for (const incomplete of [false, true]) {
-  test(`a capture gap stays visible with automatic notes ${incomplete ? 'paused for incomplete recognition' : 'available'}`, async () => {
+  test(`a capture gap goes to its own notice with automatic notes ${incomplete ? 'paused for incomplete recognition' : 'available'}`, async () => {
     const view = createView({ outcome: { capture_incomplete: true, transcription_incomplete: incomplete } });
     view.render();
     view.loadMetadata();
     await flush();
     const alert = view.render().props.children.find(child => child?.props?.role === 'alert');
-    const message = alert.props.children.filter(child => typeof child === 'string').join(' ');
-    assert.match(message, /lost during capture/);
+    const message = alert ? alert.props.children.filter(child => typeof child === 'string').join(' ') : '';
+    // The general banner no longer repeats the capture text; the notice shows it with amount and position.
+    assert.doesNotMatch(message, /lost during capture/);
     assert.equal(/notes are paused/i.test(message), incomplete);
+    assert.equal(Boolean(alert), incomplete);
+    const jump = () => {};
+    const notice = view.content().captureNotice(jump);
+    assert.equal(notice.type, 'CaptureLossNotice');
+    assert.equal(notice.props.meetingId, 'first');
+    assert.equal(notice.props.outcome.capture_incomplete, true);
+    assert.equal(notice.props.onJump, jump);
     assert.ok(view.content().meeting.transcripts.length);
     view.unmount();
   });
 }
+
+test('marking capture problems reviewed updates the notice of the open meeting only', async t => {
+  const view = createView({ outcome: { capture_incomplete: true, capture_details: { dropped_samples: 96000, lost_ms: 2000 } } });
+  t.after(view.unmount);
+  view.render();
+  view.loadMetadata();
+  await flush();
+  const notice = () => view.content().captureNotice(undefined);
+  assert.equal(notice().props.outcome.capture_reviewed_at, undefined);
+  notice().props.onReviewedChange('2026-12-16T10:00:00+00:00');
+  assert.equal(notice().props.outcome.capture_reviewed_at, '2026-12-16T10:00:00+00:00');
+  notice().props.onReviewedChange(null);
+  assert.equal(notice().props.outcome.capture_reviewed_at, null);
+  const stale = notice().props.onReviewedChange;
+  view.navigate('second');
+  view.loadMetadata();
+  await flush();
+  stale('2026-12-16T11:00:00+00:00');
+  assert.equal(notice().props.meetingId, 'second');
+  assert.equal(notice().props.outcome.capture_reviewed_at, undefined);
+});
+
+test('quiet periods are reported with their length only for recordings that store amounts', async t => {
+  const quietLine = async details => {
+    const view = createView({ outcome: { capture_details: details } });
+    t.after(view.unmount);
+    view.render();
+    view.loadMetadata();
+    await flush();
+    const line = view.render().props.children.find(child => child?.type?.name === 'RecordingCaptureDetails');
+    return line ? line.type(line.props)?.props.children ?? null : null;
+  };
+  const base = { dropped_samples: 788, backend: null, unfinished_segments: 0, empty_live_transcript: null };
+  assert.equal(await quietLine({ ...base, system_silence_periods: 4 }), null);
+  assert.equal(await quietLine({ ...base, lost_ms: 17, system_silence_periods: 0, longest_system_silence_ms: 40_000 }), null);
+  assert.equal(await quietLine({ ...base, lost_ms: 0, system_silence_periods: 1, longest_system_silence_ms: 432_000 }),
+    "The other participants' audio was silent for 7 min 12 s.");
+  assert.equal(await quietLine({ ...base, lost_ms: 0, system_silence_periods: 2, longest_system_silence_ms: 360_000 }),
+    "The other participants' audio was silent 2 times, the longest for 6 min.");
+});
 
 test('a restored meeting with a successful recording outcome and no folder has no recovery warning', async t => {
   const view = createView({ outcome: { audio_save_failed: false, transcription_incomplete: false } });
@@ -192,6 +241,7 @@ test('transcript pagination and edits preserve an edited meeting title in Sideba
     'react/jsx-runtime': { jsx, jsxs: jsx },
     './page-content': { default: 'PageContent', __esModule: true },
     '@/components/ui/button': { Button: 'button' },
+    '@/components/MeetingDetails/CaptureLossNotice': { CaptureLossNotice: 'CaptureLossNotice' },
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => sidebar },
     'next/navigation': { useRouter: () => ({ push() {} }), useSearchParams: () => ({ get: key => key === 'id' ? meetingId : null }) },
     '@/hooks/usePaginatedTranscripts': { usePaginatedTranscripts: () => ({ metadata, transcripts }) },

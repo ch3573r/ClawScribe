@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
 import { getMeetingContext } from '@/lib/meetingContext';
 import { meetingDraft, reportSaveError } from '@/lib/meetingDrafts';
 import { motion } from 'framer-motion';
@@ -71,6 +71,7 @@ export default function PageContent({
   emptyLiveMessage,
   loadedCount,
   onLoadMore,
+  captureNotice,
 }: {
   meeting: MeetingDetails;
   evidenceToken?: string | null;
@@ -100,6 +101,8 @@ export default function PageContent({
   emptyLiveMessage?: string | null;
   loadedCount?: number;
   onLoadMore?: () => void;
+  /** Capture state notice; receives a jump to a recording position while saved audio is ready. */
+  captureNotice?: (jump: ((seconds: number) => void) | undefined) => ReactNode;
 }) {
   const [focusedBookmark, setFocusedBookmark] = useState<string | null>(null);
   const [seriesDefaults, setSeriesDefaults] = useState<{ meetingId: string; value: SeriesPreferences | null } | null>(null);
@@ -397,6 +400,12 @@ export default function PageContent({
     }, reportFailure);
   }, [seek, play]);
 
+  // A capture loss position plays from there and the transcript follows it.
+  const jumpToCaptureLoss = useCallback((seconds: number) => {
+    setFollowPlayback(true);
+    playPassage(seconds);
+  }, [playPassage]);
+
   const handleTimelinePlayPause = useCallback(() => {
     if (isPlaying) {
       pause();
@@ -439,6 +448,7 @@ export default function PageContent({
       className="meeting-details-review custom-scrollbar flex h-full flex-col bg-background"
     >
       <SpeakerVoiceOptionsProvider meetingId={meeting.id}>
+      {captureNotice?.(isAudioReady ? jumpToCaptureLoss : undefined)}
       {fromArchive && <div className="shrink-0 px-4 pt-2">
         <Button variant="ghost" size="sm" asChild><Link href="/meetings"><ChevronLeft />{archiveAction === 'actions' ? 'Back to open actions' : 'Back to archive'}</Link></Button>
       </div>}

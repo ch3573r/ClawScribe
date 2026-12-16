@@ -13,6 +13,8 @@ import { listen } from '@tauri-apps/api/event';
 import type { SummaryJobSnapshot } from '@/lib/summary-job-status';
 import { createSummaryUpdates } from '@/lib/summary-updates';
 import { emptyLiveTranscriptMessage, type CaptureDetails, type RecordingOutcome, recordingBlocksAutoSummary, recordingRecoveryMessage } from '@/lib/recording-outcome';
+import { formatLostAudio } from '@/lib/capture-loss';
+import { CaptureLossNotice } from '@/components/MeetingDetails/CaptureLossNotice';
 
 const emptySummaryView: {
   snapshot: SummaryJobSnapshot | null;
@@ -33,7 +35,12 @@ function MeetingDetailsContent() {
   const summaryUpdates = useMemo(() => meetingId && meetingId !== 'intro-call' ? createSummaryUpdates(meetingId) : null, [meetingId]);
   const [error, setError] = useState<string | null>(null);
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
-  const [capture, setCapture] = useState<{ meetingId: string; details: CaptureDetails } | null>(null);
+  const [capture, setCapture] = useState<{ meetingId: string; outcome: RecordingOutcome; details: CaptureDetails | null } | null>(null);
+  const setCaptureReviewed = useCallback((id: string, reviewedAt: string | null) => {
+    setCapture(current => current?.meetingId === id
+      ? { ...current, outcome: { ...current.outcome, capture_reviewed_at: reviewedAt } }
+      : current);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -42,8 +49,9 @@ function MeetingDetailsContent() {
       try {
         const outcome = await invoke<RecordingOutcome | null>('get_recording_outcome', { meetingId });
         if (active) {
-          setCapture(outcome?.capture_details ? { meetingId, details: outcome.capture_details } : null);
-          const warning = outcome && recordingRecoveryMessage(outcome);
+          setCapture(outcome ? { meetingId, outcome, details: outcome.capture_details ?? null } : null);
+          // Capture loss has its own notice with amount, position and review.
+          const warning = outcome && recordingRecoveryMessage(outcome, undefined, { includeCapture: false });
           setRecoveryMessage(warning && recordingBlocksAutoSummary(outcome)
             ? `${warning} Automatic notes are paused.`
             : warning);
@@ -188,7 +196,7 @@ function MeetingDetailsContent() {
     {recoveryMessage && <div role="alert" className="shrink-0 border-b border-warning-border/40 bg-warning px-4 py-3 text-sm text-foreground">
       <strong>Meeting needs review. </strong>{recoveryMessage}
     </div>}
-    {capture?.meetingId === meetingId && capture && <RecordingCaptureDetails details={capture.details} />}
+    {capture?.meetingId === meetingId && capture.details && <RecordingCaptureDetails details={capture.details} />}
     <div className="min-h-0 flex-1 [container-name:meeting-details] [container-type:size]"><PageContent
     key={meetingDetails.id}
     meeting={meetingDetails}
@@ -221,16 +229,26 @@ function MeetingDetailsContent() {
     isLoadingTranscript={isLoadingTranscript && !loadedCount}
     isLoadingMore={isLoadingMore}
     totalCount={totalCount}
-    emptyLiveMessage={capture?.meetingId === meetingId ? emptyLiveTranscriptMessage(capture?.details.empty_live_transcript ?? null) : null}
+    emptyLiveMessage={capture?.meetingId === meetingId ? emptyLiveTranscriptMessage(capture?.details?.empty_live_transcript ?? null) : null}
     loadedCount={loadedCount}
     onLoadMore={loadMore}
+    captureNotice={capture?.meetingId === meetingId ? jump => <CaptureLossNotice meetingId={capture.meetingId}
+      outcome={capture.outcome} onJump={jump}
+      onReviewedChange={reviewedAt => setCaptureReviewed(capture.meetingId, reviewedAt)} /> : undefined}
   /></div></div>;
 }
 
 function RecordingCaptureDetails({ details }: { details: CaptureDetails }) {
+  // Lost audio is shown by CaptureLossNotice. Quiet periods are reported only
+  // for recordings that store amounts: older ones counted 15-second stretches,
+  // which happen whenever one person speaks.
+  const longest = details.longest_system_silence_ms ?? 0;
+  const quiet = details.lost_ms != null && details.system_silence_periods > 0 && longest > 0;
   const notes = [
-    details.dropped_samples > 0 ? 'Some samples were dropped during capture.' : null,
-    details.system_silence_periods > 0 ? 'System audio was quiet for one or more periods.' : null,
+    quiet ? (details.system_silence_periods === 1
+      ? `The other participants' audio was silent for ${formatLostAudio(longest)}.`
+      : `The other participants' audio was silent ${details.system_silence_periods} times, the longest for ${formatLostAudio(longest)}.`)
+      : null,
   ].filter(Boolean);
   // The engine name has no full stop of its own, so it gets one before any note.
   const text = [details.backend ? `${details.backend}${notes.length ? '.' : ''}` : null, ...notes].filter(Boolean).join(' ');
