@@ -52,6 +52,8 @@ interface TranscriptPanelProps {
   meetingFolderPath?: string | null;
   audioStatus: 'loading' | 'found' | 'missing';
   audioUnavailableReason?: string | null;
+  /** The audio is still being saved after Stop; the page shows that above. */
+  audioSaving?: boolean;
   audioError?: string | null;
   onRetryAudio?: () => void;
   showSpeakerAttribution?: boolean;
@@ -103,6 +105,7 @@ export function TranscriptPanel({
   meetingFolderPath,
   audioStatus,
   audioUnavailableReason = null,
+  audioSaving = false,
   audioError,
   onRetryAudio,
   showSpeakerAttribution = true,
@@ -302,6 +305,8 @@ export function TranscriptPanel({
         <p role="status">Loading meeting…</p>
       ) : !meetingFolderPath ? (
         <p>No transcript or recording is attached to this meeting.</p>
+      ) : audioSaving ? (
+        <p>No transcript yet. You can transcribe the meeting when its audio has been saved.</p>
       ) : audioStatus === 'found' ? (
         <>
           <h3 className="text-lg font-semibold text-foreground">No transcript yet</h3>
@@ -349,7 +354,7 @@ export function TranscriptPanel({
           }}>Clear highlight</Button>
         </div>
       )}
-      {transcriptCount > 0 && (audioStatus === 'missing' || audioError) && <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs text-muted-foreground">
+      {transcriptCount > 0 && !audioSaving && (audioStatus === 'missing' || audioError) && <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs text-muted-foreground">
         <p role="status">{audioError ? 'Saved audio could not be played.' : audioUnavailableReason ?? 'Saved audio is unavailable.'} You can still read and correct the transcript.</p>
         {onRetryAudio && <Button variant="outline" size="sm" onClick={onRetryAudio}>Check again</Button>}
       </div>}

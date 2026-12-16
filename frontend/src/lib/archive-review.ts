@@ -18,6 +18,8 @@ export interface ArchiveRow extends RecordingOutcome, CaptureLossRow {
   recording_source: 'recording' | 'import' | null;
   /** Measured duration in seconds, when available. */
   duration_seconds: number | null;
+  /** Set by the UI while Stop saves the audio in the background; `audio_save_failed` is then cleared. */
+  audio_saving?: boolean;
   series?: ArchiveSeries | null;
 }
 

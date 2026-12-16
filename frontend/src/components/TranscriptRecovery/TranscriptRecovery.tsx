@@ -22,6 +22,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import type { TranscriptPreview } from '@/services/indexedDBService';
 import { errorText } from '@/lib/errorText';
+import { audioActionError } from '@/lib/audio-saving';
 import { describeDuration, describeScanCoverage, describeSize, hasStableRecordingId, type DiskScan, type OfflineTranscriptSaveResult, type RecoveryCandidate } from '@/lib/interruptedRecordings';
 import { cn } from '@/lib/utils';
 import { ScanCoverageText, THOROUGH_SCAN_TEXT } from './ScanCoverageText';
@@ -177,7 +178,8 @@ export function TranscriptRecovery({
       setPreview(null);
     } catch (error) {
       console.error('Meeting recovery deletion failed:', error);
-      toast.error('Could not delete the meeting. Try again.');
+      // The core's "still being saved" answer is shown as it is.
+      toast.error(audioActionError(error, 'Could not delete the meeting. Try again.'));
     } finally {
       setIsDeleting(false);
     }

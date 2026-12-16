@@ -17,10 +17,11 @@ import { RecordingControls } from '@/components/RecordingControls';
 import { ActiveRecordingTitle } from './_components/ActiveRecordingTitle';
 import { KeepOnThisPcNote, KeepOnThisPcSwitch } from '@/components/KeepOnThisPc';
 import { useMeetingLocalOnly } from '@/hooks/useMeetingLocalOnly';
+import { useActiveRecordingId } from '@/hooks/useActiveRecordingId';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
-import { describeRecoveryResult, RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
+import { describeRecoveryResult, RECOVERY_OPEN_ALL, RECOVERY_OPEN_EVENT, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
@@ -44,9 +45,9 @@ export default function Home() {
   // Extract status from global state
   const { status, isRecording, isStarting, isStopping, isProcessing, isSaving } = recordingState;
   // Keep on this PC is stored under the ID the saved meeting will have. Only an ID
-  // announced together with the current session is used; otherwise the switch is hidden.
-  const keepRecordingId = isRecording && recordingState.sessionId && recordingBinding?.sessionId === recordingState.sessionId
-    ? recordingBinding.recordingId : null;
+  // that belongs to the current session is used (from the start event, or from the
+  // core's state after a reload); otherwise the switch is hidden.
+  const keepRecordingId = useActiveRecordingId(isRecording, recordingState.sessionId, recordingBinding);
   const recordingLocalOnly = useMeetingLocalOnly(keepRecordingId);
 
   // Hooks
@@ -109,20 +110,27 @@ export default function Home() {
     performStartupChecks();
   }, [checkForRecoverableTranscripts, recordingState.isRecording, status]);
 
-  // Settings > General can ask for the dialog again ("Interrupted recordings").
-  // A user-requested scan can also find older recordings during capture.
+  // Settings > General and the failed audio save notice can ask for the dialog
+  // ("Interrupted recordings"). A user-requested scan can also find older
+  // recordings during capture.
   useEffect(() => {
-    let requested: string | null = null;
-    try {
-      requested = sessionStorage.getItem(RECOVERY_OPEN_REQUEST);
-      sessionStorage.removeItem(RECOVERY_OPEN_REQUEST);
-    } catch {
-      return;
-    }
-    if (!requested) return;
-    // "Show kept" also lists the recordings the user asked not to be asked about.
-    setShowRecoveryDialog(true);
-    void checkForRecoverableTranscripts({ includeKept: requested === RECOVERY_OPEN_ALL });
+    const openRequested = () => {
+      let requested: string | null = null;
+      try {
+        requested = sessionStorage.getItem(RECOVERY_OPEN_REQUEST);
+        sessionStorage.removeItem(RECOVERY_OPEN_REQUEST);
+      } catch {
+        return;
+      }
+      if (!requested) return;
+      // "Show kept" also lists the recordings the user asked not to be asked about.
+      setShowRecoveryDialog(true);
+      void checkForRecoverableTranscripts({ includeKept: requested === RECOVERY_OPEN_ALL });
+    };
+    openRequested();
+    if (typeof window === 'undefined') return;
+    window.addEventListener(RECOVERY_OPEN_EVENT, openRequested);
+    return () => window.removeEventListener(RECOVERY_OPEN_EVENT, openRequested);
   }, [checkForRecoverableTranscripts]);
 
   // Watch for recoverable meetings changes and show dialog once per session

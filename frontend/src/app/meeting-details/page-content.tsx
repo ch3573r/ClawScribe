@@ -25,6 +25,9 @@ import { useMeetingOperations } from '@/hooks/meeting-details/useMeetingOperatio
 import { useSummaryConfig } from '@/contexts/ConfigContext';
 import { useSourceAttribution } from '@/hooks/useSourceAttribution';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
+import { markAudioSaving, useAudioSaving } from '@/hooks/useAudioSaving';
+import { isStillSavingAudio } from '@/lib/audio-saving';
+import { AudioSavingNotice } from '@/components/MeetingDetails/AudioSavingNotice';
 import type { TranscriptTextPatch } from '@/lib/meetingTranscripts';
 import { usePlaybackShortcuts } from '@/hooks/usePlaybackShortcuts';
 import { stepPlaybackRate } from '@/lib/playback-controls';
@@ -163,6 +166,8 @@ export default function PageContent({
   // Why saved audio cannot be opened, when the core reports a reason.
   const [audioUnavailableReason, setAudioUnavailableReason] = useState<string | null>(null);
   const [audioCheck, setAudioCheck] = useState(0);
+  // Stop saves the audio in the background; until then there is nothing to play.
+  const audioSaving = useAudioSaving(meeting.id);
   const audioPlayer = useAudioPlayer(audioPath, meeting.id);
   const { seek, play, pause, isPlaying } = audioPlayer;
   // Review tools: follow-along, bookmarks on the timeline, and requests raised by keyboard shortcuts.
@@ -366,6 +371,12 @@ export default function PageContent({
       setAudioStatus('missing');
       return;
     }
+    // Resolved again when saving has finished.
+    if (audioSaving) {
+      setAudioUnavailableReason(null);
+      setAudioStatus('missing');
+      return;
+    }
 
     invoke<string | null>('resolve_meeting_audio_file', { meetingId: meeting.id })
       .then((path) => {
@@ -377,6 +388,8 @@ export default function PageContent({
       })
       .catch((error) => {
         console.warn('Could not resolve meeting audio file:', error);
+        // Stop is still saving this audio: show that and resolve again when it ends.
+        if (isStillSavingAudio(error)) markAudioSaving(meeting.id);
         if (!cancelled) {
           setAudioPath(null);
           setAudioUnavailableReason(typeof error === 'string' && error.trim() ? error : null);
@@ -387,7 +400,7 @@ export default function PageContent({
     return () => {
       cancelled = true;
     };
-  }, [meeting.id, meeting.folder_path, audioCheck]);
+  }, [meeting.id, meeting.folder_path, audioCheck, audioSaving]);
 
   const handleTimelineSeek = useCallback((seconds: number) => {
     void seek(seconds);
@@ -466,6 +479,7 @@ export default function PageContent({
         getMarkdown={getSummaryMarkdown} onOpenFolder={meetingOperations.handleOpenMeetingFolder}
         attendance={<SavedMeetingAttendance key={meeting.id} meetingId={meeting.id} createdAt={meeting.created_at}
           durationSeconds={audioPlayer.duration || undefined} disabled={summaryBusy} />} />
+      {audioSaving && !isAudioReady && <AudioSavingNotice />}
       {isAudioReady && (
         <SpeakerLaneTimeline
           bindings={playerBindings}
@@ -523,6 +537,7 @@ export default function PageContent({
           meetingFolderPath={hasRecordingFolder ? meeting.folder_path : null}
           audioStatus={audioStatus}
           audioUnavailableReason={audioUnavailableReason}
+          audioSaving={audioSaving}
           audioError={audioPlayer.error}
           onRetryAudio={hasRecordingFolder ? () => setAudioCheck(check => check + 1) : undefined}
           isLoadingTranscript={isLoadingTranscript}

@@ -66,12 +66,13 @@ export function recordingBlocksAutoSummary(value?: Partial<RecordingOutcome> | n
 
 /**
  * Recovery text for a saved meeting. Pass `includeCapture: false` where the
- * capture loss is shown by its own notice with amount and position.
+ * capture loss is shown by its own notice with amount and position, and
+ * `audioPending` while the audio is still being saved in the background.
  */
 export function recordingRecoveryMessage(
   value: RecordingOutcome,
   audioSaved?: boolean,
-  { includeCapture = true }: { includeCapture?: boolean } = {},
+  { includeCapture = true, audioPending = false }: { includeCapture?: boolean; audioPending?: boolean } = {},
 ): string | null {
   const messages: string[] = [];
   if (value.recovery_files_elsewhere) {
@@ -88,7 +89,9 @@ export function recordingRecoveryMessage(
     if (remaining > 0) {
       messages.push(`Stop left ${remaining} speech ${remaining === 1 ? 'segment' : 'segments'} unfinished.`);
     }
-    if (audioSaved) {
+    if (audioPending && !value.audio_save_failed) {
+      messages.push('Use Retranscribe when the audio has been saved.');
+    } else if (audioSaved) {
       messages.push(remaining > 0
         ? 'Use Retranscribe to process the saved audio.'
         : 'Use Retranscribe to process the saved audio before relying on notes or exports.');
@@ -102,4 +105,15 @@ export function recordingRecoveryMessage(
     messages.push('Some recording details or transcript backup files could not be saved. Review the library transcript and keep the meeting folder.');
   }
   return messages.length ? messages.join(' ') : null;
+}
+
+/**
+ * The review banner of a saved meeting. While the audio is still being saved
+ * in the background, the library's "audio not saved" mark is not a failure.
+ */
+export function meetingRecoveryWarning(value: RecordingOutcome, { audioSaving = false }: { audioSaving?: boolean } = {}): string | null {
+  const shown = audioSaving ? { ...value, audio_save_failed: false } : value;
+  // Capture loss has its own notice with amount, position and review.
+  const warning = recordingRecoveryMessage(shown, undefined, { includeCapture: false, audioPending: audioSaving });
+  return warning && recordingBlocksAutoSummary(shown) ? `${warning} Automatic notes are paused.` : warning;
 }

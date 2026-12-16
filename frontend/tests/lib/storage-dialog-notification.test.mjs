@@ -43,6 +43,7 @@ function setupProvider(t, { openFolderFails = false } = {}) {
   const hooks = createHookHarness();
   const events = new Map();
   const toasts = [];
+  const routes = [];
   const recordingCalls = [];
   const storageDialogCalls = [];
   const previousWindow = globalThis.window;
@@ -63,6 +64,7 @@ function setupProvider(t, { openFolderFails = false } = {}) {
       dismiss: () => {},
     } },
     '@/hooks/useRecordingStop': { useRecordingStop: () => {} },
+    'next/navigation': { useRouter: () => ({ push: route => routes.push(route) }) },
     '@/contexts/RecordingStateContext': {
       useRecordingState: () => ({
         isRecording: true, isStopping: false, status: 'RECORDING',

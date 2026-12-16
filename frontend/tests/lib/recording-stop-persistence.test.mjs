@@ -46,7 +46,9 @@ test('a drain timeout reports actual audio retention after finalization', () => 
   const stop = source.slice(source.indexOf('async fn stop_recording_session'), source.indexOf('async fn stop_audio_capture'));
   const finalize = source.slice(source.indexOf('async fn finalize_recording_files'), source.indexOf('async fn commit_stopped_recording'));
   assert.match(finalize, /\.save_recording_only\([\s\S]*audio_saved = report\.audio_path\.is_some\(\)/);
-  assert.match(stop, /finalize_recording_files\([\s\S]*transcription_drain_warning\(remaining, audio_saved, audio_save_failed\)/);
+  // Audio still being saved in the background counts as kept for the warning.
+  assert.match(stop, /finalize_recording_files\([\s\S]*transcription_drain_warning\(\s*remaining,\s*audio_saved \|\| audio_pending,\s*audio_save_failed\s*\)/);
+  assert.match(source, /"The recorded audio is kept and can be retranscribed\."/);
 });
 
 test('the main window listens for transcription warnings with a shared toast ID', () => {

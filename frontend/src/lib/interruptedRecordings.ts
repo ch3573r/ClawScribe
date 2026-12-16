@@ -75,6 +75,17 @@ const DISK_PREFIX = "disk:";
 export const RECOVERY_OPEN_REQUEST = "recovery_open_requested";
 /** The value that also shows the recordings the user asked not to be asked about. */
 export const RECOVERY_OPEN_ALL = "all"; 
+/** Tells a Home page that is already shown to open the recovery dialog. */
+export const RECOVERY_OPEN_EVENT = "open-interrupted-recordings";
+
+/**
+ * Ask the home page to open Interrupted recordings: at once when it is shown,
+ * otherwise when it opens next. The caller then navigates to the home page.
+ */
+export function requestInterruptedRecordings(includeKept = false): void {
+  try { sessionStorage.setItem(RECOVERY_OPEN_REQUEST, includeKept ? RECOVERY_OPEN_ALL : "true"); } catch { /* the home page still offers them on start */ }
+  try { window.dispatchEvent(new Event(RECOVERY_OPEN_EVENT)); } catch { /* no window outside the app */ }
+}
 
 /** A folder path for comparison: slash direction, case and a trailing separator do not matter. */
 export function folderKey(path: string | null | undefined): string {

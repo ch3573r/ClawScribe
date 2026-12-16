@@ -12,7 +12,9 @@ import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
 import { listen } from '@tauri-apps/api/event';
 import type { SummaryJobSnapshot } from '@/lib/summary-job-status';
 import { createSummaryUpdates } from '@/lib/summary-updates';
-import { emptyLiveTranscriptMessage, type CaptureDetails, type RecordingOutcome, recordingBlocksAutoSummary, recordingRecoveryMessage } from '@/lib/recording-outcome';
+import { emptyLiveTranscriptMessage, meetingRecoveryWarning, type CaptureDetails, type RecordingOutcome } from '@/lib/recording-outcome';
+import { AUDIO_FINISHED_EVENT, type AudioFinishedPayload } from '@/lib/audio-saving';
+import { useAudioSaving } from '@/hooks/useAudioSaving';
 import { formatLostAudio } from '@/lib/capture-loss';
 import { CaptureLossNotice } from '@/components/MeetingDetails/CaptureLossNotice';
 
@@ -34,7 +36,7 @@ function MeetingDetailsContent() {
   const [{ snapshot: summaryJob, content: meetingSummary }, setSummaryView] = useState(emptySummaryView);
   const summaryUpdates = useMemo(() => meetingId && meetingId !== 'intro-call' ? createSummaryUpdates(meetingId) : null, [meetingId]);
   const [error, setError] = useState<string | null>(null);
-  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [capture, setCapture] = useState<{ meetingId: string; outcome: RecordingOutcome; details: CaptureDetails | null } | null>(null);
   const setCaptureReviewed = useCallback((id: string, reviewedAt: string | null) => {
     setCapture(current => current?.meetingId === id
@@ -50,14 +52,10 @@ function MeetingDetailsContent() {
         const outcome = await invoke<RecordingOutcome | null>('get_recording_outcome', { meetingId });
         if (active) {
           setCapture(outcome ? { meetingId, outcome, details: outcome.capture_details ?? null } : null);
-          // Capture loss has its own notice with amount, position and review.
-          const warning = outcome && recordingRecoveryMessage(outcome, undefined, { includeCapture: false });
-          setRecoveryMessage(warning && recordingBlocksAutoSummary(outcome)
-            ? `${warning} Automatic notes are paused.`
-            : warning);
+          setStatusUnavailable(false);
         }
       } catch {
-        if (active) setRecoveryMessage('Recording status could not be checked. Check the transcript before generating notes.');
+        if (active) setStatusUnavailable(true);
       }
     };
     void refresh();
@@ -67,12 +65,29 @@ function MeetingDetailsContent() {
     const subscriptions = [
       listen('retranscription-complete', refreshMeeting),
       listen('transcript-files-synchronized', refreshMeeting),
+      listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, event => {
+        if (!meetingId || event.payload?.meeting_id !== meetingId) return;
+        // Clear the old "not saved" mark at once so the banner does not flash
+        // before the stored outcome is read again.
+        if (event.payload.audio_saved) {
+          setCapture(current => current?.meetingId === meetingId
+            ? { ...current, outcome: { ...current.outcome, audio_save_failed: false } }
+            : current);
+        }
+        void refresh();
+      }),
     ];
     return () => {
       active = false;
       subscriptions.forEach(subscription => void subscription.then(unlisten => unlisten()).catch(() => {}));
     };
   }, [meetingId]);
+  const audioSaving = useAudioSaving(meetingId);
+  const recoveryMessage = useMemo(() => {
+    if (statusUnavailable) return 'Recording status could not be checked. Check the transcript before generating notes.';
+    const outcome = capture?.meetingId === meetingId ? capture.outcome : null;
+    return outcome ? meetingRecoveryWarning(outcome, { audioSaving }) : null;
+  }, [statusUnavailable, capture, meetingId, audioSaving]);
 
   // Use pagination hook for efficient transcript loading
   const {

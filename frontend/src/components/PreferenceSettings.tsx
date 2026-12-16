@@ -19,7 +19,7 @@ import { usePreferenceConfig, type NotificationSettings } from "@/contexts/Confi
 import { AUTO_UPDATE_CHECK_CHANGED_EVENT, loadAutoUpdateCheckEnabled, setAutoUpdateCheckEnabled } from "@/lib/updatePreferences";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useInterruptedRecordings } from "@/hooks/useInterruptedRecordings";
-import { describeScanCoverage, RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from "@/lib/interruptedRecordings";
+import { describeScanCoverage, requestInterruptedRecordings } from "@/lib/interruptedRecordings";
 import { ScanCoverageText, THOROUGH_SCAN_TEXT } from "./TranscriptRecovery/ScanCoverageText";
 
 type FolderKind = "database" | "models" | "recordings";
@@ -72,7 +72,7 @@ export function PreferenceSettings() {
     && !recordingState.isProcessing && !recordingState.isSaving);
   const scanCoverageShown = !interrupted.scanFailed && describeScanCoverage(interrupted.coverage) !== null;
   const reviewInterrupted = (includeKept = false) => {
-    try { sessionStorage.setItem(RECOVERY_OPEN_REQUEST, includeKept ? RECOVERY_OPEN_ALL : "true"); } catch { /* the home page still offers them on start */ }
+    requestInterruptedRecordings(includeKept);
     router.push("/");
   };
 

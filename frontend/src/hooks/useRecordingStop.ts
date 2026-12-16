@@ -2,7 +2,8 @@ import { useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import type { RecordingStoppedPayload } from '@/services/recordingService';
-import { recordingOutcome, recordingRecoveryMessage } from '@/lib/recording-outcome';
+import { recordingStopNotice } from '@/lib/recording-stop-notice';
+import { markAudioSaving } from '@/hooks/useAudioSaving';
 import { useTranscriptActions } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -36,12 +37,11 @@ export function useRecordingStop() {
     void refetchMeetings();
 
     const audioOnly = payload.recording_mode === 'audio_only';
-    const outcome = recordingOutcome(payload);
-    const recoveryMessage = recordingRecoveryMessage(outcome, payload.audio_saved);
-    (recoveryMessage ? toast.warning : toast.success)(recoveryMessage ? 'Meeting saved with warnings' : 'Recording saved', {
-      description: recoveryMessage || (audioOnly
-        ? 'Audio saved. Open the meeting and choose Transcribe when ready.'
-        : `${payload.transcript_count ?? transcripts.length} transcript segments saved.`),
+    // The meeting page and lists show "still being saved", not a failed save.
+    if (payload.audio_pending) markAudioSaving(meetingId);
+    const notice = recordingStopNotice(payload, transcripts.length);
+    (notice.tone === 'warning' ? toast.warning : toast.success)(notice.title, {
+      description: notice.description,
       action: {
         label: 'View meeting',
         onClick: () => router.push(`/meeting-details?id=${meetingId}`),
