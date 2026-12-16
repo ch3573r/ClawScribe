@@ -843,6 +843,9 @@ enum TextDispatch {
         futures_util::future::BoxFuture<'static, Result<(), String>>,
     ),
     LocalOnly,
+    /// The configured route when it is on this PC: dialed directly like
+    /// `LocalOnly`, with the normal retries.
+    OnThisPc,
 }
 
 impl TextDispatch {
@@ -861,7 +864,14 @@ pub(crate) async fn dispatch_resolved_text(
     user: String,
     token: &CancellationToken,
 ) -> Result<ConfiguredTextReply, String> {
-    dispatch_text(resolved, system, user, token, TextDispatch::Configured).await
+    // A route on this PC is dialed directly: no proxy, no redirect and
+    // `localhost` pinned to this PC. Meetings kept on this PC rely on it.
+    let dispatch = if resolved.stays_on_this_pc() {
+        TextDispatch::OnThisPc
+    } else {
+        TextDispatch::Configured
+    };
+    dispatch_text(resolved, system, user, token, dispatch).await
 }
 
 pub(crate) async fn dispatch_reviewed_text(
@@ -908,12 +918,14 @@ async fn dispatch_text(
             }
             // Check the frozen execution destination before any provider can send data.
             TextDispatch::LocalOnly => (resolved.loopback_endpoint()?, true, true),
+            TextDispatch::OnThisPc => (resolved.loopback_endpoint()?, false, true),
         };
         let text = match resolved.execution {
             TextExecution::ClaudeCode(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Antigravity(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Compatible(provider) => {
-                let provider = if local_only { provider.into_loopback()? }
+                let provider = if local_only && single_attempt { provider.into_loopback()? }
+                    else if local_only { provider.into_direct_loopback()? }
                     else if single_attempt { provider.into_reviewed()? } else { provider };
                 tokio::select! {
                     biased;
@@ -923,14 +935,12 @@ async fn dispatch_text(
             }
             TextExecution::Codex(provider) => provider.run_text_prompt_cancellable(&format!("{system}\n\n{user}"), &token).await?,
             TextExecution::Generic { api_key, ollama_endpoint, app_data_dir } => {
-                let client = if single_attempt {
-                    let builder = match (local_only, endpoint.as_ref()) {
-                        (true, Some(url)) => super::request_config::direct_loopback_client(url)?,
-                        _ => super::request_config::direct_client(),
-                    };
-                    builder.http1_only().build().map_err(|_| "Cannot initialize direct connection")?
-                } else {
-                    Client::new()
+                let client = match (local_only, endpoint.as_ref()) {
+                    (true, Some(url)) => super::request_config::direct_loopback_client(url)?
+                        .http1_only().build().map_err(|_| "Cannot initialize direct connection")?,
+                    _ if single_attempt => super::request_config::direct_client()
+                        .http1_only().build().map_err(|_| "Cannot initialize direct connection")?,
+                    _ => Client::new(),
                 };
                 // For local-only Ollama, skip the metadata request that would use a general HTTP client.
                 let route = single_attempt.then_some(SummaryDispatch {

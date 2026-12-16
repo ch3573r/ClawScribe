@@ -226,6 +226,19 @@ impl OpenAICompatibleProcessingProvider {
         Ok(self)
     }
 
+    /// Dials a loopback endpoint directly (no proxy, no redirect, `localhost`
+    /// pinned to this PC) and keeps the normal retries, so a local server
+    /// that is still loading its model is asked again.
+    pub(super) fn into_direct_loopback(mut self) -> Result<Self, String> {
+        let endpoint = super::request_config::canonical_endpoint(&self.chat_completions_url())?;
+        self.client = Self::http_client(
+            super::request_config::direct_loopback_client(&endpoint)?.http1_only(),
+            self.config.timeout_seconds,
+        )?;
+        self.loopback_only = true;
+        Ok(self)
+    }
+
     pub(super) fn with_dispatch_check(
         mut self,
         check: super::request_config::DispatchCheck,

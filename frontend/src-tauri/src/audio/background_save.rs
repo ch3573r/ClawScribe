@@ -82,6 +82,13 @@ pub(crate) fn protects(path: &Path) -> bool {
         .any(|folder| super::interrupted::ActiveFolder::Folder(folder).protects(path))
 }
 
+/// Whether any audio is being saved right now. A save registers before Stop
+/// frees the recording slot, so a caller that holds the slot and sees `false`
+/// here cannot be overtaken by a new save.
+pub(crate) fn is_saving() -> bool {
+    !saving().is_empty()
+}
+
 /// Library meetings whose audio is being saved right now.
 pub(crate) fn meeting_ids() -> Vec<String> {
     saving()

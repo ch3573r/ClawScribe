@@ -1350,6 +1350,19 @@ pub struct CodexAppServerProvider {
     /// When set, every session refuses to send anything unless the runtime
     /// reports the account with this identity hash in that same session.
     required_account: Option<String>,
+    /// When set, asked before every thread and turn: an automatic run stops
+    /// once automatic notes were turned off or the destination changed.
+    dispatch_check: Option<DispatchGate>,
+}
+
+/// A dispatch check that can sit in a `Debug` provider.
+#[derive(Clone)]
+struct DispatchGate(super::request_config::DispatchCheck);
+
+impl std::fmt::Debug for DispatchGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DispatchGate")
+    }
 }
 
 pub type CodexProcessingProvider = CodexAppServerProvider;
@@ -1492,12 +1505,22 @@ impl CodexAppServerProvider {
             app_server_binary,
             codex_home,
             required_account: None,
+            dispatch_check: None,
         })
     }
 
     /// This provider, bound to the approved account for automatic notes.
     pub(crate) fn requiring_account(mut self, hash: &str) -> Self {
         self.required_account = Some(hash.to_owned());
+        self
+    }
+
+    /// This provider, asking `check` before every thread and turn it starts.
+    pub(crate) fn with_dispatch_check(
+        mut self,
+        check: super::request_config::DispatchCheck,
+    ) -> Self {
+        self.dispatch_check = Some(DispatchGate(check));
         self
     }
 
@@ -2816,6 +2839,7 @@ struct AppServerSession {
     _scratch: Option<tempfile::TempDir>,
     codex_home: Option<PathBuf>,
     required_account: Option<String>,
+    dispatch_check: Option<DispatchGate>,
     /// Saved answers are bounded in total; summary turns keep only the per-line cap.
     limit_received_bytes: bool,
     received_bytes: usize,
@@ -2936,6 +2960,7 @@ impl AppServerSession {
             _scratch: scratch,
             codex_home: provider.codex_home.clone(),
             required_account: provider.required_account.clone(),
+            dispatch_check: provider.dispatch_check.clone(),
             limit_received_bytes: false,
             received_bytes: 0,
         };
@@ -2981,6 +3006,9 @@ impl AppServerSession {
     }
 
     async fn require_authenticated(&mut self) -> Result<(), String> {
+        if let Some(gate) = &self.dispatch_check {
+            (gate.0)()?;
+        }
         let account = self.account_read().await?;
         if let Some(required) = self.required_account.as_deref() {
             // The same session that will carry the transcript must report the

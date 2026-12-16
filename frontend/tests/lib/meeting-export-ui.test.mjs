@@ -13,7 +13,7 @@ function nodes(root) {
 const text = root => typeof root === 'string' ? root : Array.isArray(root) ? root.map(text).join('') : text(root?.props?.children ?? '');
 const find = (root, type, label) => nodes(root).find(node => node.type === type && (label === undefined || text(node) === label));
 
-async function setup({ kept = false, connected = true, planner = true, todo = true, rest = false, restFailure = false, restOutcome = 'published', save = async () => 'export.docx', canOpen = true, readFailure = false, resumes = [], history = [], candidates = [], webhook = null } = {}) {
+async function setup({ kept = false, connected = true, planner = true, todo = true, rest = false, restFailure = false, restOutcome = 'published', save = async () => 'export.docx', canOpen = true, readFailure = false, resumes = [], history = [], candidates = [], webhook = null, coreKept = false, switchFailure = null } = {}) {
   const harness = createHookHarness();
   const calls = [], errors = [], notices = [];
   const draft = loadTsModule('src/lib/confluenceDraft.ts');
@@ -43,6 +43,10 @@ async function setup({ kept = false, connected = true, planner = true, todo = tr
         return save();
       }
       calls.push({ kind: command, args });
+      if (command === 'get_meeting_local_only') {
+        if (switchFailure) throw switchFailure;
+        return coreKept;
+      }
       if (command === 'send_meeting_webhook') return { outcome: 'succeeded', httpStatus: 204 };
       if (['export_local_word', 'export_local_markdown', 'export_local_subtitles'].includes(command)) return canOpen;
       if (command === 'get_meeting_export_header') {
@@ -252,7 +256,7 @@ test('Confluence does not copy a browser draft when the direct publish may have 
   const view = await setup({ rest: true, restFailure: 'Check Confluence and resolve the outcome in Export history.' });
   find(view.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
   await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
-  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_export_header', 'confluence']);
+  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
 });
 
 test('One Confluence page can be opened after a repeat or an edited draft without claiming new success', async () => {
@@ -262,7 +266,7 @@ test('One Confluence page can be opened after a repeat or an edited draft withou
     await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
     assert.deepEqual(view.notices.map(([kind, title]) => [kind, title]), [['info', headline]]);
     assert.equal(view.notices[0][2].action.label, 'Open');
-    assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_export_header', 'confluence']);
+    assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
   }
 });
 
@@ -530,10 +534,24 @@ test('Keep on this PC stops a browser-draft Confluence export opened before the 
   assert.deepEqual(view.errors, [[KEPT]]);
 });
 
+test('a browser-draft Confluence export asks the core for the switch and stops when it is on or unreadable', async () => {
+  const turnedOn = await setup({ coreKept: true });
+  find(turnedOn.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  await find(turnedOn.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(turnedOn.calls.map(call => call.kind), ['get_meeting_local_only']);
+  assert.deepEqual(turnedOn.errors, [[KEPT]]);
+
+  const unreadable = await setup({ switchFailure: 'Could not read whether this meeting is kept on this PC.' });
+  find(unreadable.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  await find(unreadable.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(unreadable.calls.map(call => call.kind), ['get_meeting_local_only']);
+  assert.deepEqual(unreadable.errors, [['Could not read whether this meeting is kept on this PC.']]);
+});
+
 test('a Keep on this PC refusal is shown unchanged and no fallback draft is copied', async () => {
   const view = await setup({ rest: true, restFailure: KEPT });
   find(view.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
   await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
-  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_export_header', 'confluence']);
+  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
   assert.deepEqual(view.errors, [[KEPT]]);
 });

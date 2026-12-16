@@ -879,6 +879,8 @@ pub async fn list_export_recovery_candidates<R: Runtime>(
     meeting_id: String,
     entry_key: String,
 ) -> Result<super::resolution::ExportCandidates, String> {
+    // Looking for the earlier export sends the meeting's title to the service.
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let scope = super::resolution::scope_for(&entry_key)?;
     let (token, tenant, user, _) = get_token_and_context(&state, scope).await?;
     let account = ExportContext {
@@ -905,6 +907,7 @@ pub async fn reconcile_meeting_export<R: Runtime>(
     confluence_destination: Option<super::confluence::ConfluenceDestination>,
 ) -> Result<(), String> {
     let _guard = export_guard()?;
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let mut ledger = load_ledger(&app, &meeting_id).await?;
     if entry_key.starts_with("confluence:") {
         let destination = confluence_destination

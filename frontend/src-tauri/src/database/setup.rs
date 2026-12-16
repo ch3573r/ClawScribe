@@ -242,12 +242,19 @@ pub fn report_startup_failure(app: &AppHandle, error: &str) {
         MessageDialogButtons::OkCancelCustom(RECOVER_BUTTON.into(), EXIT_BUTTON.into())
     };
     let choice_app = app.clone();
+    // Once a button was pressed, the fallback below must not end the process:
+    // it could fall between moving the failed database away and putting the
+    // copy in its place.
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dialog_answered = answered.clone();
     app.dialog()
         .message(message)
         .title("Recover the meeting library")
         .kind(MessageDialogKind::Error)
         .buttons(buttons)
-        .show_with_result(move |result| match startup_choice(&result, offers_restore) {
+        .show_with_result(move |result| {
+            dialog_answered.store(true, std::sync::atomic::Ordering::SeqCst);
+            match startup_choice(&result, offers_restore) {
             StartupChoice::Exit => choice_app.exit(1),
             StartupChoice::Restore => {
                 let Some((database, copy)) = copy else {
@@ -291,11 +298,15 @@ pub fn report_startup_failure(app: &AppHandle, error: &str) {
                     }
                 });
             }
+            }
         });
     // Fallback: the dialog normally ends the process (above). If it never
     // appears or is never closed, do not stay alive without a window.
-    tauri::async_runtime::spawn(async {
+    tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STARTUP_FAILURE_EXIT_AFTER).await;
+        if answered.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         log::error!("The startup error dialog was not closed in time; exiting");
         std::process::exit(1);
     });

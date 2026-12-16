@@ -68,7 +68,7 @@ import { exportMeetingSubtitles, isSubtitleFormat, subtitleFormats, type Subtitl
 import { useWebhookSettings } from "@/hooks/useWebhookSettings";
 import { canSendWebhook, webhookCommandError, webhookDeliveryMessage, type WebhookDelivery } from "@/lib/webhook";
 import { WebhookExportHistory } from "./WebhookExportHistory";
-import { fixedRefusal, KEPT_ON_THIS_PC, LOCAL_ONLY_REASON } from "@/lib/meeting-local-only";
+import { fixedRefusal, KEPT_ON_THIS_PC, LOCAL_ONLY_REASON, localOnlyError } from "@/lib/meeting-local-only";
 
 interface MeetingExportButtonsProps {
   meetingId: string;
@@ -707,11 +707,23 @@ export function MeetingExportButtons({
     }
   };
 
-  const submitDocumentExport = () => {
-    // The browser-draft Confluence path never reaches the core, so the switch is checked here too.
-    if ((documentDestination === "confluence" || documentDestination === "onedrive") && kept.current) {
-      toast.error(KEPT_ON_THIS_PC);
-      return;
+  const submitDocumentExport = async () => {
+    if (documentDestination === "confluence" || documentDestination === "onedrive") {
+      // The browser-draft Confluence path never reaches the core, so the switch is read from the
+      // core here. A switch that cannot be read stops the export.
+      let keep = kept.current;
+      if (!keep) {
+        try {
+          keep = await invoke<boolean>("get_meeting_local_only", { meetingId });
+        } catch (e) {
+          toast.error(localOnlyError(e, "load"));
+          return;
+        }
+      }
+      if (keep) {
+        toast.error(KEPT_ON_THIS_PC);
+        return;
+      }
     }
     if (documentDestination === "confluence") return exportConfluence();
     if (documentDestination === "onedrive") return exportOneDrive();

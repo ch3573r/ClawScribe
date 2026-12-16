@@ -19,6 +19,8 @@ static PREFERENCE_LOCK: Mutex<()> = Mutex::new(());
 // webview resource, so a page reload can neither strand nor release one.
 static WORK_INSTALL_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 const BUSY_MESSAGE: &str = "Wait for recording, transcription, imports, summaries, answers, or exports to finish before installing.";
+const AUDIO_SAVING_MESSAGE: &str =
+    "The audio of the last recording is still being saved. Install the update when saving has finished.";
 
 /// Admission for durable or outbound work that an installer restart would cut off.
 pub(crate) fn admit_work() -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
@@ -36,6 +38,11 @@ impl UpdateInstallPermit {
     fn acquire() -> Result<Self, String> {
         let work = WORK_INSTALL_GATE.try_write().map_err(|_| BUSY_MESSAGE)?;
         let native = crate::audio::inference::claim_job().map_err(|_| BUSY_MESSAGE)?;
+        // Stop frees the slot before the audio is encoded. The restart would
+        // cut that save off, so it counts as running work.
+        if crate::audio::background_save::is_saving() {
+            return Err(AUDIO_SAVING_MESSAGE.into());
+        }
         Ok(Self {
             _work: work,
             _native: native,

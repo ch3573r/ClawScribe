@@ -339,7 +339,8 @@ encode, verification or rename restores the flag and keeps the spool. While a
 folder is registered, recovery, discard, the recovery scan, playback and
 retranscription refuse it with "The audio is still being saved."; the
 `get_meetings_saving_audio` command lists the meetings, and
-`recording-audio-finished` reports the result. Automatic notes and the
+`recording-audio-finished` reports the result. Permanent deletion of the
+folder and installing an update are refused until the save has finished. Automatic notes and the
 recording-saved webhook start after the audio is attached. A Stop started by
 quitting waits for its task within the exit guard's deadline; quitting while an
 earlier recording's audio is saving ends the task and leaves the state above.

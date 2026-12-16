@@ -67,7 +67,10 @@ function start() {
       void refreshAudioSaving();
     }),
     listen<{ audio_pending?: boolean; meeting_id?: string | null }>('recording-stopped', ({ payload }) => {
-      if (payload?.audio_pending) markAudioSaving(payload.meeting_id);
+      if (!payload?.audio_pending) return;
+      markAudioSaving(payload.meeting_id);
+      // A short save can end before this event arrives; the core's answer is the current state.
+      void refreshAudioSaving();
     }),
   ];
   for (const subscription of subscriptions) {

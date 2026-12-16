@@ -970,6 +970,11 @@ impl SummaryService {
         let destination_is_local = match execution {
             Some(Execution::BuiltIn) => true,
             Some(Execution::Ollama { base, .. }) => super::request_config::is_loopback(base),
+            Some(Execution::Compatible(compatible)) => {
+                provider == LLMProvider::CustomOpenAI
+                    && super::request_config::canonical_endpoint(&compatible.destination().0)
+                        .is_ok_and(|endpoint| super::request_config::is_loopback(&endpoint))
+            }
             Some(_) => false,
             None => crate::library::local_only::route_is_local(
                 &provider,
@@ -987,6 +992,12 @@ impl SummaryService {
             finish_provider_error(&pool, &meeting_id, cancellation_token, &reason).await;
             return;
         }
+        // A kept meeting got this far only because the destination is on this
+        // PC. Its requests are dialed directly: no proxy, no redirect and
+        // `localhost` pinned to this PC. An unreadable switch counts as kept.
+        let kept_on_this_pc = crate::library::local_only::is_kept(&pool, &meeting_id)
+            .await
+            .unwrap_or(true);
 
         let context_hint = if let Some(Execution::Ollama { client, .. }) = execution {
             let probe = async {
@@ -1168,6 +1179,10 @@ impl SummaryService {
                 };
                 OpenAICompatibleProcessingProvider::new(provider_config)
             };
+            let openai_provider = match openai_provider {
+                Ok(provider) if kept_on_this_pc => provider.into_direct_loopback(),
+                other => other,
+            };
 
             let generation_model = openai_provider
                 .as_ref()
@@ -1286,7 +1301,10 @@ impl SummaryService {
                 Some(Execution::SignIn {
                     route: SignInRoute::Codex(bound),
                     ..
-                }) => Ok(bound.clone()),
+                }) => Ok(match check {
+                    Some(check) => bound.clone().with_dispatch_check(check.clone()),
+                    None => bound.clone(),
+                }),
                 Some(_) => Err("The authorized summary request has an invalid transport".into()),
                 None => provider_from_app(&app),
             };
@@ -1439,6 +1457,29 @@ impl SummaryService {
         let client = match execution {
             Some(Execution::Ollama { client, .. } | Execution::Standard { client, .. }) => {
                 client.clone()
+            }
+            _ if kept_on_this_pc && provider == LLMProvider::Ollama => {
+                let direct = super::request_config::canonical_endpoint(
+                    ollama_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|endpoint| !endpoint.is_empty())
+                        .unwrap_or("http://localhost:11434"),
+                )
+                .and_then(|endpoint| super::request_config::direct_loopback_client(&endpoint))
+                .and_then(|builder| {
+                    builder
+                        .build()
+                        .map_err(|_| "Could not initialize the Ollama connection".to_string())
+                });
+                match direct {
+                    Ok(client) => client,
+                    Err(reason) => {
+                        finish_provider_error(&pool, &meeting_id, cancellation_token, &reason)
+                            .await;
+                        return;
+                    }
+                }
             }
             _ => reqwest::Client::new(),
         };

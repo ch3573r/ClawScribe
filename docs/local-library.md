@@ -627,7 +627,9 @@ not only in the window:
 - automatic notes with an external provider. The meeting shows "Kept on this
   PC: no notes were requested from" the provider.
 - exports to OneNote, Planner, To Do, OneDrive, and Confluence, and opening
-  the follow-up mail draft in your mail client.
+  the follow-up mail draft in your mail client. Looking up or confirming an
+  earlier export in the export history is refused as well, because it sends
+  the meeting's title to the service.
 - webhook deliveries. The meeting's webhook history records the refusal.
 - the local assistant. Kept meetings are absent from lists and searches, a
   request by meeting ID is refused, and list results note that kept meetings
@@ -639,6 +641,8 @@ a kept recording is refused, and is checked again just before it is sent. A
 question about several meetings leaves the kept ones out, including earlier
 answers about them, and the answer ends with "Meetings kept on this PC were left
 out." With Built-in AI or a provider on this PC, kept meetings stay fully usable.
+Requests for a kept meeting to Ollama or a custom endpoint on this PC are sent
+directly: no proxy, no redirect, and `localhost` always means this PC.
 
 A refused action shows "Keep on this PC is on for this meeting, so nothing was
 sent." The switch is stored by meeting ID, so a running recording keeps it when

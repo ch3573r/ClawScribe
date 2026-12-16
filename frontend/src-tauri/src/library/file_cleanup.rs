@@ -395,6 +395,11 @@ async fn prepare(
         return Err(STILL_OWNED);
     }
     if kind == "recording" {
+        // Stop frees the recording slot before the audio is encoded, so the
+        // slot alone no longer shows that nothing writes to this folder.
+        if crate::audio::background_save::protects(Path::new(folder)) {
+            return Err(BUSY);
+        }
         let exact_marker = initial_recording_job.is_none();
         let job = match initial_recording_job {
             Some(job) => job,
