@@ -657,15 +657,18 @@ mod tests {
         );
     }
 }
+/// Saved references for a live answer. For a route that leaves this PC
+/// (`leaves_pc`), meetings kept on this PC are left out; the count is returned.
 pub(crate) async fn saved(
     pool: &SqlitePool,
     request: &AskRequest,
-) -> Result<(Option<retrieval::FrozenScope>, Vec<Passage>), String> {
+    leaves_pc: bool,
+) -> Result<(Option<retrieval::FrozenScope>, Vec<Passage>, usize), String> {
     let Some(filter) = &request.live_reference_scope else {
         if !request.search.document_ids.is_empty() {
             return Err("Select saved meetings that own the reference documents".into());
         }
-        return Ok((None, vec![]));
+        return Ok((None, vec![], 0));
     };
     if filter.all_meetings || filter.meeting_ids.is_empty() || filter.meeting_ids.len() > 64 {
         return Err("Live references require explicitly selected saved meetings".into());
@@ -693,13 +696,36 @@ pub(crate) async fn saved(
     if specified.len() != filter.meeting_ids.len() || specified != frozen.meeting_ids {
         return Err("Selected saved references changed or are unavailable".into());
     }
+    let mut frozen = frozen;
+    let mut left_out = 0;
+    if leaves_pc {
+        let (allowed, kept) =
+            crate::library::local_only::shareable(pool, frozen.meeting_ids.clone()).await?;
+        if kept > 0 {
+            left_out = kept;
+            frozen.meeting_ids = allowed;
+            if frozen.meeting_ids.is_empty() && frozen.document_ids.is_empty() {
+                return Ok((None, vec![], left_out));
+            }
+            super::document_context::validate_selection(
+                &mut *pool
+                    .acquire()
+                    .await
+                    .map_err(|_| "Reference storage unavailable")?,
+                &frozen.meeting_ids,
+                &frozen.document_ids,
+            )
+            .await
+            .map_err(|_| super::conversations::KEPT_REFERENCE.to_string())?;
+        }
+    }
     let passages = retrieval::search_channels(pool, &frozen, &search.query, None)
         .await
         .map_err(|e| e.to_string())?;
     retrieval::recheck_scope(pool, &frozen)
         .await
         .map_err(|e| e.to_string())?;
-    Ok((Some(frozen), passages))
+    Ok((Some(frozen), passages, left_out))
 }
 pub(crate) async fn recheck(
     pool: &SqlitePool,

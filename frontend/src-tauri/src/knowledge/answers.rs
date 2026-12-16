@@ -15,6 +15,10 @@ pub struct AnswerRegistry {
     inspected_prompts: std::sync::Mutex<HashMap<String, String>>,
     #[cfg(test)]
     cleanup_budget: std::sync::Mutex<Option<Duration>>,
+    /// Turns Keep on this PC on for this meeting after preparation, just
+    /// before the final pre-dispatch check.
+    #[cfg(test)]
+    keep_before_dispatch: std::sync::Mutex<Option<String>>,
 }
 struct ActiveAnswer {
     owner: String,
@@ -274,7 +278,9 @@ pub(super) async fn ask_notes(
         if resolved.note_destination()? != destination {
             return Err("The destination changed. Review this question again.".into());
         }
-        let excerpts = super::note_review::resolve(pool, &request, &references).await?;
+        let excerpts =
+            super::note_review::resolve(pool, &request, &references, resolved.stays_on_this_pc())
+                .await?;
         lease.operation_deadline = Some(resolved.deadline);
         let check_pool = pool.clone();
         let check_request = request.clone();
@@ -288,7 +294,13 @@ pub(super) async fn ask_notes(
             if fresh.note_destination()? != check_destination {
                 return Err("The destination changed. Review this question again.".into());
             }
-            super::note_review::resolve(&check_pool, &check_request, &references).await?;
+            super::note_review::resolve(
+                &check_pool,
+                &check_request,
+                &references,
+                fresh.stays_on_this_pc(),
+            )
+            .await?;
             Ok(())
         });
         ask_resolved_context(
@@ -353,6 +365,9 @@ where
     let deadline = resolved.deadline;
     let provider = llm_client::canonical_provider(&resolved.provider).to_string();
     let model = resolved.model.clone();
+    // Keep on this PC is judged on the route that will be dialed, never on a
+    // request field from the window. Reservation leaves kept meetings out.
+    let stays_on_this_pc = resolved.stays_on_this_pc();
     super::document_context::check_sharing(
         pool,
         &request.owner,
@@ -360,7 +375,7 @@ where
         !request.search.document_ids.is_empty(),
     )
     .await?;
-    let reserved = tokio::select! {biased;_=token.cancelled()=>return Err("Answer cancelled before reservation".into()),_=tokio::time::sleep_until(resolved.deadline)=>return Err("Answer deadline expired before reservation".into()),result=conversations::reserve_cancellable(pool,request,&provider,&model,token)=>result?};
+    let reserved = tokio::select! {biased;_=token.cancelled()=>return Err("Answer cancelled before reservation".into()),_=tokio::time::sleep_until(resolved.deadline)=>return Err("Answer deadline expired before reservation".into()),result=conversations::reserve_cancellable(pool,request,&provider,&model,stays_on_this_pc,token)=>result?};
     if let Some(reply) = reserved {
         return Ok(reply);
     }
@@ -521,8 +536,16 @@ where
             }
         }
     });
-    // Final source check directly precedes dispatch. The monitor also cancels
-    // provider admission waits when deletion or scope changes are detected.
+    #[cfg(test)]
+    {
+        let meeting = runtime.answers.keep_before_dispatch.lock().unwrap().take();
+        if let Some(meeting) = meeting {
+            crate::library::local_only::keep_for_test(pool, &meeting).await;
+        }
+    }
+    // Final source check directly precedes dispatch, including Keep on this
+    // PC. The monitor also cancels provider admission waits when deletion,
+    // scope or Keep on this PC changes are detected.
     tokio::select! { biased; _=token.cancelled()=>return Err("Answer cancelled".into()), _=tokio::time::sleep_until(deadline)=>return Err("Answer deadline expired".into()), result=conversations::check_ready(pool, &request.request_id, &frozen)=>result? };
     #[cfg(test)]
     {
@@ -895,6 +918,10 @@ pub fn build_prompt(
     // Retrieval is a bounded selection, never proof of archive-wide completeness.
     Ok((envelope(&rows, true), selected))
 }
+
+#[cfg(test)]
+#[path = "local_only_tests.rs"]
+mod local_only_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1460,13 +1487,16 @@ mod tests {
                 .reference
                 .clone()
         };
-        assert!(
-            super::super::note_review::resolve(&pool, &request, &[reference("other-marker")])
-                .await
-                .is_err()
-        );
+        assert!(super::super::note_review::resolve(
+            &pool,
+            &request,
+            &[reference("other-marker")],
+            true
+        )
+        .await
+        .is_err());
         let refs = vec![reference("selected")];
-        let excerpts = super::super::note_review::resolve(&pool, &request, &refs)
+        let excerpts = super::super::note_review::resolve(&pool, &request, &refs, true)
             .await
             .unwrap();
         let runtime = super::super::KnowledgeState::default();
@@ -1518,9 +1548,11 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(super::super::note_review::resolve(&pool, &request, &refs)
-            .await
-            .is_err());
+        assert!(
+            super::super::note_review::resolve(&pool, &request, &refs, true)
+                .await
+                .is_err()
+        );
     }
 
     async fn resolved(pool: &SqlitePool, dir: &std::path::Path) -> ResolvedText {

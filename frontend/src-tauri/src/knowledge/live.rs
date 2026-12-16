@@ -102,6 +102,41 @@ pub struct LiveLease {
     provider: String,
     state: Arc<LiveState>,
     pub(crate) snapshot: Option<LiveSnapshot>,
+    /// Set by the app core from the resolved route. A lease without it sends nothing.
+    pub(crate) route: Option<LiveRoute>,
+}
+/// Keep on this PC for one live request: whether the resolved route stays on
+/// this PC, and the running recording's ID, which carries the switch.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveRoute {
+    pub(crate) stays_on_this_pc: bool,
+    pub(crate) recording_id: Option<String>,
+}
+/// A route that leaves this PC sends nothing for a kept recording or a kept
+/// saved reference. Fails closed when the route or the switch is unknown.
+async fn may_leave(
+    pool: &sqlx::SqlitePool,
+    route: Option<&LiveRoute>,
+    saved: Option<&super::retrieval::FrozenScope>,
+) -> Result<(), String> {
+    use crate::library::local_only;
+    let Some(route) = route else {
+        return local_only::ensure_recording_may_leave(pool, None).await;
+    };
+    if route.stays_on_this_pc {
+        return Ok(());
+    }
+    local_only::ensure_recording_may_leave(pool, route.recording_id.as_deref()).await?;
+    if let Some(scope) = saved {
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|_| "Reference storage unavailable")?;
+        if local_only::any_kept(&mut connection, &scope.meeting_ids).await? {
+            return Err(local_only::KEPT_ON_THIS_PC.into());
+        }
+    }
+    Ok(())
 }
 pub struct LiveStartup {
     pub session_id: String,
@@ -402,6 +437,7 @@ impl LiveState {
             provider: provider.into(),
             state: self.clone(),
             snapshot: None,
+            route: None,
         })
     }
     pub fn validate(&self, lease: &LiveLease, documents: bool) -> Result<(), String> {
@@ -677,7 +713,11 @@ where
         if snapshot.segments.is_empty() {
             return Err("No finalized live transcript is available yet".into());
         }
-        let (saved_scope, saved) = super::live_context::saved(pool, &request).await?;
+        let route = lease.route.clone();
+        may_leave(pool, route.as_ref(), None).await?;
+        let leaves_pc = !route.as_ref().is_some_and(|route| route.stays_on_this_pc);
+        let (saved_scope, saved, left_out) =
+            super::live_context::saved(pool, &request, leaves_pc).await?;
         let intent = super::live_context::intent(&request.search.query);
         let mut window_coverage = None;
         let passages = if intent.uses_window() {
@@ -741,6 +781,8 @@ where
         super::live_context::recheck(pool, saved_scope.as_ref(), &selected).await?;
         load_sharing(pool, state).await?;
         state.validate(&lease, documents)?;
+        // Keep on this PC may have been turned on while this request waited.
+        may_leave(pool, route.as_ref(), saved_scope.as_ref()).await?;
         let output = dispatch(prompt, lease.token.child_token()).await?;
         if output.provider != lease.provider {
             return Err("Configured provider changed during the live request".into());
@@ -761,7 +803,15 @@ where
         let reply = AssistantReply {
             request_id: lease.request_id.clone(),
             message_id: uuid::Uuid::new_v4().to_string(),
-            content: output.text,
+            content: if left_out > 0 {
+                format!(
+                    "{}\n\n{}",
+                    output.text.trim_end(),
+                    crate::library::local_only::LEFT_OUT
+                )
+            } else {
+                output.text
+            },
             evidence: selected.iter().map(|p| p.evidence.clone()).collect(),
             evidence_metadata: selected
                 .iter()
@@ -890,6 +940,12 @@ where
     resolved.deadline = resolved.deadline.min(deadline);
     lease.deadline = resolved.deadline;
     lease.provider = llm_client::canonical_provider(&resolved.provider).into();
+    // The switch is stored under the running recording's ID; an unknown ID
+    // fails closed for a route that leaves this PC.
+    lease.route = Some(LiveRoute {
+        stays_on_this_pc: resolved.stays_on_this_pc(),
+        recording_id: crate::audio::recording_commands::calendar_recording_id(&session_id).ok(),
+    });
     let budget = resolved
         .budget
         .input(
@@ -1245,29 +1301,173 @@ mod tests {
         let lease = state.claim(&id, &request_id, "openai").unwrap();
         let mut ask = request(&id, &request_id);
         ask.search.query = "Ja".into();
-        let reply = answer(&pool, &state, ask, lease, 2048, |prompt, _| async move {
-            let envelope: serde_json::Value = serde_json::from_str(&prompt).unwrap();
-            let rows = envelope["transcript_evidence"].as_array().unwrap();
-            assert!(prompt.len() <= 2048);
-            assert!(rows
-                .iter()
-                .any(|row| row["text"] == "Release timing remains undecided."));
-            assert!(
-                rows.iter().all(|row| row["text"] != "Ja"),
-                "Final dispatch cannot turn a source affirmation into contextless evidence"
-            );
-            Ok(ConfiguredTextReply {
-                text: "Timing remains undecided [K1]".into(),
-                provider: "openai".into(),
-                model: "synthetic".into(),
-            })
-        })
+        let reply = answer(
+            &pool,
+            &state,
+            ask,
+            on_this_pc(lease),
+            2048,
+            |prompt, _| async move {
+                let envelope: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+                let rows = envelope["transcript_evidence"].as_array().unwrap();
+                assert!(prompt.len() <= 2048);
+                assert!(rows
+                    .iter()
+                    .any(|row| row["text"] == "Release timing remains undecided."));
+                assert!(
+                    rows.iter().all(|row| row["text"] != "Ja"),
+                    "Final dispatch cannot turn a source affirmation into contextless evidence"
+                );
+                Ok(ConfiguredTextReply {
+                    text: "Timing remains undecided [K1]".into(),
+                    provider: "openai".into(),
+                    model: "synthetic".into(),
+                })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(reply.evidence.len(), 1);
         assert!(
             matches!(&reply.evidence[0].locator, EvidenceLocator::Live {sequence_ids, ..} if sequence_ids == &[3])
         );
+    }
+    fn external(recording_id: Option<&str>) -> LiveRoute {
+        LiveRoute {
+            stays_on_this_pc: false,
+            recording_id: recording_id.map(str::to_owned),
+        }
+    }
+    /// Asks once with a fake provider; returns the result and whether the
+    /// provider was called.
+    async fn ask_live(
+        pool: &sqlx::SqlitePool,
+        state: &Arc<LiveState>,
+        id: &str,
+        route: Option<LiveRoute>,
+        references: &[&str],
+    ) -> (Result<AssistantReply, String>, Option<String>) {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut lease = state.claim(id, &request_id, "openai").unwrap();
+        lease.route = route;
+        let mut input = request(id, &request_id);
+        input.search.query = "launch".into();
+        if !references.is_empty() {
+            input.live_reference_scope = Some(MeetingFilter {
+                meeting_ids: references.iter().map(|id| id.to_string()).collect(),
+                ..Default::default()
+            });
+        }
+        let sent = Arc::new(std::sync::Mutex::new(None));
+        let seen = sent.clone();
+        let result = answer(
+            pool,
+            state,
+            input,
+            lease,
+            16384,
+            move |prompt, _| async move {
+                *seen.lock().unwrap() = Some(prompt);
+                Ok(ConfiguredTextReply {
+                    text: "Synthetic live answer".into(),
+                    provider: "openai".into(),
+                    model: "synthetic".into(),
+                })
+            },
+        )
+        .await;
+        let prompt = sent.lock().unwrap().take();
+        (result, prompt)
+    }
+    #[tokio::test]
+    async fn a_kept_recording_sends_nothing_to_a_route_outside_this_pc() {
+        use crate::library::local_only::{keep_for_test, KEPT_ON_THIS_PC};
+        let (state, id) = ready();
+        let pool = enabled_pool(&state).await;
+        let (result, prompt) = ask_live(
+            &pool,
+            &state,
+            &id,
+            Some(external(Some("recording-synthetic"))),
+            &[],
+        )
+        .await;
+        assert!(result.is_ok() && prompt.is_some(), "control: not kept yet");
+        keep_for_test(&pool, "recording-synthetic").await;
+        let (result, prompt) = ask_live(
+            &pool,
+            &state,
+            &id,
+            Some(external(Some("recording-synthetic"))),
+            &[],
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), KEPT_ON_THIS_PC);
+        assert!(prompt.is_none());
+        // Fail closed: no recording ID, or no route decision at all.
+        for route in [Some(external(None)), None] {
+            let (result, prompt) = ask_live(&pool, &state, &id, route, &[]).await;
+            assert!(result
+                .unwrap_err()
+                .starts_with("Could not check Keep on this PC"));
+            assert!(prompt.is_none());
+        }
+        // A route on this PC is never restricted.
+        let (result, prompt) = ask_live(&pool, &state, &id, on_this_pc_route(), &[]).await;
+        assert!(result.is_ok() && prompt.is_some());
+        sqlx::query("DROP TABLE meeting_local_only")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (result, prompt) = ask_live(
+            &pool,
+            &state,
+            &id,
+            Some(external(Some("recording-synthetic"))),
+            &[],
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .starts_with("Could not check Keep on this PC"));
+        assert!(prompt.is_none());
+    }
+    #[tokio::test]
+    async fn kept_saved_references_are_left_out_of_a_live_prompt() {
+        use crate::library::local_only::{keep_for_test, LEFT_OUT};
+        let (state, id) = ready();
+        let pool = enabled_pool(&state).await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,created_at,updated_at) VALUES
+               ('shared-meeting','Shared planning','2026-09-01','2026-09-01'),
+               ('kept-meeting','Confidential review','2026-09-02','2026-09-02');
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp) VALUES
+               ('shared-1','shared-meeting','The launch plan was approved.','00:01'),
+               ('kept-1','kept-meeting','Confidential launch figures.','00:01');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let both = ["shared-meeting", "kept-meeting"];
+        let route = || Some(external(Some("recording-synthetic")));
+        let (result, prompt) = ask_live(&pool, &state, &id, route(), &both).await;
+        assert!(prompt.unwrap().contains("Confidential launch figures"));
+        assert!(!result.unwrap().content.contains(LEFT_OUT));
+
+        keep_for_test(&pool, "kept-meeting").await;
+        let (result, prompt) = ask_live(&pool, &state, &id, route(), &both).await;
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("The launch plan was approved."));
+        assert!(!prompt.contains("Confidential"));
+        assert!(result.unwrap().content.ends_with(LEFT_OUT));
+        // Only kept references: the live transcript alone is sent.
+        let (result, prompt) = ask_live(&pool, &state, &id, route(), &["kept-meeting"]).await;
+        assert!(!prompt.unwrap().contains("Confidential"));
+        assert!(result.unwrap().content.ends_with(LEFT_OUT));
+        // On this PC the kept reference stays usable.
+        let (result, prompt) = ask_live(&pool, &state, &id, on_this_pc_route(), &both).await;
+        assert!(prompt.unwrap().contains("Confidential launch figures"));
+        assert!(!result.unwrap().content.contains(LEFT_OUT));
     }
     #[tokio::test]
     async fn dispatched_live_short_reply_preserves_source_question_metadata() {
@@ -1280,21 +1480,28 @@ mod tests {
         let lease = state.claim(&id, &request_id, "openai").unwrap();
         let mut ask = request(&id, &request_id);
         ask.search.query = "Nein".into();
-        let reply = answer(&pool, &state, ask, lease, 8192, |prompt, _| async move {
-            let envelope: serde_json::Value = serde_json::from_str(&prompt).unwrap();
-            let rows = envelope["transcript_evidence"].as_array().unwrap();
-            assert_eq!(rows[0]["text"], "Is the supplier approved?");
-            assert_eq!(rows[1]["text"], "Nein");
-            assert_eq!(
-                rows[1]["preceding_question_tag"], 1,
-                "The dispatched reply row must point at its selected source question"
-            );
-            Ok(ConfiguredTextReply {
-                text: "The supplier was rejected [K2]".into(),
-                provider: "openai".into(),
-                model: "synthetic".into(),
-            })
-        })
+        let reply = answer(
+            &pool,
+            &state,
+            ask,
+            on_this_pc(lease),
+            8192,
+            |prompt, _| async move {
+                let envelope: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+                let rows = envelope["transcript_evidence"].as_array().unwrap();
+                assert_eq!(rows[0]["text"], "Is the supplier approved?");
+                assert_eq!(rows[1]["text"], "Nein");
+                assert_eq!(
+                    rows[1]["preceding_question_tag"], 1,
+                    "The dispatched reply row must point at its selected source question"
+                );
+                Ok(ConfiguredTextReply {
+                    text: "The supplier was rejected [K2]".into(),
+                    provider: "openai".into(),
+                    model: "synthetic".into(),
+                })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(reply.evidence_metadata[1].preceding_question_tag, Some(1));
@@ -1318,6 +1525,17 @@ mod tests {
             duration: 1.,
             word_timestamps: None,
         }
+    }
+    /// A route on this PC: Keep on this PC never restricts it.
+    fn on_this_pc_route() -> Option<LiveRoute> {
+        Some(LiveRoute {
+            stays_on_this_pc: true,
+            recording_id: None,
+        })
+    }
+    fn on_this_pc(mut lease: LiveLease) -> LiveLease {
+        lease.route = on_this_pc_route();
+        lease
     }
     fn ready() -> (Arc<LiveState>, String) {
         let state = Arc::new(LiveState::default());
@@ -1546,7 +1764,7 @@ mod tests {
                 &pool,
                 &task_state,
                 request(&id, &request_id),
-                lease,
+                on_this_pc(lease),
                 8192,
                 move |_, _| async move {
                     let _ = started.send(());
@@ -1582,7 +1800,7 @@ mod tests {
                 &pool,
                 &state,
                 request(&id, &request_id),
-                lease,
+                on_this_pc(lease),
                 8192,
                 |_, _| std::future::pending::<Result<ConfiguredTextReply, String>>(),
             ),
@@ -1601,7 +1819,7 @@ mod tests {
             &pool,
             &state,
             request(&id, &request_id),
-            lease,
+            on_this_pc(lease),
             8192,
             |prompt, _| async move {
                 let value: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -1684,7 +1902,7 @@ mod tests {
                 &pool,
                 &task_state,
                 request(&id, &request_id),
-                lease,
+                on_this_pc(lease),
                 8192,
                 move |_, _| async move {
                     let _ = started.send(());
@@ -1827,9 +2045,14 @@ mod tests {
         input.search.scope = KnowledgeScope::Live {
             session_id: uuid::Uuid::new_v4().to_string(),
         };
-        assert!(answer(&pool, &state, input, lease, 8192, |_, _| async {
-            panic!("Mismatched sessions must never dispatch")
-        })
+        assert!(answer(
+            &pool,
+            &state,
+            input,
+            on_this_pc(lease),
+            8192,
+            |_, _| async { panic!("Mismatched sessions must never dispatch") }
+        )
         .await
         .is_err());
         assert!(state.history(&id).unwrap().is_empty());
@@ -1865,7 +2088,7 @@ mod tests {
             &pool,
             &state,
             request(&id, &request_id),
-            lease,
+            on_this_pc(lease),
             8192,
             move |_, _| async move {
                 let _ = changing.stop();
@@ -1904,7 +2127,7 @@ mod tests {
             &pool,
             &state,
             make_request(&request_id),
-            lease,
+            on_this_pc(lease),
             16384,
             |_, _| async { panic!("Document consent is separate from live text sharing") }
         )
@@ -1926,7 +2149,7 @@ mod tests {
             &pool,
             &state,
             make_request(&request_id),
-            lease,
+            on_this_pc(lease),
             16384,
             |prompt, _| async move {
                 let value: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -1976,9 +2199,14 @@ mod tests {
             meeting_ids: vec!["birch".into()],
             ..Default::default()
         });
-        assert!(answer(&pool, &state, foreign, lease, 16384, |_, _| async {
-            panic!("Foreign document must not reach the provider")
-        })
+        assert!(answer(
+            &pool,
+            &state,
+            foreign,
+            on_this_pc(lease),
+            16384,
+            |_, _| async { panic!("Foreign document must not reach the provider") }
+        )
         .await
         .is_err());
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -1989,7 +2217,7 @@ mod tests {
             &pool,
             &state,
             unselected,
-            lease,
+            on_this_pc(lease),
             16384,
             |prompt, _| async move {
                 let value: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -2025,16 +2253,23 @@ mod tests {
             ..Default::default()
         });
         let changed_pool = pool.clone();
-        let result = answer(&pool, &state, input, lease, 16384, move |_, _| async move {
-            super::super::documents::store::detach(&changed_pool, "aster", &document)
-                .await
-                .unwrap();
-            Ok(ConfiguredTextReply {
-                text: "Stale reference response [K2]".into(),
-                provider: "openai".into(),
-                model: "synthetic".into(),
-            })
-        })
+        let result = answer(
+            &pool,
+            &state,
+            input,
+            on_this_pc(lease),
+            16384,
+            move |_, _| async move {
+                super::super::documents::store::detach(&changed_pool, "aster", &document)
+                    .await
+                    .unwrap();
+                Ok(ConfiguredTextReply {
+                    text: "Stale reference response [K2]".into(),
+                    provider: "openai".into(),
+                    model: "synthetic".into(),
+                })
+            },
+        )
         .await;
         assert!(result.is_err());
         assert!(state.history(&id).unwrap().is_empty());
@@ -2070,7 +2305,7 @@ mod tests {
             pool,
             state,
             input,
-            state.claim(session, &request_id, "openai").unwrap(),
+            on_this_pc(state.claim(session, &request_id, "openai").unwrap()),
             16384,
             |prompt, _| async move {
                 assert!(!prompt.contains("Earlier uncited answer."));
@@ -2245,7 +2480,7 @@ mod tests {
                 &pool,
                 &state,
                 request(&id, &request_id),
-                lease,
+                on_this_pc(lease),
                 8192,
                 |_, _| async {
                     Ok(ConfiguredTextReply {
@@ -2274,7 +2509,7 @@ mod tests {
             &pool,
             &state,
             request(&id, &request_id),
-            lease,
+            on_this_pc(lease),
             8192,
             |_, _| async {
                 Ok(ConfiguredTextReply {

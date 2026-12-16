@@ -73,9 +73,17 @@ pub(crate) async fn ensure_route_allowed(
     ensure_may_leave(pool, meeting_id).await
 }
 
+/// The gate for a running recording by its recording ID. A recording whose ID
+/// cannot be read fails closed.
+pub(crate) async fn ensure_recording_may_leave(
+    pool: &SqlitePool,
+    recording_id: Option<&str>,
+) -> Result<(), String> {
+    ensure_may_leave(pool, recording_id.ok_or(UNREADABLE)?).await
+}
+
 /// Splits meeting IDs into those that may leave the PC and the number left out.
 /// For combined requests (search answers, cross-meeting chat, briefs).
-#[allow(dead_code)]
 /// The order of the remaining IDs is preserved.
 pub(crate) async fn shareable(
     pool: &SqlitePool,
@@ -95,6 +103,22 @@ pub(crate) async fn shareable(
         .collect();
     let left_out = before - allowed.len();
     Ok((allowed, left_out))
+}
+
+/// Whether any of these meetings is kept on this PC, read on the caller's
+/// connection so it can run inside a transaction. Fails closed.
+pub(crate) async fn any_kept(
+    connection: &mut sqlx::SqliteConnection,
+    meeting_ids: &[String],
+) -> Result<bool, String> {
+    let ids = serde_json::to_string(meeting_ids).map_err(|_| UNREADABLE)?;
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM meeting_local_only WHERE meeting_id IN (SELECT value FROM json_each(?)))",
+    )
+    .bind(ids)
+    .fetch_one(connection)
+    .await
+    .map_err(|_| UNREADABLE.into())
 }
 
 /// The reason a kept meeting's automatic notes were skipped.

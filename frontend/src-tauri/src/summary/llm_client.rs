@@ -827,6 +827,13 @@ impl ResolvedText {
             .map(Some)
             .ok_or_else(|| LOCAL_ONLY_DRAFT_BLOCKED.into())
     }
+
+    /// Whether the route that will be dialed stays on this PC: the built-in
+    /// model, or Ollama or a custom endpoint whose resolved endpoint is a
+    /// loopback address. Every other route counts as leaving the PC.
+    pub(crate) fn stays_on_this_pc(&self) -> bool {
+        can_be_local(&self.provider) && self.loopback_endpoint().is_ok()
+    }
 }
 
 enum TextDispatch {

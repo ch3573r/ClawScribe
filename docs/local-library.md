@@ -623,6 +623,13 @@ not only in the window:
   request by meeting ID is refused, and list results note that kept meetings
   were left out.
 
+Questions in Meeting memory, meeting chat, and live answers follow the same
+rule when the provider is outside this PC: a question about one kept meeting or
+a kept recording is refused, and is checked again just before it is sent. A
+question about several meetings leaves the kept ones out, including earlier
+answers about them, and the answer ends with "Meetings kept on this PC were left
+out." With Built-in AI or a provider on this PC, kept meetings stay fully usable.
+
 A refused action shows "Keep on this PC is on for this meeting, so nothing was
 sent." The switch is stored by meeting ID, so a running recording keeps it when
 it is saved. Moving the meeting to Trash keeps the switch; deleting it removes
