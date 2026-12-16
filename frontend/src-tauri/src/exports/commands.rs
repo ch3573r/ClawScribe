@@ -1680,8 +1680,8 @@ pub async fn export_meeting_to_onedrive_files<R: Runtime>(
     include_bookmarks: Option<bool>,
     timestamps: Option<bool>,
 ) -> Result<files::OneDriveExportResponse, String> {
-    crate::library::local_only::ensure_may_leave_app(&app, &request.meeting_id).await?;
     let _guard = export_guard()?;
+    crate::library::local_only::ensure_may_leave_app(&app, &request.meeting_id).await?;
     let (token, tenant_id, user_id, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let app_state = app.state::<crate::state::AppState>();
     let header = super::metadata::Header::load(
