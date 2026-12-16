@@ -146,6 +146,17 @@ before committing:
 | Audio/transcription | Targeted Rust tests, relevant feature build, and a real recording smoke when behavior changes |
 | Release metadata or packaging | Windows release `-CheckOnly`, version consistency, icons, and release checklist |
 
+The real recording smoke for audio changes is
+`.\scripts\capture-smoke.ps1 -ModelFolder <Parakeet model folder>` (optional
+`-Seconds`, default 75; 1800 for a long run). It needs a Windows PC with a
+microphone and an output device. It records the default devices through the
+production start and Stop while Windows speech synthesis plays fixed German and
+English sentences, then checks the saved audio, lost audio, raw-capture cleanup
+and the library entry, and reports which sentences were recognised. It uses a
+mock app in a temporary folder and leaves nothing in the user's library or app
+data. Its dry mode, `audio::capture_smoke::dry_run_without_devices`, runs in the
+normal test suite.
+
 If an existing unrelated failure prevents a command from passing, report the
 exact command and failure. Do not hide it or claim the repository is validated.
 

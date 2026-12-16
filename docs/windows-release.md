@@ -225,6 +225,35 @@ the compile, suite and fixture times in the job log and step summary.
 Tests that require a real audio output device are explicitly ignored; run those
 with `--ignored --exact` in an interactive session with the required hardware.
 
+### Capture smoke
+
+For audio changes, run the capture smoke on a Windows PC with a microphone and
+an output device, from the repository root:
+
+```powershell
+.\scripts\capture-smoke.ps1 -ModelFolder <Parakeet model folder> [-Seconds 1800]
+```
+
+It builds the library tests, places the staged encoder and runtime DLLs beside
+the test executable as the native tests do (build the app once first), and runs
+the ignored test `audio::capture_smoke::real_devices`. A mock app with
+its own temporary data folder, library and recordings folder starts a live
+recording of the default microphone and default output through the production
+start path. Windows speech synthesis plays fixed German and English sentences,
+with short replies and pauses of a few seconds, to the default output (about
+75 seconds; a longer run repeats them). The test stops through the production
+Stop, waits for the background audio save and prints one report, also written as
+`capture-smoke-report.json` in a `clawscribe-capture-smoke-*` folder under the
+temporary folder. It fails when the recording does not start, Stop does not
+return in time, the audio file is missing or more than one second shorter than
+the recorded length, the raw capture remains after a saved file, the meeting is
+missing from the temporary library, or one second or more of audio was lost.
+Recognised sentences are reported without failing. Device names appear only as
+hashed labels. It does not touch the installed app, its data folder, meeting
+library, credentials, autostart or shortcuts; delete the temporary folder after
+reading the report. Its dry mode, `dry_run_without_devices`, runs the same checks
+on the synthetic fixture in the normal suite.
+
 Trusted pull requests and pushes to `main` that touch native code, scripts or
 the native workflow run these groups automatically in **Native library tests**
 (`native-library-tests.yml`). Pull request runs test the head commit. The job

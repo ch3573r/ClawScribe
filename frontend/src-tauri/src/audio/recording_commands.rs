@@ -4235,3 +4235,127 @@ mod startup_guard_tests {
         assert!(start_allowed().is_ok());
     }
 }
+
+/// Test-only access for the capture smoke in `audio/capture_smoke.rs`. It
+/// reaches the private Stop and lifecycle state without changing them.
+#[cfg(test)]
+pub(super) mod smoke_hooks {
+    use super::*;
+
+    /// The production Stop, exactly as the stop command calls it.
+    pub(in crate::audio) async fn stop<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+        stop_recording_session(app, None, None).await
+    }
+
+    /// The pause-adjusted length of the running recording, as Stop reads it.
+    pub(in crate::audio) fn active_seconds() -> Option<f64> {
+        RECORDING
+            .recording_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(RecordingManager::get_active_recording_duration)
+    }
+
+    /// Installs a synthetic audio-only capture the way the save tests do and
+    /// returns its audio input, recording ID and folder.
+    pub(in crate::audio) fn start_fixture<R: Runtime>(
+        app: &AppHandle<R>,
+        root: std::path::PathBuf,
+    ) -> Result<
+        (
+            transcription::queue::TranscriptionQueueSender,
+            String,
+            std::path::PathBuf,
+        ),
+        String,
+    > {
+        let mut manager = RecordingManager::new();
+        let (startup, sink) = prepare_live_recording(
+            &app.state::<crate::knowledge::KnowledgeState>(),
+            &mut manager,
+            false,
+        )?;
+        let audio = manager.start_audio_fixture(root);
+        let recording_id = manager
+            .recording_id()
+            .ok_or("The fixture has no recording ID")?
+            .to_owned();
+        let folder = manager
+            .get_meeting_folder()
+            .ok_or("The fixture has no recording folder")?;
+        startup.commit();
+        store_recording_manager(manager);
+        publish_active_recording(&sink, None);
+        *RECORDING
+            .recording_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::audio::inference::claim_job()?);
+        RECORDING.live_transcription.store(false, Ordering::SeqCst);
+        RECORDING.is_recording.store(true, Ordering::SeqCst);
+        Ok((audio, recording_id, folder))
+    }
+
+    /// Clears the process-wide recording state for one smoke run and puts the
+    /// previous state back when dropped, so other tests are not disturbed.
+    pub(in crate::audio) struct Isolation {
+        manager: Option<RecordingManager>,
+        active: Option<ActiveRecording>,
+        last_outcome: Option<LastStopOutcome>,
+        job: Option<tokio::sync::OwnedSemaphorePermit>,
+        is_recording: bool,
+        live_transcription: bool,
+    }
+
+    impl Isolation {
+        pub(in crate::audio) fn take() -> Self {
+            Self {
+                manager: take_recording_for_stop(),
+                active: RECORDING
+                    .active_capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                last_outcome: RECORDING
+                    .last_stop_outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                job: RECORDING
+                    .recording_job
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+                is_recording: RECORDING.is_recording.swap(false, Ordering::SeqCst),
+                live_transcription: RECORDING.live_transcription.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl Drop for Isolation {
+        fn drop(&mut self) {
+            *RECORDING
+                .recording_manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self.manager.take();
+            *RECORDING
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self.active.take();
+            *RECORDING
+                .last_stop_outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self.last_outcome.take();
+            *RECORDING
+                .recording_job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self.job.take();
+            RECORDING
+                .is_recording
+                .store(self.is_recording, Ordering::SeqCst);
+            RECORDING
+                .live_transcription
+                .store(self.live_transcription, Ordering::SeqCst);
+        }
+    }
+}
