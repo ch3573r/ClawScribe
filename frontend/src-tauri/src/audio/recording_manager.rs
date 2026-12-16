@@ -66,6 +66,9 @@ pub struct RecordingManager {
     recording_saver: RecordingSaver,
     device_monitor: Option<AudioDeviceMonitor>,
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
+    /// The system audio preference is the system default: capture follows a
+    /// change of the default output during the recording.
+    follow_default_output: bool,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -89,7 +92,14 @@ impl RecordingManager {
             recording_saver: RecordingSaver::new(),
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
+            follow_default_output: false,
         }
+    }
+
+    /// Follow a change of the system default output while recording. Set this
+    /// only when the system audio preference is the default device.
+    pub(crate) fn set_follow_default_output(&mut self, follow: bool) {
+        self.follow_default_output = follow;
     }
 
     // Remove app handle storage for now - will be passed directly when saving
@@ -274,7 +284,11 @@ impl RecordingManager {
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {
-            if let Err(_e) = monitor.start_monitoring(microphone_device, system_device) {
+            if let Err(_e) = monitor.start_monitoring_following(
+                microphone_device,
+                system_device,
+                self.follow_default_output,
+            ) {
                 warn!("Failed to start device monitoring");
                 // Non-fatal - continue without monitoring
             } else {
@@ -351,7 +365,10 @@ impl RecordingManager {
             // Get default devices (no Bluetooth override on Windows/Linux)
             let microphone_device = match default_input_device() {
                 Ok(device) => {
-                    info!("Using default microphone: {}", device.name);
+                    info!(
+                        "Using default microphone: {}",
+                        super::device_log::label("microphone", &device.name)
+                    );
                     Some(Arc::new(device))
                 }
                 Err(_e) => {
@@ -360,9 +377,13 @@ impl RecordingManager {
                 }
             };
 
+            self.follow_default_output = cfg!(windows);
             let system_device = match default_output_device() {
                 Ok(device) => {
-                    info!("Using default system audio: {}", device.name);
+                    info!(
+                        "Using default system audio: {}",
+                        super::device_log::label("output", &device.name)
+                    );
                     Some(Arc::new(device))
                 }
                 Err(_e) => {
@@ -470,13 +491,18 @@ impl RecordingManager {
     }
 
     /// Save recording after transcription is complete
-    pub async fn save_recording_only<R: tauri::Runtime>(
+    /// Save the transcript, details and outcome. The audio is returned as a
+    /// job that encodes it after the meeting has been committed.
+    pub(super) async fn save_recording_only<R: tauri::Runtime>(
         &mut self,
         app: &tauri::AppHandle<R>,
         outcome: super::outcome::RecordingOutcome,
-    ) -> Result<super::recording_saver::RecordingSaveReport> {
+    ) -> Result<(
+        super::recording_saver::RecordingSaveReport,
+        Option<super::recording_saver::AudioJob>,
+    )> {
         self.recording_saver
-            .stop_and_save(app, self.state.get_active_recording_duration(), outcome)
+            .stop_and_prepare(app, self.state.get_active_recording_duration(), outcome)
             .await
             .map_err(anyhow::Error::msg)
     }

@@ -22,9 +22,11 @@ pub mod ffmpeg_mixer; // NEW: FFmpeg-style adaptive audio mixer
 // New simplified audio system
 pub mod async_logger;
 mod audio_spool;
+pub(crate) mod background_save;
 mod batch_audio;
 pub mod buffer_pool;
 pub mod conversation_metrics;
+pub mod device_log;
 pub mod device_monitor; // NEW: Device disconnect/reconnect monitoring
 pub mod disk_space;
 pub mod hardware_detector;

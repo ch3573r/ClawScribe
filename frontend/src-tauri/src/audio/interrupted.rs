@@ -1257,10 +1257,13 @@ pub async fn find_interrupted_recordings<R: tauri::Runtime>(
             .map(|owner| owner.id.as_str())
             .collect();
         result.recordings.retain(|recording| {
-            !recording
-                .registered_meeting_id
-                .as_deref()
-                .is_some_and(|id| trashed.contains(id))
+            // A folder whose audio is being saved in the background is not
+            // interrupted; it is offered only if that save fails.
+            !super::background_save::protects(Path::new(&recording.folder))
+                && !recording
+                    .registered_meeting_id
+                    .as_deref()
+                    .is_some_and(|id| trashed.contains(id))
                 && !cache
                     .unverified_folders
                     .contains(&folder_key(Path::new(&recording.folder)))
@@ -1437,6 +1440,9 @@ async fn repair_saved_recording<R: tauri::Runtime>(
                 })?;
             if active.protects(Path::new(&authorised)) {
                 return Err("A recording is running. Try again when it has stopped.".into());
+            }
+            if super::background_save::protects(Path::new(&authorised)) {
+                return Err(super::background_save::STILL_SAVING.into());
             }
             let registered = registered_map(rows.clone(), &roots, REGISTERED_BUDGET);
             let marker = meeting_files::read_marker(Path::new(&authorised));
@@ -1656,7 +1662,9 @@ async fn remove_legacy_checkpoints(folder: &str, audio_path: Option<&str>) {
     };
     let folder = PathBuf::from(folder);
     let _ = tokio::task::spawn_blocking(move || {
-        if super::recording_commands::active_recording_folder().protects(&folder) {
+        if super::recording_commands::active_recording_folder().protects(&folder)
+            || super::background_save::protects(&folder)
+        {
             return;
         }
         let checkpoints = folder.join(".checkpoints");
@@ -1730,6 +1738,9 @@ pub(crate) fn discard_folder(
         .map(|canonical| folder_key(&crate::database::meeting_files::plain_path(&canonical)));
     if active.protects(&path) {
         return Err("A recording is running. Try again when it has stopped.".into());
+    }
+    if super::background_save::protects(&path) {
+        return Err(super::background_save::STILL_SAVING.into());
     }
     if registered.contains_key(&key)
         || canonical_key

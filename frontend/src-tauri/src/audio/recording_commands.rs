@@ -921,6 +921,40 @@ fn publish_active_recording(
     folder
 }
 
+/// Applies one monitor event to the recording. A key left in `available` is
+/// reconnected on this pass instead of waiting for its backoff.
+fn apply_device_event(
+    manager: &mut RecordingManager,
+    event: DeviceEvent,
+    available: &mut std::collections::HashSet<(String, DeviceMonitorType)>,
+) {
+    match event {
+        DeviceEvent::DeviceDisconnected {
+            device_name,
+            device_type,
+        } => {
+            available.remove(&(device_name.clone(), device_type));
+            manager.handle_device_disconnect_event(device_name, device_type);
+        }
+        DeviceEvent::DeviceReconnected {
+            device_name,
+            device_type,
+        } => {
+            available.insert((device_name, device_type));
+        }
+        DeviceEvent::DefaultDeviceChanged {
+            device_name,
+            device_type,
+        } => {
+            // Close the old default through the reconnect path: the switch is
+            // a gap in the capture, and the new default is reopened at once.
+            manager.handle_device_disconnect_event(device_name.clone(), device_type);
+            available.insert((device_name, device_type));
+        }
+        DeviceEvent::DeviceListChanged => {}
+    }
+}
+
 fn start_health_watch(session_id: String, folder: Option<std::path::PathBuf>, live: bool) {
     let disk_session = session_id.clone();
     tokio::spawn(async move {
@@ -965,22 +999,7 @@ fn start_health_watch(session_id: String, folder: Option<std::path::PathBuf>, li
                 };
                 let mut available = std::collections::HashSet::new();
                 while let Some(event) = manager.poll_device_events() {
-                    match event {
-                        DeviceEvent::DeviceDisconnected {
-                            device_name,
-                            device_type,
-                        } => {
-                            available.remove(&(device_name.clone(), device_type));
-                            manager.handle_device_disconnect_event(device_name, device_type);
-                        }
-                        DeviceEvent::DeviceReconnected {
-                            device_name,
-                            device_type,
-                        } => {
-                            available.insert((device_name, device_type));
-                        }
-                        DeviceEvent::DeviceListChanged => {}
-                    }
+                    apply_device_event(manager, event, &mut available);
                 }
                 available
             };
@@ -1123,6 +1142,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         }
         None => default_input_device().map_err(|_| "No default microphone is available.")?,
     }));
+    // Windows only: a default-output change there is observable from the
+    // device list, and the loopback capture can reopen on the new default.
+    manager.set_follow_default_output(cfg!(windows) && preferred_system_name.is_none());
     let system_device = match preferred_system_name {
         Some(name) => Some(
             parse_audio_device(&name)
@@ -1379,6 +1401,7 @@ pub(crate) async fn start_selected_session<R: Runtime>(
     let mut manager = RecordingManager::new();
     manager.set_mode(mode);
     manager.set_summary_language(options.summary_language.as_deref());
+    manager.set_follow_default_output(cfg!(windows) && system_device_name.is_none());
 
     // Load recording preferences to check save path and auto_save setting.
     let preferences = super::recording_preferences::load_recording_preferences(&app)
@@ -1689,7 +1712,7 @@ fn transcription_drain_warning(
     audio_save_failed: bool,
 ) -> String {
     let audio = if audio_saved {
-        "The recorded audio was saved and can be retranscribed."
+        "The recorded audio is kept and can be retranscribed."
     } else if audio_save_failed {
         "The audio file could not be saved. Check the meeting for recovery options."
     } else {
@@ -1803,8 +1826,10 @@ async fn stop_recording_session<R: Runtime>(
         "Stopping audio capture...",
     );
 
+    let stop_started = Instant::now();
     let mut manager = take_recording_for_stop();
     let capture_incomplete = stop_audio_capture(&app, manager.as_mut()).await;
+    let flush_time = stop_started.elapsed();
     let transcribes = RECORDING.live_transcription.load(Ordering::SeqCst);
     if transcribes {
         _stop_state.report(
@@ -1815,7 +1840,9 @@ async fn stop_recording_session<R: Runtime>(
             "Processing remaining transcript chunks...",
         );
     }
+    let drain_started = Instant::now();
     let drain = drain_transcription(&app, &stopped_live_identity, transcribes).await;
+    let drain_time = drain_started.elapsed();
     let (mut handoff, capture_details) =
         snapshot_stopped_transcript(manager.as_ref(), &drain, transcribes, capture_incomplete);
     if transcribes {
@@ -1831,6 +1858,8 @@ async fn stop_recording_session<R: Runtime>(
             .and_then(RecordingManager::transcription_provider);
         unload_recording_model(provider).await;
     }
+    let unload_time = drain_started.elapsed().saturating_sub(drain_time);
+    let files_started = Instant::now();
     _stop_state.report(
         &app,
         &stopped_live_identity,
@@ -1844,6 +1873,7 @@ async fn stop_recording_session<R: Runtime>(
         outcome,
         audio_saved,
         finalization_returned,
+        audio_job,
     } = finalize_recording_files(
         &app,
         manager,
@@ -1853,17 +1883,41 @@ async fn stop_recording_session<R: Runtime>(
         capture_details,
     )
     .await;
+    let files_time = files_started.elapsed();
     let recording_id = handoff.as_ref().map(|(id, _, _)| id.clone());
+    // The library records the audio as not saved until the background save
+    // has attached a verified file: the state recovery already repairs.
+    let audio_pending = audio_job.is_some();
+    let library_outcome = super::outcome::RecordingOutcome {
+        audio_save_failed: outcome.audio_save_failed || audio_pending,
+        ..outcome.clone()
+    };
+    let commit_started = Instant::now();
     let calendar_edits = crate::library::recording_calendar::EDIT.lock().await;
     let (meeting_id, transcript_count) = commit_stopped_recording(
         &app,
         handoff,
         folder_path_str.as_deref(),
         meeting_name_str.as_deref(),
-        &outcome,
+        &library_outcome,
         finalization_returned,
     )
     .await;
+    let commit_time = commit_started.elapsed();
+    let audio_task = audio_job.map(|job| {
+        super::background_save::spawn(
+            app.clone(),
+            job,
+            meeting_id
+                .clone()
+                .zip(folder_path_str.clone())
+                .map(|(meeting_id, folder)| super::background_save::Commit { meeting_id, folder }),
+            super::background_save::AfterSave {
+                wake_notes: transcribes && suspend_attempt.is_none(),
+                notify_webhook: suspend_attempt.is_none(),
+            },
+        )
+    });
     let transcription_incomplete = outcome.transcription_incomplete;
     let capture_incomplete = outcome.capture_incomplete;
     let audio_save_failed = outcome.audio_save_failed;
@@ -1876,15 +1930,18 @@ async fn stop_recording_session<R: Runtime>(
         "Recording stopped; audio recovery is needed"
     } else if capture_incomplete {
         "Recording stopped; available audio was saved with capture gaps"
-    } else if transcription_incomplete && audio_saved {
+    } else if transcription_incomplete && (audio_saved || audio_pending) {
         "Recording stopped; some queued audio still needs retranscription"
     } else if transcription_incomplete {
         "Recording stopped with an incomplete transcript. No audio was saved."
+    } else if audio_pending {
+        "Recording saved to the library. The audio is still being saved."
     } else {
         "Recording saved to the library"
     };
     if let Some(remaining) = drain_timed_out {
-        let warning = transcription_drain_warning(remaining, audio_saved, audio_save_failed);
+        let warning =
+            transcription_drain_warning(remaining, audio_saved || audio_pending, audio_save_failed);
         let _ = app.emit("transcription-warning", warning);
     }
     let floating_session = stopped_live_identity
@@ -1939,7 +1996,9 @@ async fn stop_recording_session<R: Runtime>(
             "library_save_failed": library_save_failed,
             "recording_mode": if transcribes { "live" } else { "audio_only" },
             "transcription_incomplete": transcription_incomplete,
-            "audio_saved": audio_saved,
+            // Unknown until the background save reports `recording-audio-finished`.
+            "audio_saved": if audio_pending { None } else { Some(audio_saved) },
+            "audio_pending": audio_pending,
             "audio_save_failed": audio_save_failed,
             "capture_incomplete": capture_incomplete,
             "recording_files_incomplete": outcome.recording_files_incomplete
@@ -1974,9 +2033,21 @@ async fn stop_recording_session<R: Runtime>(
         }
     }
     crate::tray::update_tray_menu(&app);
+    info!(
+        "Stop timing: capture flush {} ms, transcript drain {} ms, model unload {} ms, files {} ms, library commit {} ms, recording slot held {} ms{}",
+        flush_time.as_millis(),
+        drain_time.as_millis(),
+        unload_time.as_millis(),
+        files_time.as_millis(),
+        commit_time.as_millis(),
+        stop_started.elapsed().as_millis(),
+        if audio_pending { "; audio continues in the background" } else { "" }
+    );
 
     if let Some(id) = meeting_id {
-        if suspend_attempt.is_none() {
+        // With audio still being encoded, the background save notifies and
+        // wakes notes once the verified file is attached.
+        if suspend_attempt.is_none() && !audio_pending {
             if !audio_save_failed {
                 crate::webhook::recording_saved(&app, &id);
             }
@@ -1985,6 +2056,14 @@ async fn stop_recording_session<R: Runtime>(
             }
         }
         info!("Recording stop committed to the library");
+    }
+    // A quit waits for the audio inside the exit guard's own time limit. If
+    // that runs out, the folder keeps the state recovery repairs.
+    if let Some(task) = audio_task {
+        if crate::exit_guard::exit_in_progress() {
+            info!("Waiting for the audio to be saved before quitting");
+            let _ = task.await;
+        }
     }
     Ok(true)
 }
@@ -2309,6 +2388,8 @@ struct FinalizedRecording {
     outcome: super::outcome::RecordingOutcome,
     audio_saved: bool,
     finalization_returned: bool,
+    /// Audio to encode after the library commit.
+    audio_job: Option<super::recording_saver::AudioJob>,
 }
 
 async fn finalize_recording_files<R: Runtime>(
@@ -2324,6 +2405,7 @@ async fn finalize_recording_files<R: Runtime>(
     // Perform final cleanup with the manager if available
     let mut finalization_returned = false;
     let mut audio_saved = false;
+    let mut audio_job = None;
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager {
         info!("🧹 Performing final cleanup and saving recording data");
 
@@ -2331,13 +2413,10 @@ async fn finalize_recording_files<R: Runtime>(
         let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
 
+        // The audio is encoded after the commit; this only writes the
+        // transcript snapshot, details and outcome.
         match tokio::time::timeout(
-            super::audio_spool::encode_timeout(
-                manager
-                    .get_state()
-                    .get_active_recording_duration()
-                    .unwrap_or(0.0),
-            ) + tokio::time::Duration::from_secs(120), // encoding plus bounded publication/fallback time
+            tokio::time::Duration::from_secs(120),
             manager.save_recording_only(
                 app,
                 super::outcome::RecordingOutcome {
@@ -2350,8 +2429,9 @@ async fn finalize_recording_files<R: Runtime>(
         )
         .await
         {
-            Ok(Ok(report)) => {
+            Ok(Ok((report, job))) => {
                 finalization_returned = true;
+                audio_job = job;
                 audio_saved = report.audio_path.is_some();
                 audio_save_failed |= report.outcome.audio_save_failed;
                 capture_incomplete |= report.outcome.capture_incomplete;
@@ -2414,6 +2494,7 @@ async fn finalize_recording_files<R: Runtime>(
         outcome,
         audio_saved,
         finalization_returned,
+        audio_job,
     }
 }
 
@@ -3362,8 +3443,11 @@ mod reconnect_tests {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["meeting_id"], recording_id);
             assert_eq!(events[0]["library_save_failed"], false);
-            assert_eq!(events[0]["audio_saved"], true);
+            // The audio is finished after the slot is released.
+            assert_eq!(events[0]["audio_pending"], true);
+            assert!(events[0]["audio_saved"].is_null());
         }
+        assert!(super::super::background_save::wait_idle(Duration::from_secs(30)).await);
         assert!(folder.join("audio.mp4").is_file());
 
         release.send(()).unwrap();
@@ -3506,6 +3590,303 @@ mod reconnect_tests {
                 .replace(manager),
         );
         (restore, sink)
+    }
+
+    #[test]
+    fn a_changed_default_output_marks_a_gap_and_reconnects_to_the_new_default_at_once() {
+        let (mut manager, sink) = new_recording();
+        let mut available = std::collections::HashSet::new();
+        assert!(!sink.capture.capture_incomplete());
+        apply_device_event(
+            &mut manager,
+            DeviceEvent::DefaultDeviceChanged {
+                device_name: "Synthetic headset".into(),
+                device_type: DeviceMonitorType::SystemAudio,
+            },
+            &mut available,
+        );
+        // The capture records the switch as a gap.
+        assert!(sink.capture.capture_incomplete());
+        // The system source waits for the new default, not the old device...
+        let missing = sink.capture.disconnected_devices();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0.name, "Synthetic headset");
+        assert_eq!(missing[0].1, RecordingDeviceType::System);
+        // ...and is reopened on this pass, without the reconnect backoff.
+        assert!(available.contains(&(
+            "Synthetic headset".to_string(),
+            DeviceMonitorType::SystemAudio
+        )));
+    }
+
+    use super::super::background_save::{self, test_gate};
+
+    struct SaveFixture {
+        app: tauri::App<tauri::test::MockRuntime>,
+        pool: sqlx::SqlitePool,
+        root: tempfile::TempDir,
+        finished: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn save_fixture() -> SaveFixture {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("test.sqlite");
+        let db_manager = crate::database::manager::DatabaseManager::new_isolated(
+            database.to_str().unwrap(),
+            root.path().join("absent.sqlite").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let pool = db_manager.pool().clone();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier =
+            format!("net.example.clawscribe.test.{}", uuid::Uuid::new_v4());
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .manage(crate::knowledge::KnowledgeState::default())
+            .manage(crate::state::AppState { db_manager })
+            .build(context)
+            .unwrap();
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        let received = finished.clone();
+        app.listen(background_save::FINISHED_EVENT, move |event| {
+            received
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+        SaveFixture {
+            app,
+            pool,
+            root,
+            finished,
+        }
+    }
+
+    /// Records a short synthetic capture into its own folder under `root`
+    /// and stops it. Returns the meeting id and folder.
+    async fn record_and_stop(
+        fixture: &SaveFixture,
+        name: &str,
+        gate: Option<test_gate::Gate>,
+    ) -> (String, std::path::PathBuf) {
+        let mut manager = RecordingManager::new();
+        let (startup, sink) = prepare_live_recording(
+            &fixture.app.state::<crate::knowledge::KnowledgeState>(),
+            &mut manager,
+            false,
+        )
+        .unwrap();
+        let audio = manager.start_audio_fixture(fixture.root.path().join(name));
+        let recording_id = manager.recording_id().unwrap().to_owned();
+        let folder = manager.get_meeting_folder().unwrap();
+        for chunk_id in 0..4 {
+            audio
+                .send(super::super::recording_state::AudioChunk {
+                    data: vec![0.05; 4_800],
+                    sample_rate: 48_000,
+                    timestamp: chunk_id as f64 * 0.1,
+                    chunk_id,
+                    device_type: RecordingDeviceType::Microphone,
+                })
+                .await
+                .unwrap();
+        }
+        drop(audio);
+        startup.commit();
+        store_recording_manager(manager);
+        publish_active_recording(&sink, None);
+        *RECORDING.recording_job.lock().unwrap() =
+            Some(crate::audio::inference::claim_job().expect("the recording slot is free"));
+        RECORDING.is_recording.store(true, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            test_gate::set(&folder, gate);
+        }
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(30),
+            stop_recording_session(fixture.app.handle().clone(), None, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, Ok(true));
+        (recording_id, folder)
+    }
+
+    async fn audio_save_failed(pool: &sqlx::SqlitePool, meeting_id: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT audio_save_failed FROM recording_outcomes WHERE meeting_id = ?",
+        )
+        .bind(meeting_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn has_spool(folder: &std::path::Path) -> bool {
+        std::fs::read_dir(folder.join(".audio-spool"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("chunk"))
+            })
+            .unwrap_or(false)
+    }
+
+    /// The recovery scan over the fixture root, with the library's folders.
+    async fn scan_reasons(
+        fixture: &SaveFixture,
+        folder: &std::path::Path,
+        meeting_id: &str,
+    ) -> Option<(Vec<&'static str>, Option<String>)> {
+        use super::super::interrupted::{folder_key, scan, ActiveFolder, Limits, ScanInput};
+        let roots = vec![fixture.root.path().to_owned()];
+        let registered =
+            std::collections::HashMap::from([(folder_key(folder), meeting_id.to_owned())]);
+        let ids = std::collections::HashSet::from([meeting_id.to_owned()]);
+        let deleted = std::collections::HashSet::new();
+        let result = scan(&ScanInput {
+            roots: &roots,
+            kept: &[],
+            registered: &registered,
+            registered_ids: &ids,
+            deleted: &deleted,
+            active: ActiveFolder::None,
+            limits: Limits::default(),
+        });
+        result
+            .recordings
+            .into_iter()
+            // Both fixture recordings share a folder name under different
+            // parents: match the whole folder.
+            .find(|found| folder_key(std::path::Path::new(&found.folder)) == folder_key(folder))
+            .map(|found| (found.reasons, found.registered_meeting_id))
+    }
+
+    #[tokio::test]
+    async fn stop_frees_the_slot_while_a_slow_encode_runs_and_both_meetings_finish() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let _restore = Restore(take_recording_for_stop());
+        let _flags = RestoreStopGlobals::take();
+        let fixture = save_fixture().await;
+
+        let (release, hold) = mpsc::channel::<()>();
+        let (first_id, first) =
+            record_and_stop(&fixture, "first", Some(test_gate::Gate::Hold(hold))).await;
+        // Stop has returned and the encode of the first is held.
+        assert!(RECORDING.recording_job.lock().unwrap().is_none());
+        assert!(
+            crate::audio::inference::claim_job().is_ok(),
+            "the slot is free"
+        );
+        assert!(background_save::protects(&first));
+        assert!(background_save::meeting_ids().contains(&first_id));
+        assert!(
+            audio_save_failed(&fixture.pool, &first_id).await,
+            "pending in the library"
+        );
+        assert!(!first.join("audio.mp4").exists());
+        assert!(
+            has_spool(&first),
+            "raw capture kept while the audio is pending"
+        );
+        // Playback and recovery refuse the folder instead of racing the encode.
+        let playback = crate::audio::incremental_saver::resolve_audio_file_or_recover(&first).await;
+        assert_eq!(playback.unwrap_err(), background_save::STILL_SAVING);
+        // On disk the folder is already repairable, which is what a crash now
+        // would leave; the scan command leaves it out while it is registered.
+        let (reasons, _) = scan_reasons(&fixture, &first, &first_id).await.unwrap();
+        assert_eq!(reasons, vec!["unfinished_audio"]);
+
+        // A second recording starts, writes its own folder and stops meanwhile.
+        let (second_id, second) = record_and_stop(&fixture, "second", None).await;
+        assert_ne!(first, second);
+        let finished_second = tokio::time::timeout(Duration::from_secs(30), async {
+            while !second.join("audio.mp4").is_file() || background_save::protects(&second) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            finished_second.is_ok(),
+            "the second save does not wait for the first"
+        );
+        assert!(!first.join("audio.mp4").exists());
+        assert!(has_spool(&first));
+
+        release.send(()).unwrap();
+        assert!(background_save::wait_idle(Duration::from_secs(30)).await);
+        for (id, folder) in [(&first_id, &first), (&second_id, &second)] {
+            assert!(folder.join("audio.mp4").is_file());
+            assert!(!audio_save_failed(&fixture.pool, id).await);
+            assert!(
+                !has_spool(folder),
+                "raw capture released after verified audio"
+            );
+            assert!(!folder.join(".audio-finalizing.mp4").exists());
+            assert!(scan_reasons(&fixture, folder, id).await.is_none());
+        }
+        let finished = fixture.finished.lock().unwrap();
+        assert_eq!(finished.len(), 2);
+        assert!(finished.iter().all(|event| event["audio_saved"] == true));
+    }
+
+    #[tokio::test]
+    async fn a_failed_encode_or_verification_keeps_the_capture_for_recovery() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let _restore = Restore(take_recording_for_stop());
+        let _flags = RestoreStopGlobals::take();
+        let fixture = save_fixture().await;
+
+        for (name, gate) in [
+            ("encode-fails", test_gate::Gate::FailEncode),
+            ("verify-fails", test_gate::Gate::FailVerify),
+        ] {
+            let (id, folder) = record_and_stop(&fixture, name, Some(gate)).await;
+            assert!(background_save::wait_idle(Duration::from_secs(30)).await);
+            assert!(has_spool(&folder), "{name}: raw capture kept");
+            assert!(!folder.join("audio.mp4").exists(), "{name}: no audio file");
+            assert!(!folder.join(".audio-finalizing.mp4").exists());
+            assert!(audio_save_failed(&fixture.pool, &id).await);
+            let (reasons, registered) = scan_reasons(&fixture, &folder, &id)
+                .await
+                .expect("the recovery scan offers the folder");
+            assert!(reasons.contains(&"unfinished_audio"), "{name}: {reasons:?}");
+            assert_eq!(registered.as_deref(), Some(id.as_str()));
+        }
+        let finished = fixture.finished.lock().unwrap();
+        assert_eq!(finished.len(), 2);
+        assert!(finished.iter().all(|event| event["audio_saved"] == false
+            && event["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Interrupted recordings"))));
+    }
+
+    #[tokio::test]
+    async fn a_kill_after_the_library_commit_leaves_a_repairable_meeting() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let _restore = Restore(take_recording_for_stop());
+        let _flags = RestoreStopGlobals::take();
+        let fixture = save_fixture().await;
+
+        let (id, folder) =
+            record_and_stop(&fixture, "killed", Some(test_gate::Gate::Abandon)).await;
+        assert!(background_save::wait_idle(Duration::from_secs(30)).await);
+        assert!(has_spool(&folder));
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(audio_save_failed(&fixture.pool, &id).await);
+        let (reasons, registered) = scan_reasons(&fixture, &folder, &id)
+            .await
+            .expect("the recovery scan offers the folder");
+        assert_eq!(reasons, vec!["unfinished_audio"]);
+        assert_eq!(registered.as_deref(), Some(id.as_str()));
+        // The existing recovery turns the kept capture into audio.
+        let recovered = crate::audio::incremental_saver::recover_interrupted_audio(
+            folder.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status, "success");
+        assert!(fixture.finished.lock().unwrap().is_empty());
     }
 
     async fn until(mut condition: impl FnMut() -> bool) {

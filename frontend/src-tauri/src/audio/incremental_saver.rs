@@ -10,6 +10,7 @@ const CHECKPOINT_INTERVAL_SECONDS: usize = 10;
 const CHECKPOINT_FILE_PREFIX: &str = "audio_chunk_";
 const CHECKPOINT_FILE_SUFFIX: &str = ".mp4";
 const FINAL_AUDIO_FILE: &str = "audio.mp4";
+const STAGED_AUDIO_FILE: &str = ".audio-finalizing.mp4";
 const AUDIO_FILE_CANDIDATES: &[&str] = &[
     "audio-recovered.mp4",
     "audio-recovered.wav",
@@ -49,15 +50,28 @@ impl IncrementalAudioSaver {
     ///
     /// Returns the path to the final merged audio.mp4 file
     pub async fn finalize(&mut self) -> Result<PathBuf> {
-        info!("Finalizing incremental recording...");
+        let staged = self.encode_staged().await?;
+        self.publish_staged(&staged)
+    }
 
-        let final_audio_path = self.meeting_folder.join(FINAL_AUDIO_FILE);
-        let staged = self.meeting_folder.join(".audio-finalizing.mp4");
+    /// The hidden file an encode is written to before it is published.
+    pub(super) fn staged_path(&self) -> PathBuf {
+        self.meeting_folder.join(STAGED_AUDIO_FILE)
+    }
+
+    /// Encode the raw spool (or merge legacy checkpoints) into the hidden
+    /// staged file. Nothing visible changes and no capture file is touched.
+    pub(super) async fn encode_staged(&mut self) -> Result<StagedAudio> {
+        info!("Finalizing incremental recording...");
+        let started = std::time::Instant::now();
+        let staged = self.staged_path();
+        let mut measured = None;
         if self.meeting_folder.join(".audio-spool").is_dir() {
-            match super::audio_spool::encode_capture(&self.meeting_folder, &staged) {
-                Ok((gaps, all_encoded)) => {
-                    self.capture_incomplete = gaps;
-                    self.raw_fully_encoded = all_encoded;
+            match super::audio_spool::encode_capture_measured(&self.meeting_folder, &staged) {
+                Ok(encoded) => {
+                    self.capture_incomplete = encoded.gaps;
+                    self.raw_fully_encoded = encoded.all_encoded;
+                    measured = Some(encoded);
                 }
                 Err(error) => {
                     // Old/interrupted sessions can still have usable checkpoints.
@@ -73,14 +87,63 @@ impl IncrementalAudioSaver {
         } else {
             self.merge_checkpoints(&staged).await?;
         }
-        if std::fs::metadata(&staged)?.len() == 0 {
+        let bytes = std::fs::metadata(&staged)?.len();
+        if bytes == 0 {
             return Err(anyhow!("Final audio is empty"));
         }
+        match measured {
+            Some(encoded) => info!(
+                "Audio encode took {} ms (spool read {} ms, encoder input {} ms, {} chunks, {:.1} min of audio, {} KB written)",
+                encoded.total_time.as_millis(),
+                encoded.read_time.as_millis(),
+                encoded.pipe_time.as_millis(),
+                encoded.chunks,
+                encoded.samples as f64 / f64::from(encoded.sample_rate.max(1)) / 60.0,
+                bytes / 1024
+            ),
+            None => info!(
+                "Audio checkpoint merge took {} ms ({} KB written)",
+                started.elapsed().as_millis(),
+                bytes / 1024
+            ),
+        }
+        Ok(StagedAudio {
+            path: staged,
+            gaps: self.capture_incomplete,
+            samples: measured.map(|encoded| (encoded.samples, encoded.sample_rate)),
+        })
+    }
+
+    /// Check the staged file before anything depends on it: it must cover
+    /// every sample handed to the encoder, or decode completely when it was
+    /// merged from legacy checkpoints.
+    pub(super) fn verify_staged(staged: &StagedAudio) -> bool {
+        let started = std::time::Instant::now();
+        let verified = match staged.samples {
+            Some((samples, rate)) => {
+                super::audio_spool::encoded_covers_samples(&staged.path, samples, rate)
+            }
+            None => validate_recoverable_temp_audio_file(&staged.path).is_ok(),
+        };
+        info!(
+            "Audio verification took {} ms ({})",
+            started.elapsed().as_millis(),
+            if verified { "passed" } else { "failed" }
+        );
+        verified
+    }
+
+    /// Flush and publish the staged file as `audio.mp4`, then release legacy
+    /// checkpoints the encode made redundant. The raw spool is the caller's.
+    pub(super) fn publish_staged(&mut self, staged: &StagedAudio) -> Result<PathBuf> {
+        let started = std::time::Instant::now();
+        let final_audio_path = self.meeting_folder.join(FINAL_AUDIO_FILE);
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&staged)?
+            .open(&staged.path)?
             .sync_all()?;
-        std::fs::rename(&staged, &final_audio_path)?;
+        let synced = started.elapsed();
+        std::fs::rename(&staged.path, &final_audio_path)?;
 
         // Clean up checkpoints directory
         if self.checkpoints_dir.is_dir()
@@ -91,7 +154,11 @@ impl IncrementalAudioSaver {
                 // Non-fatal - user can manually delete
             }
         }
-        info!("Finalized recording");
+        info!(
+            "Finalized recording (flush {} ms, publish {} ms)",
+            synced.as_millis(),
+            started.elapsed().saturating_sub(synced).as_millis()
+        );
 
         Ok(final_audio_path)
     }
@@ -175,6 +242,16 @@ impl IncrementalAudioSaver {
 
         Ok(())
     }
+}
+
+/// An encode that has not been published yet.
+#[derive(Clone)]
+pub(super) struct StagedAudio {
+    pub(super) path: PathBuf,
+    /// The capture had gaps that the encode filled with silence.
+    pub(super) gaps: bool,
+    /// Samples and rate handed to the encoder; `None` for a checkpoint merge.
+    samples: Option<(u64, u32)>,
 }
 
 /// Audio recovery status for transcript recovery feature
@@ -341,6 +418,11 @@ async fn inspect_audio_folder<T: Send + 'static>(
 
 /// Find an audio file, recovering it from checkpoints first when the final file is missing.
 pub async fn find_or_recover_audio_file(folder: &Path) -> Result<PathBuf> {
+    // Retranscription and speaker detection wait for a background save
+    // instead of rebuilding the audio beside it.
+    if inspect_audio_folder(folder, super::background_save::protects).await? {
+        return Err(anyhow!(super::background_save::STILL_SAVING));
+    }
     // Recovery originals are deliberately retained. Reuse the completed result;
     // an explicit Recover action can rebuild it if originals are later changed.
     let (recovered, has_spool) = inspect_audio_folder(folder, |folder| {
@@ -423,6 +505,13 @@ pub(super) async fn find_or_recover_audio_file_with_status(
 /// Resolve a meeting audio file for UI gating. Missing audio/checkpoints are not an error here.
 pub async fn resolve_audio_file_or_recover(folder: &Path) -> Result<Option<PathBuf>, String> {
     let inspect_error = |_| "Meeting audio inspection was interrupted".to_string();
+    // Playback of a meeting whose audio is being encoded waits for it.
+    if inspect_audio_folder(folder, super::background_save::protects)
+        .await
+        .map_err(inspect_error)?
+    {
+        return Err(super::background_save::STILL_SAVING.into());
+    }
     let (has_spool, existing) = inspect_audio_folder(folder, |folder| {
         let has_spool = folder.join(".audio-spool").is_dir();
         (
@@ -544,6 +633,9 @@ pub(super) async fn recover_interrupted_audio(
         let folder = Path::new(&meeting_folder);
         if super::recording_commands::active_recording_folder().protects(folder) {
             return Err("Stop recording before recovering this recording's audio.".into());
+        }
+        if super::background_save::protects(folder) {
+            return Err(super::background_save::STILL_SAVING.into());
         }
         if folder.join(".audio-spool").is_dir() {
             super::audio_spool::recover(folder)

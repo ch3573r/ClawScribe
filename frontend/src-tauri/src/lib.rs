@@ -957,6 +957,7 @@ pub fn run() {
             set_native_theme,
             get_transcription_status,
             audio::outcome::get_recording_outcome,
+            audio::background_save::get_meetings_saving_audio,
             audio::outcome::set_capture_reviewed,
             resolve_meeting_audio_file,
             whisper_engine::commands::whisper_init,

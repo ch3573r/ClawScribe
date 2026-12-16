@@ -325,6 +325,26 @@ longer alternate file cannot authorize cleanup. Publishing a recovered format
 removes the superseded recovery format only after the new file is safely written.
 The core releases recovery files only from a registered meeting folder.
 Incomplete chunks retain their originals.
+`audio/background_save.rs` finishes a stopped recording's audio after Stop has
+released the recording slot. Stop writes the transcript, stopped metadata and
+an outcome with `audio_save_failed` set, then commits the meeting with that
+flag: the state the recovery scan already lists as `unfinished_audio`. The
+background task encodes the spool into `.audio-finalizing.mp4`, verifies that
+its presentation duration covers every spooled sample, sets
+`audio_save_failed = 0` only while the meeting still owns the folder, renames
+the staged file to `audio.mp4`, writes the final outcome and status, and
+removes the spool. The library update precedes the rename, so a crash at any
+step leaves either that recoverable state or a finished meeting. A failed
+encode, verification or rename restores the flag and keeps the spool. While a
+folder is registered, recovery, discard, the recovery scan, playback and
+retranscription refuse it with "The audio is still being saved."; the
+`get_meetings_saving_audio` command lists the meetings, and
+`recording-audio-finished` reports the result. Automatic notes and the
+recording-saved webhook start after the audio is attached. A Stop started by
+quitting waits for its task within the exit guard's deadline; quitting while an
+earlier recording's audio is saving ends the task and leaves the state above.
+Each step logs its duration and sizes, never paths or names.
+
 Shared stop ownership suppresses duplicate completion events. Quit waits on the
 same native Stop with a deadline. The webview associates its cleanup with the
 stopped recording ID. If a new recording starts, delayed work from the earlier
@@ -414,6 +434,15 @@ The core wakes automatic notes after a live recording's transaction commits
 and releases the recording job. Recovery can wake the same job after it
 registers or repairs the saved recording. The summary worker reads the
 committed calendar and notes under their existing review and consent rules.
+
+`audio/device_monitor.rs` checks the recorded devices every five seconds (two
+while one is missing). When the system audio preference is the default output
+(Windows), the same pass reads the current default; a change to a listed device
+is reported as `DefaultDeviceChanged`, which the health watch handles through
+the disconnect path (gap marker, source marked missing) followed by an
+immediate reconnect to the new default. Named devices and the microphone are
+not switched. Device names in logs go through `audio/device_log.rs`, which
+prints the kind and a six-digit FNV-1a hash of the name.
 
 Home and Recording settings share one device inventory, refreshed on device
 change, window focus, and manual recheck. Home distinguishes unavailable

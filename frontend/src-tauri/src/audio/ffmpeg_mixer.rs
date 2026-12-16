@@ -111,8 +111,9 @@ impl SourceBuffer {
         let buffer_timeout = max_timeout;
 
         info!(
-            "📦 SourceBuffer created for '{}' ({:?})",
-            device_name, device_kind
+            "📦 SourceBuffer created for {} ({:?})",
+            crate::audio::device_log::label("audio", &device_name),
+            device_kind
         );
         info!("   Sample rate: {} Hz", sample_rate);
         info!(
@@ -152,15 +153,15 @@ impl SourceBuffer {
 
                 if self.device_kind.is_bluetooth() {
                     debug!(
-                        "⚠️ Gap detected in '{}': {:.1}ms (expected ~{:.1}ms)",
-                        self.device_name,
+                        "⚠️ Gap detected in {}: {:.1}ms (expected ~{:.1}ms)",
+                        crate::audio::device_log::label("audio", &self.device_name),
                         gap_duration.as_secs_f64() * 1000.0,
                         expected_duration.as_secs_f64() * 1000.0
                     );
                 } else {
                     warn!(
-                        "⚠️ Unexpected gap in wired device '{}': {:.1}ms",
-                        self.device_name,
+                        "⚠️ Unexpected gap in wired device {}: {:.1}ms",
+                        crate::audio::device_log::label("audio", &self.device_name),
                         gap_duration.as_secs_f64() * 1000.0
                     );
                 }
@@ -215,9 +216,9 @@ impl SourceBuffer {
                 self.silence_inserted_samples += silence_count as u64;
 
                 debug!(
-                    "🔇 Inserted {:.1}ms silence for '{}' (buffer underrun)",
+                    "🔇 Inserted {:.1}ms silence for {} (buffer underrun)",
                     (silence_count as f64 / self.sample_rate as f64) * 1000.0,
-                    self.device_name
+                    crate::audio::device_log::label("audio", &self.device_name)
                 );
                 break;
             }
@@ -370,12 +371,14 @@ impl FFmpegAudioMixer {
     ) -> Self {
         info!("🎛️ Creating FFmpeg Adaptive Audio Mixer");
         info!(
-            "   Microphone: '{}' ({:?})",
-            mic_device_name, mic_device_kind
+            "   Microphone: {} ({:?})",
+            crate::audio::device_log::label("microphone", &mic_device_name),
+            mic_device_kind
         );
         info!(
-            "   System Audio: '{}' ({:?})",
-            system_device_name, system_device_kind
+            "   System Audio: {} ({:?})",
+            crate::audio::device_log::label("output", &system_device_name),
+            system_device_kind
         );
         info!("   Sample Rate: {} Hz", sample_rate);
 

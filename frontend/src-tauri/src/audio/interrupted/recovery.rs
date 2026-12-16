@@ -100,6 +100,9 @@ pub(crate) async fn recover_interrupted_recording<R: Runtime>(
             if active_folder.protects(path) {
                 return Err("A recording is running. Try again when it has stopped.".into());
             }
+            if crate::audio::background_save::protects(path) {
+                return Err(crate::audio::background_save::STILL_SAVING.into());
+            }
             let registered = registered_map(rows.clone(), &roots, REGISTERED_BUDGET);
             let marker = meeting_files::read_marker(path);
             let key = folder_key(path);

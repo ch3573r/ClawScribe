@@ -354,7 +354,9 @@ impl AudioStream {
     ) -> Result<Self> {
         info!(
             "🎵 Stream: Creating audio stream for device: {} with backend: {:?}, device_type: {:?}",
-            device.name, backend_type, device_type
+            crate::audio::device_log::label("audio", &device.name),
+            backend_type,
+            device_type
         );
 
         // For system audio devices, use the selected backend
@@ -401,7 +403,8 @@ impl AudioStream {
 
         info!(
             "🎵 Stream: Using CPAL backend ({}) for device: {}",
-            backend_name, device.name
+            backend_name,
+            crate::audio::device_log::label("audio", &device.name)
         );
         Self::create_cpal_stream(device, state, device_type, recording_sender).await
     }
@@ -413,7 +416,10 @@ impl AudioStream {
         device_type: DeviceType,
         _recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
-        info!("Creating CPAL stream for device: {}", device.name);
+        info!(
+            "Creating CPAL stream for device: {}",
+            crate::audio::device_log::label("audio", &device.name)
+        );
 
         // Get the underlying cpal device and config
         let (cpal_device, config) = get_device_and_config(&device).await?;
@@ -439,7 +445,10 @@ impl AudioStream {
 
         // Start the stream
         stream.play()?;
-        info!("CPAL stream started for device: {}", device.name);
+        info!(
+            "CPAL stream started for device: {}",
+            crate::audio::device_log::label("audio", &device.name)
+        );
 
         Ok(Self {
             device,
@@ -457,7 +466,7 @@ impl AudioStream {
     ) -> Result<Self> {
         info!(
             "🔊 Stream: Creating Core Audio stream for device: {}",
-            device.name
+            crate::audio::device_log::label("audio", &device.name)
         );
 
         // Create Core Audio capture
@@ -506,7 +515,7 @@ impl AudioStream {
 
                 info!(
                     "✅ Stream: Core Audio processing task started for {}",
-                    device_name
+                    crate::audio::device_log::label("audio", &device_name)
                 );
 
                 let mut _sample_count = 0u64;
@@ -534,14 +543,14 @@ impl AudioStream {
 
                 info!(
                     "⚠️ Stream: Core Audio processing task ended for {}",
-                    device_name
+                    crate::audio::device_log::label("audio", &device_name)
                 );
             }
         });
 
         info!(
             "✅ Stream: Core Audio stream fully initialized for device: {}",
-            device.name
+            crate::audio::device_log::label("audio", &device.name)
         );
 
         Ok(Self {
@@ -646,7 +655,10 @@ impl AudioStream {
 
     /// Stop the stream
     pub fn stop(self) -> Result<()> {
-        info!("Stopping audio stream for device: {}", self.device.name);
+        info!(
+            "Stopping audio stream for device: {}",
+            crate::audio::device_log::label("audio", &self.device.name)
+        );
 
         match self.backend {
             StreamBackend::Cpal(stream) => {

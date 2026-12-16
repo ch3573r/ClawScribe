@@ -62,7 +62,10 @@ pub fn log_device_capabilities(
     info!("║ Audio Device Diagnostics                                  ║");
     info!("╠═══════════════════════════════════════════════════════════╣");
     info!("  Platform:          {}", std::env::consts::OS);
-    info!("  Device Name:       {}", device.name);
+    info!(
+        "  Device Name:       {}",
+        crate::audio::device_log::label("audio", &device.name)
+    );
     info!("  Device Type:       {:?}", device.device_type);
     info!("  Detected Kind:     {:?}", detected_kind);
     info!("  ───────────────────────────────────────────────────────────");
@@ -178,7 +181,10 @@ fn log_macos_specific_info(_device: &AudioDevice, _config: &SupportedStreamConfi
 #[cfg(target_os = "windows")]
 fn log_windows_specific_info(device: &AudioDevice, _config: &SupportedStreamConfig) {
     info!("  Windows-Specific:");
-    info!("    Device Name:     {}", device.name);
+    info!(
+        "    Device Name:     {}",
+        crate::audio::device_log::label("audio", &device.name)
+    );
 
     // Check if WASAPI naming patterns detected
     let name_lower = device.name.to_lowercase();
@@ -195,7 +201,10 @@ fn log_windows_specific_info(device: &AudioDevice, _config: &SupportedStreamConf
 #[cfg(target_os = "linux")]
 fn log_linux_specific_info(device: &AudioDevice, _config: &SupportedStreamConfig) {
     info!("  Linux-Specific:");
-    info!("    Device Name:     {}", device.name);
+    info!(
+        "    Device Name:     {}",
+        crate::audio::device_log::label("audio", &device.name)
+    );
 
     // Check for BlueZ/PulseAudio patterns
     let name_lower = device.name.to_lowercase();
@@ -225,8 +234,13 @@ pub fn log_detection_summary(
     let max_ms_val = max_ms.as_secs_f64() * 1000.0;
 
     info!(
-        "📊 Device '{}': {:?} → Timeout: {:.0}-{:.0}ms (buffer: {}@{}Hz)",
-        device_name, detected_kind, min_ms_val, max_ms_val, buffer_size, sample_rate
+        "📊 Device {}: {:?} → Timeout: {:.0}-{:.0}ms (buffer: {}@{}Hz)",
+        crate::audio::device_log::label("audio", &device_name),
+        detected_kind,
+        min_ms_val,
+        max_ms_val,
+        buffer_size,
+        sample_rate
     );
 }
 
@@ -242,8 +256,9 @@ pub fn log_buffer_health(
 
     if buffer_utilization > 80.0 {
         warn!(
-            "⚠️ HIGH BUFFER UTILIZATION: '{}' ({:?})",
-            device_name, device_kind
+            "⚠️ HIGH BUFFER UTILIZATION: {} ({:?})",
+            crate::audio::device_log::label("audio", &device_name),
+            device_kind
         );
         warn!(
             "   Current: {} / {} samples ({:.1}%)",
@@ -256,7 +271,11 @@ pub fn log_buffer_health(
             warn!("   Consider moving closer to reduce wireless interference");
         }
     } else if current_buffer_size == 0 && dropped_frames > 0 {
-        warn!("⚠️ BUFFER UNDERRUN: '{}' ({:?})", device_name, device_kind);
+        warn!(
+            "⚠️ BUFFER UNDERRUN: {} ({:?})",
+            crate::audio::device_log::label("audio", &device_name),
+            device_kind
+        );
         warn!("   Dropped frames: {}", dropped_frames);
     }
 }

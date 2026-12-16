@@ -757,8 +757,12 @@ impl AudioCapture {
         if needs_resampling {
             warn!("⚠️ SAMPLE RATE MISMATCH DETECTED ⚠️");
             warn!(
-                "🔄 [{:?}] Audio device '{}' ({:?}) reports {} Hz (pipeline expects {} Hz)",
-                device_type, device.name, device_kind, sample_rate, TARGET_SAMPLE_RATE
+                "🔄 [{:?}] Audio device {} ({:?}) reports {} Hz (pipeline expects {} Hz)",
+                device_type,
+                crate::audio::device_log::label("audio", &device.name),
+                device_kind,
+                sample_rate,
+                TARGET_SAMPLE_RATE
             );
             warn!(
                 "🔄 Automatic resampling will be applied: {} Hz → {} Hz",
@@ -781,8 +785,11 @@ impl AudioCapture {
             info!("   Resampling strategy: {}", strategy);
         } else {
             info!(
-                "✅ [{:?}] Audio device '{}' ({:?}) uses {} Hz (matches pipeline)",
-                device_type, device.name, device_kind, sample_rate
+                "✅ [{:?}] Audio device {} ({:?}) uses {} Hz (matches pipeline)",
+                device_type,
+                crate::audio::device_log::label("audio", &device.name),
+                device_kind,
+                sample_rate
             );
         }
 
@@ -796,7 +803,7 @@ impl AudioCapture {
             let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
                 match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
                     Ok(processor) => {
-                        info!("✅ RNNoise noise suppression ENABLED for microphone '{}' (10-15 dB reduction)", device.name);
+                        info!("✅ RNNoise noise suppression ENABLED for microphone {} (10-15 dB reduction)", crate::audio::device_log::label("microphone", &device.name));
                         Some(processor)
                     }
                     Err(e) => {
@@ -805,7 +812,7 @@ impl AudioCapture {
                     }
                 }
             } else {
-                info!("ℹ️ RNNoise noise suppression DISABLED for microphone '{}' (flag: RNNOISE_APPLY_ENABLED=false)", device.name);
+                info!("ℹ️ RNNoise noise suppression DISABLED for microphone {} (flag: RNNOISE_APPLY_ENABLED=false)", crate::audio::device_log::label("microphone", &device.name));
                 info!("   Whisper handles noise well internally - RNNoise is optional");
                 None
             };
@@ -814,8 +821,8 @@ impl AudioCapture {
             let hpf = {
                 let filter = HighPassFilter::new(TARGET_SAMPLE_RATE, 80.0);
                 info!(
-                    "✅ High-pass filter initialized for microphone '{}' (cutoff: 80 Hz)",
-                    device.name
+                    "✅ High-pass filter initialized for microphone {} (cutoff: 80 Hz)",
+                    crate::audio::device_log::label("microphone", &device.name)
                 );
                 Some(filter)
             };
@@ -824,8 +831,8 @@ impl AudioCapture {
             let norm = match LoudnessNormalizer::new(1, TARGET_SAMPLE_RATE) {
                 Ok(normalizer) => {
                     info!(
-                        "✅ EBU R128 normalizer initialized for microphone '{}' (target: -23 LUFS)",
-                        device.name
+                        "✅ EBU R128 normalizer initialized for microphone {} (target: -23 LUFS)",
+                        crate::audio::device_log::label("microphone", &device.name)
                     );
                     Some(normalizer)
                 }
@@ -842,8 +849,8 @@ impl AudioCapture {
         } else {
             // System audio: no enhancement needed
             info!(
-                "ℹ️ System audio '{}' captured raw (no enhancement)",
-                device.name
+                "ℹ️ System audio {} captured raw (no enhancement)",
+                crate::audio::device_log::label("output", &device.name)
             );
             (None, None, None)
         };
@@ -885,8 +892,11 @@ impl AudioCapture {
             ) {
                 Ok(resampler) => {
                     info!(
-                        "✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz, chunk_size={})",
-                        device.name, sample_rate, TARGET_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE
+                        "✅ Persistent resampler initialized for {} ({}Hz → {}Hz, chunk_size={})",
+                        crate::audio::device_log::label("audio", &device.name),
+                        sample_rate,
+                        TARGET_SAMPLE_RATE,
+                        RESAMPLER_CHUNK_SIZE
                     );
                     info!("   Buffering enabled for variable-size chunks (e.g., 320, 512, 1024, etc.)");
                     Some(resampler)
@@ -1109,7 +1119,11 @@ impl AudioCapture {
         if !self.state.is_recording() {
             return;
         }
-        error!("Audio stream error for {}: {}", self.device.name, error);
+        error!(
+            "Audio stream error for {}: {}",
+            crate::audio::device_log::label("audio", &self.device.name),
+            error
+        );
 
         let error_str = error.to_string().to_lowercase();
 
@@ -1121,7 +1135,10 @@ impl AudioCapture {
             || error_str.contains("device unavailable")
             || error_str.contains("device removed")
         {
-            warn!("🔌 Device disconnect detected for: {}", self.device.name);
+            warn!(
+                "🔌 Device disconnect detected for: {}",
+                crate::audio::device_log::label("audio", &self.device.name)
+            );
             AudioError::DeviceDisconnected
         } else if error_str.contains("permission") || error_str.contains("access denied") {
             AudioError::PermissionDenied
@@ -1192,14 +1209,14 @@ impl AudioPipeline {
         // Log device characteristics for adaptive buffering
         info!("🎛️ AudioPipeline initializing with device characteristics:");
         info!(
-            "   Mic: '{}' ({:?}) - Buffer: {:?}",
-            mic_device_name,
+            "   Mic: {} ({:?}) - Buffer: {:?}",
+            crate::audio::device_log::label("microphone", &mic_device_name),
             mic_device_kind,
             mic_device_kind.buffer_timeout()
         );
         info!(
-            "   System: '{}' ({:?}) - Buffer: {:?}",
-            system_device_name,
+            "   System: {} ({:?}) - Buffer: {:?}",
+            crate::audio::device_log::label("output", &system_device_name),
             system_device_kind,
             system_device_kind.buffer_timeout()
         );
@@ -1715,12 +1732,14 @@ impl AudioPipelineManager {
         // Log device information for adaptive buffering
         info!("🎙️ Starting pipeline with device info:");
         info!(
-            "   Microphone: '{}' ({:?})",
-            mic_device_name, mic_device_kind
+            "   Microphone: {} ({:?})",
+            crate::audio::device_log::label("microphone", &mic_device_name),
+            mic_device_kind
         );
         info!(
-            "   System Audio: '{}' ({:?})",
-            system_device_name, system_device_kind
+            "   System Audio: {} ({:?})",
+            crate::audio::device_log::label("output", &system_device_name),
+            system_device_kind
         );
 
         // Create audio processing channel

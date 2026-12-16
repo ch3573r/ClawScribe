@@ -56,7 +56,10 @@ pub fn find_builtin_input_device() -> Result<Option<AudioDevice>> {
                         continue; // Skip Bluetooth devices
                     }
 
-                    info!("🎤 Found built-in microphone: '{}'", name);
+                    info!(
+                        "🎤 Found built-in microphone: {}",
+                        crate::audio::device_log::label("microphone", &name)
+                    );
                     return Ok(Some(AudioDevice::new(name, DeviceType::Input)));
                 }
             }

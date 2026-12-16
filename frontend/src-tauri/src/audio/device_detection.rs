@@ -35,7 +35,10 @@ impl InputDeviceKind {
     /// # Returns
     /// The detected device kind
     pub fn detect(device_name: &str, buffer_size: u32, sample_rate: u32) -> Self {
-        info!("🔍 Detecting device type for: '{}'", device_name);
+        info!(
+            "🔍 Detecting device type for: {}",
+            crate::audio::device_log::label("audio", &device_name)
+        );
 
         // Layer 1: Platform-specific native detection (highest accuracy)
         #[cfg(target_os = "macos")]
@@ -64,7 +67,7 @@ impl InputDeviceKind {
         }
 
         // Default: Unknown (conservative - treat as Bluetooth)
-        warn!("⚠️ Could not determine device type for '{}', using conservative (Bluetooth-like) settings", device_name);
+        warn!("⚠️ Could not determine device type for {}, using conservative (Bluetooth-like) settings", crate::audio::device_log::label("audio", &device_name));
         InputDeviceKind::Unknown
     }
 
@@ -126,8 +129,9 @@ impl InputDeviceKind {
         for pattern in TIER1_BLUETOOTH_PATTERNS {
             if name_lower.contains(pattern) {
                 info!(
-                    "🎧 Tier 1 Bluetooth pattern matched: '{}' (pattern: '{}')",
-                    device_name, pattern
+                    "🎧 Tier 1 Bluetooth pattern matched: {} (pattern: {})",
+                    crate::audio::device_log::label("audio", &device_name),
+                    pattern
                 );
                 return Some(InputDeviceKind::Bluetooth);
             }
@@ -149,8 +153,9 @@ impl InputDeviceKind {
         for pattern in TIER2_BLUETOOTH_PATTERNS {
             if name_lower.contains(pattern) {
                 info!(
-                    "🎧 Tier 2 Bluetooth pattern matched: '{}' (pattern: '{}')",
-                    device_name, pattern
+                    "🎧 Tier 2 Bluetooth pattern matched: {} (pattern: {})",
+                    crate::audio::device_log::label("audio", &device_name),
+                    pattern
                 );
                 return Some(InputDeviceKind::Bluetooth);
             }
@@ -166,8 +171,9 @@ impl InputDeviceKind {
         for pattern in TIER3_BLUETOOTH_PATTERNS {
             if name_lower.contains(pattern) {
                 warn!(
-                    "⚠️ Tier 3 Bluetooth pattern matched: '{}' (pattern: '{}') - lower confidence",
-                    device_name, pattern
+                    "⚠️ Tier 3 Bluetooth pattern matched: {} (pattern: {}) - lower confidence",
+                    crate::audio::device_log::label("audio", &device_name),
+                    pattern
                 );
                 return Some(InputDeviceKind::Bluetooth);
             }
@@ -180,8 +186,9 @@ impl InputDeviceKind {
         for pattern in VIRTUAL_DEVICE_PATTERNS {
             if name_lower.contains(pattern) {
                 info!(
-                    "🔌 Virtual audio device detected: '{}' (pattern: '{}') - treating as Wired",
-                    device_name, pattern
+                    "🔌 Virtual audio device detected: {} (pattern: {}) - treating as Wired",
+                    crate::audio::device_log::label("audio", &device_name),
+                    pattern
                 );
                 return Some(InputDeviceKind::Wired);
             }
@@ -262,33 +269,37 @@ impl InputDeviceKind {
             match transport {
                 DeviceTransportType::BLUETOOTH => {
                     info!(
-                        "✅ macOS Core Audio: Bluetooth detected for '{}'",
-                        device_name
+                        "✅ macOS Core Audio: Bluetooth detected for {}",
+                        crate::audio::device_log::label("audio", &device_name)
                     );
                     return Some(InputDeviceKind::Bluetooth);
                 }
                 DeviceTransportType::BLUETOOTH_LE => {
                     info!(
-                        "✅ macOS Core Audio: Bluetooth LE detected for '{}'",
-                        device_name
+                        "✅ macOS Core Audio: Bluetooth LE detected for {}",
+                        crate::audio::device_log::label("audio", &device_name)
                     );
                     return Some(InputDeviceKind::Bluetooth);
                 }
                 DeviceTransportType::USB => {
-                    info!("✅ macOS Core Audio: USB detected for '{}'", device_name);
+                    info!(
+                        "✅ macOS Core Audio: USB detected for {}",
+                        crate::audio::device_log::label("audio", &device_name)
+                    );
                     return Some(InputDeviceKind::Wired);
                 }
                 DeviceTransportType::BUILT_IN => {
                     info!(
-                        "✅ macOS Core Audio: Built-in detected for '{}'",
-                        device_name
+                        "✅ macOS Core Audio: Built-in detected for {}",
+                        crate::audio::device_log::label("audio", &device_name)
                     );
                     return Some(InputDeviceKind::Wired);
                 }
                 _ => {
                     debug!(
-                        "macOS Core Audio: Unknown transport type for '{}': {:?}",
-                        device_name, transport
+                        "macOS Core Audio: Unknown transport type for {}: {:?}",
+                        crate::audio::device_log::label("audio", &device_name),
+                        transport
                     );
                 }
             }
@@ -314,8 +325,8 @@ impl InputDeviceKind {
         // Pattern 1: "Bluetooth Audio (Device Name)"
         if name_lower.starts_with("bluetooth audio") {
             info!(
-                "✅ Windows WASAPI: Bluetooth Audio prefix detected for '{}'",
-                device_name
+                "✅ Windows WASAPI: Bluetooth Audio prefix detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Bluetooth);
         }
@@ -323,8 +334,8 @@ impl InputDeviceKind {
         // Pattern 2: "Bluetooth Hands-Free Audio"
         if name_lower.contains("bluetooth hands-free") {
             info!(
-                "✅ Windows WASAPI: Bluetooth Hands-Free detected for '{}'",
-                device_name
+                "✅ Windows WASAPI: Bluetooth Hands-Free detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Bluetooth);
         }
@@ -332,8 +343,8 @@ impl InputDeviceKind {
         // Pattern 3: "Bluetooth Stereo Audio"
         if name_lower.contains("bluetooth stereo") {
             info!(
-                "✅ Windows WASAPI: Bluetooth Stereo detected for '{}'",
-                device_name
+                "✅ Windows WASAPI: Bluetooth Stereo detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Bluetooth);
         }
@@ -341,8 +352,8 @@ impl InputDeviceKind {
         // Pattern 4: USB Audio devices
         if name_lower.contains("usb audio") {
             info!(
-                "✅ Windows WASAPI: USB Audio detected for '{}'",
-                device_name
+                "✅ Windows WASAPI: USB Audio detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Wired);
         }
@@ -350,8 +361,8 @@ impl InputDeviceKind {
         // Pattern 5: Realtek, Conexant, etc. (built-in audio chips)
         if name_lower.contains("realtek") || name_lower.contains("conexant") {
             info!(
-                "✅ Windows WASAPI: Built-in audio detected for '{}'",
-                device_name
+                "✅ Windows WASAPI: Built-in audio detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Wired);
         }
@@ -373,42 +384,54 @@ impl InputDeviceKind {
         // Pattern 1: BlueZ devices (most common)
         // Example: "bluez_sink.XX_XX_XX_XX_XX_XX.a2dp_sink"
         if name_lower.contains("bluez") {
-            info!("✅ Linux: BlueZ device detected for '{}'", device_name);
+            info!(
+                "✅ Linux: BlueZ device detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
+            );
             return Some(InputDeviceKind::Bluetooth);
         }
 
         // Pattern 2: Explicit "bluetooth" in name
         if name_lower.contains("bluetooth") {
             info!(
-                "✅ Linux: 'bluetooth' keyword detected for '{}'",
-                device_name
+                "✅ Linux: 'bluetooth' keyword detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Bluetooth);
         }
 
         // Pattern 3: A2DP codec identifier (Bluetooth audio profile)
         if name_lower.contains(".a2dp") {
-            info!("✅ Linux: A2DP codec detected for '{}'", device_name);
+            info!(
+                "✅ Linux: A2DP codec detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
+            );
             return Some(InputDeviceKind::Bluetooth);
         }
 
         // Pattern 4: HFP/HSP codec identifier (Bluetooth headset profile)
         if name_lower.contains(".hfp") || name_lower.contains(".hsp") {
-            info!("✅ Linux: HFP/HSP codec detected for '{}'", device_name);
+            info!(
+                "✅ Linux: HFP/HSP codec detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
+            );
             return Some(InputDeviceKind::Bluetooth);
         }
 
         // Pattern 5: USB devices
         if name_lower.contains("usb audio") || name_lower.starts_with("usb") {
-            info!("✅ Linux: USB audio detected for '{}'", device_name);
+            info!(
+                "✅ Linux: USB audio detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
+            );
             return Some(InputDeviceKind::Wired);
         }
 
         // Pattern 6: HDA Intel (built-in)
         if name_lower.contains("hda intel") {
             info!(
-                "✅ Linux: HDA Intel (built-in) detected for '{}'",
-                device_name
+                "✅ Linux: HDA Intel (built-in) detected for {}",
+                crate::audio::device_log::label("audio", &device_name)
             );
             return Some(InputDeviceKind::Wired);
         }
