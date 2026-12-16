@@ -7,7 +7,33 @@ use tokio::sync::mpsc;
 
 use super::buffer_pool::AudioBufferPool;
 use super::devices::AudioDevice;
+use super::outcome::{
+    CaptureLossEvent, CaptureLossPlace, CaptureLossSource, LONG_SYSTEM_SILENCE_MS,
+    MAX_CAPTURE_LOSS_EVENTS,
+};
 use super::recording_levels::RecordingLevels;
+
+/// Frames per millisecond on the 48 kHz capture timeline.
+const CAPTURE_FRAMES_PER_MS: u64 = 48;
+/// Losses of one place and source this close together form one event.
+const LOSS_MERGE_FRAMES: u64 = 48_000;
+
+/// The live warning for the first loss at each place. Each names what happened.
+pub(crate) fn capture_loss_warning(place: CaptureLossPlace) -> &'static str {
+    match place {
+        CaptureLossPlace::CaptureBuffer => "Some audio was lost because audio processing fell behind the device. Recording continues; the saved meeting will show where.",
+        CaptureLossPlace::MicrophoneGap => "The microphone stopped sending audio for a moment. Recording continues; the saved meeting will show where.",
+        CaptureLossPlace::MixerQueue => "Some audio was lost because the audio mixer fell behind. Recording continues; the saved meeting will show where.",
+        CaptureLossPlace::MixerLate => "Some audio arrived too late to be mixed and was left out. Recording continues; the saved meeting will show where.",
+        CaptureLossPlace::MixerOverflow => "Some audio was dropped while waiting for the other input. Recording continues; the saved meeting will show where.",
+    }
+}
+
+#[derive(Default)]
+struct LossLogLimiter {
+    last: Option<Instant>,
+    suppressed: u32,
+}
 
 #[derive(Default)]
 struct LiveLevels {
@@ -67,6 +93,8 @@ pub(super) const CAPTURE_HANDOFF_MS: u32 = 400;
 pub(super) struct CaptureProgress {
     pub admitted_end: AtomicU64,
     pub pending_packets: AtomicU64,
+    // The source's resampler holds input that has not reached the mixer.
+    pub holding: AtomicBool,
 }
 
 pub(super) struct CaptureStamp {
@@ -158,6 +186,9 @@ pub struct RecordingState {
     // Core recording state
     is_recording: AtomicBool,
     capture_incomplete: AtomicBool,
+    // Set for every capture gap that is not counted sample loss.
+    capture_incomplete_other: AtomicBool,
+    loss_log: Mutex<LossLogLimiter>,
     recovery_signal: tokio::sync::Notify,
     live_transcription_disabled: AtomicBool,
     speech_clock_ms: AtomicU64,
@@ -224,6 +255,8 @@ impl RecordingState {
     pub fn start_recording(&self) -> Result<()> {
         *self.latest_levels.lock().unwrap() = LiveLevels::default();
         self.capture_incomplete.store(false, Ordering::Release);
+        self.capture_incomplete_other
+            .store(false, Ordering::Release);
         let start = Instant::now();
         let start_ns = self.capture_nanos(start);
         self.capture_origin_ns
@@ -440,8 +473,10 @@ impl RecordingState {
             if let Some(progress) = progress.upgrade() {
                 let end = progress.admitted_end.load(Ordering::Acquire);
                 let pending = progress.pending_packets.load(Ordering::Acquire);
+                let holding = progress.holding.load(Ordering::Acquire);
                 let index = device.capture_index();
-                active[index] |= pending > 0 || (end > 0 && clock < end.saturating_add(grace));
+                active[index] |=
+                    pending > 0 || holding || (end > 0 && clock < end.saturating_add(grace));
             }
         }
         // Read this after worker progress. A worker publishes queued audio
@@ -554,30 +589,134 @@ impl RecordingState {
         self.recovery_signal.notify_one();
     }
 
+    /// A capture gap that is not counted sample loss: a source disconnected,
+    /// the microphone stalled, a write failed or the processor stopped.
     pub fn mark_capture_incomplete(&self) {
+        self.capture_incomplete_other.store(true, Ordering::Release);
+        self.flag_capture_incomplete();
+    }
+
+    fn flag_capture_incomplete(&self) {
         if !self.capture_incomplete.swap(true, Ordering::AcqRel) {
             self.request_recovery_snapshot();
         }
     }
 
-    pub(crate) fn record_sample_loss(&self, samples: usize) {
+    pub(crate) fn capture_incomplete_other(&self) -> bool {
+        self.capture_incomplete_other.load(Ordering::Acquire)
+    }
+
+    /// Count lost samples of one source at one place. `position` and
+    /// `samples` are 48 kHz frames on the pause-adjusted capture timeline.
+    pub(crate) fn record_capture_loss(
+        &self,
+        place: CaptureLossPlace,
+        source: &DeviceType,
+        position: u64,
+        samples: u64,
+    ) {
+        if samples == 0 {
+            return;
+        }
+        let source = match source {
+            DeviceType::Microphone => CaptureLossSource::Microphone,
+            DeviceType::System => CaptureLossSource::System,
+        };
         let mut health = self.health.lock().unwrap();
-        let first = health.details.dropped_samples == 0;
-        health.details.dropped_samples = health
-            .details
-            .dropped_samples
-            .saturating_add(samples as u64);
+        let details = &mut health.details;
+        details.dropped_samples = details.dropped_samples.saturating_add(samples);
+        details.lost_ms = Some(details.dropped_samples.div_ceil(CAPTURE_FRAMES_PER_MS));
+        let merged = details.loss_events.iter_mut().rev().take(4).find(|event| {
+            let start = event.position_ms * CAPTURE_FRAMES_PER_MS;
+            let end = start + event.lost_samples;
+            event.place == place
+                && event.source == source
+                && position + LOSS_MERGE_FRAMES >= start
+                && position <= end + LOSS_MERGE_FRAMES
+        });
+        let new_event = if let Some(event) = merged {
+            event.lost_samples = event.lost_samples.saturating_add(samples);
+            event.lost_ms = event.lost_samples.div_ceil(CAPTURE_FRAMES_PER_MS);
+            false
+        } else {
+            if details.loss_events.len() < MAX_CAPTURE_LOSS_EVENTS {
+                details.loss_events.push(CaptureLossEvent {
+                    position_ms: position / CAPTURE_FRAMES_PER_MS,
+                    lost_ms: samples.div_ceil(CAPTURE_FRAMES_PER_MS),
+                    lost_samples: samples,
+                    source,
+                    place,
+                });
+            } else {
+                details.loss_events_omitted = details.loss_events_omitted.saturating_add(1);
+            }
+            true
+        };
         drop(health);
-        self.mark_capture_incomplete();
-        if first {
-            self.report_warning("Some audio was lost while processing was busy. Recording continues; the saved meeting will show a capture gap.");
+        self.flag_capture_incomplete();
+        if new_event {
+            self.log_capture_loss(place, source, position, samples);
+            self.report_warning(capture_loss_warning(place));
         }
     }
 
-    pub(crate) fn record_system_silence(&self) {
+    /// One sanitized line per loss event, at most one a second.
+    fn log_capture_loss(
+        &self,
+        place: CaptureLossPlace,
+        source: CaptureLossSource,
+        position: u64,
+        samples: u64,
+    ) {
+        let now = Instant::now();
+        let mut limiter = self.loss_log.lock().unwrap();
+        if limiter
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            limiter.suppressed = limiter.suppressed.saturating_add(1);
+            return;
+        }
+        limiter.last = Some(now);
+        let suppressed = std::mem::take(&mut limiter.suppressed);
+        drop(limiter);
+        log::warn!(
+            "Capture loss: place={} source={} position_ms={} lost_ms={:.1} unlogged_earlier_events={suppressed}",
+            place.as_str(),
+            source.as_str(),
+            position / CAPTURE_FRAMES_PER_MS,
+            samples as f64 / CAPTURE_FRAMES_PER_MS as f64,
+        );
+    }
+
+    /// Record how long system audio has been quiet. A stretch is counted as a
+    /// quiet period once, when it reaches `LONG_SYSTEM_SILENCE_MS`.
+    pub(crate) fn observe_system_silence(&self, quiet_ms: u64, stretch_started: bool) {
         let mut health = self.health.lock().unwrap();
-        health.details.system_silence_periods =
-            health.details.system_silence_periods.saturating_add(1);
+        let details = &mut health.details;
+        let previous = details.longest_system_silence_ms;
+        details.longest_system_silence_ms = previous.max(quiet_ms);
+        if quiet_ms >= LONG_SYSTEM_SILENCE_MS && stretch_started {
+            details.system_silence_periods = details.system_silence_periods.saturating_add(1);
+        }
+    }
+
+    /// Capture details for the saved outcome. `capture_incomplete` is the
+    /// final capture flag from Stop, which can add reasons of its own.
+    pub(crate) fn capture_details_for_outcome(
+        &self,
+        capture_incomplete: bool,
+    ) -> super::outcome::CaptureDetails {
+        let mut details = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .details
+            .clone();
+        details.lost_ms = Some(details.dropped_samples.div_ceil(CAPTURE_FRAMES_PER_MS));
+        details.other_capture_gaps = self.capture_incomplete_other()
+            || (capture_incomplete && (details.dropped_samples == 0 || !self.capture_incomplete()));
+        details
     }
 
     pub(super) fn observe_transcription_backend(&self, backend: String) {
@@ -610,10 +749,14 @@ impl RecordingState {
                 permit.send(chunk);
             }
             Err(mpsc::error::TrySendError::Full(())) => {
-                let end = (chunk.timestamp * f64::from(chunk.sample_rate)).round() as u64
-                    + chunk.data.len() as u64;
-                self.record_capture_gap_end(end);
-                self.record_sample_loss(chunk.data.len());
+                let start = (chunk.timestamp * f64::from(chunk.sample_rate)).round() as u64;
+                self.record_capture_gap_end(start + chunk.data.len() as u64);
+                self.record_capture_loss(
+                    CaptureLossPlace::MixerQueue,
+                    &chunk.device_type,
+                    start,
+                    chunk.data.len() as u64,
+                );
                 return Ok(());
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
@@ -908,6 +1051,8 @@ impl Default for RecordingState {
     fn default() -> Self {
         Self {
             capture_incomplete: AtomicBool::new(false),
+            capture_incomplete_other: AtomicBool::new(false),
+            loss_log: Mutex::new(LossLogLimiter::default()),
             recovery_signal: tokio::sync::Notify::new(),
             live_transcription_disabled: AtomicBool::new(false),
             speech_clock_ms: AtomicU64::new(0),
@@ -1008,13 +1153,108 @@ mod tests {
     #[test]
     fn recording_quiet_loopback_updates_diagnostics_only() {
         let state = RecordingState::new();
-        state.record_system_silence();
-        state.record_system_silence();
+        // A 20-second monologue is normal and stays out of the quiet periods.
+        state.observe_system_silence(20_000, true);
+        state.observe_system_silence(LONG_SYSTEM_SILENCE_MS, true);
+        state.observe_system_silence(LONG_SYSTEM_SILENCE_MS + 60_000, false);
+        state.observe_system_silence(LONG_SYSTEM_SILENCE_MS, true);
         let health = state.health.lock().unwrap();
         assert_eq!(health.details.system_silence_periods, 2);
+        assert_eq!(
+            health.details.longest_system_silence_ms,
+            LONG_SYSTEM_SILENCE_MS + 60_000
+        );
         assert_eq!(health.details.dropped_samples, 0);
         assert!(health.warnings.is_empty());
         assert!(!state.capture_incomplete());
+    }
+
+    #[test]
+    fn each_loss_place_records_its_source_position_amount_and_own_warning() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        // Adjacent losses at one place and source are one event.
+        state.record_capture_loss(
+            CaptureLossPlace::MixerLate,
+            &DeviceType::System,
+            96_000,
+            100,
+        );
+        state.record_capture_loss(CaptureLossPlace::MixerLate, &DeviceType::System, 96_100, 50);
+        state.record_capture_loss(
+            CaptureLossPlace::MicrophoneGap,
+            &DeviceType::Microphone,
+            480_000,
+            9_600,
+        );
+        state.record_capture_loss(
+            CaptureLossPlace::MixerLate,
+            &DeviceType::System,
+            960_000,
+            48,
+        );
+        let details = state.capture_details_for_outcome(state.capture_incomplete());
+        assert_eq!(details.dropped_samples, 9_798);
+        assert_eq!(details.lost_ms, Some(205));
+        assert!(!details.other_capture_gaps);
+        assert_eq!(
+            details.loss_events,
+            [
+                CaptureLossEvent {
+                    position_ms: 2_000,
+                    lost_ms: 4,
+                    lost_samples: 150,
+                    source: CaptureLossSource::System,
+                    place: CaptureLossPlace::MixerLate,
+                },
+                CaptureLossEvent {
+                    position_ms: 10_000,
+                    lost_ms: 200,
+                    lost_samples: 9_600,
+                    source: CaptureLossSource::Microphone,
+                    place: CaptureLossPlace::MicrophoneGap,
+                },
+                CaptureLossEvent {
+                    position_ms: 20_000,
+                    lost_ms: 1,
+                    lost_samples: 48,
+                    source: CaptureLossSource::System,
+                    place: CaptureLossPlace::MixerLate,
+                },
+            ]
+        );
+        let warnings = state.health.lock().unwrap().warnings.clone();
+        assert_eq!(
+            warnings,
+            [
+                capture_loss_warning(CaptureLossPlace::MixerLate),
+                capture_loss_warning(CaptureLossPlace::MicrophoneGap),
+            ]
+        );
+        assert!(state.capture_incomplete());
+        state.mark_capture_incomplete();
+        assert!(state.capture_details_for_outcome(true).other_capture_gaps);
+    }
+
+    #[test]
+    fn loss_events_are_bounded_and_count_the_rest() {
+        let state = RecordingState::new();
+        for index in 0..(MAX_CAPTURE_LOSS_EVENTS as u64 + 5) {
+            state.record_capture_loss(
+                CaptureLossPlace::CaptureBuffer,
+                &DeviceType::Microphone,
+                index * 480_000,
+                480,
+            );
+        }
+        let details = state.capture_details_for_outcome(true);
+        assert_eq!(details.loss_events.len(), MAX_CAPTURE_LOSS_EVENTS);
+        assert_eq!(details.loss_events_omitted, 5);
+        assert_eq!(
+            details.dropped_samples,
+            480 * (MAX_CAPTURE_LOSS_EVENTS as u64 + 5)
+        );
+        assert!(!details.other_capture_gaps);
     }
 
     #[test]

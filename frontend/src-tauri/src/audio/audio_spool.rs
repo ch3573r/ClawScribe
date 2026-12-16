@@ -109,6 +109,36 @@ struct CapturePcm {
     chunks: u32,
     gaps: bool,
     all_encoded: bool,
+    /// Time spent reading spool chunks and handing samples to the encoder.
+    read_time: std::time::Duration,
+    pipe_time: std::time::Duration,
+}
+
+impl CapturePcm {
+    fn new(gaps: bool, all_encoded: bool) -> Self {
+        Self {
+            samples: 0,
+            chunks: 0,
+            gaps,
+            all_encoded,
+            read_time: std::time::Duration::ZERO,
+            pipe_time: std::time::Duration::ZERO,
+        }
+    }
+}
+
+/// What one encode of the capture spool did. Sizes and durations only.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CaptureEncode {
+    pub gaps: bool,
+    pub all_encoded: bool,
+    /// Samples handed to the encoder, gaps filled with silence included.
+    pub samples: u64,
+    pub sample_rate: u32,
+    pub chunks: u32,
+    pub read_time: std::time::Duration,
+    pub pipe_time: std::time::Duration,
+    pub total_time: std::time::Duration,
 }
 
 fn expected_samples(paths: &[PathBuf], timeline_end: Option<u64>) -> u64 {
@@ -157,7 +187,10 @@ fn write_capture_pcm(
             .and_then(|stem| stem.to_str())
             .and_then(|stem| stem.parse::<usize>().ok())
             != Some(index);
-        let (chunk, start) = match read_capture_chunk(path) {
+        let read_started = std::time::Instant::now();
+        let read = read_capture_chunk(path);
+        result.read_time += read_started.elapsed();
+        let (chunk, start) = match read {
             Ok(entry) if entry.0.sample_rate == sample_rate && !entry.0.data.is_empty() => entry,
             Err(_) if path.extension().is_some_and(|ext| ext == "tmp") => {
                 result.gaps = true;
@@ -180,11 +213,13 @@ fn write_capture_pcm(
             .filter(|&end| end <= max_samples)
             .ok_or_else(|| io::Error::other("Recording exceeds format size limit"))?;
         let gap = start - result.samples;
+        let pipe_started = std::time::Instant::now();
         if gap > 0 {
             fill_capture_gap(writer, gap, sample_rate)?;
             result.gaps = true;
         }
         writer.write_all(bytemuck::cast_slice(&chunk.data))?;
+        result.pipe_time += pipe_started.elapsed();
         result.samples = end;
         result.chunks += 1;
     }
@@ -208,14 +243,34 @@ pub(super) fn encode_capture(
     folder: &Path,
     output: &std::path::PathBuf,
 ) -> anyhow::Result<(bool, bool)> {
-    encode_capture_at_bitrate(folder, output, super::encode::RECORDING_AAC_KBPS)
+    encode_capture_measured(folder, output).map(|encoded| (encoded.gaps, encoded.all_encoded))
 }
 
+/// Encode at the recording bitrate and report what was fed and how long it took.
+pub(super) fn encode_capture_measured(
+    folder: &Path,
+    output: &std::path::PathBuf,
+) -> anyhow::Result<CaptureEncode> {
+    encode_capture_report(folder, output, super::encode::RECORDING_AAC_KBPS)
+}
+
+/// Encode at a chosen bitrate. Used by the capture bench.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn encode_capture_at_bitrate(
     folder: &Path,
     output: &std::path::PathBuf,
     bitrate_kbps: u32,
 ) -> anyhow::Result<(bool, bool)> {
+    encode_capture_report(folder, output, bitrate_kbps)
+        .map(|encoded| (encoded.gaps, encoded.all_encoded))
+}
+
+fn encode_capture_report(
+    folder: &Path,
+    output: &std::path::PathBuf,
+    bitrate_kbps: u32,
+) -> anyhow::Result<CaptureEncode> {
+    let started = std::time::Instant::now();
     let spool = folder.join(".audio-spool");
     let (paths, temporary_gaps, all_encoded) = capture_paths(&spool)?;
     let first = paths
@@ -231,12 +286,10 @@ pub(super) fn encode_capture_at_bitrate(
     let timeline_end = capture_timeline_end(&spool);
     let samples = expected_samples(&paths, timeline_end);
     let timeout = encode_timeout(samples as f64 / f64::from(sample_rate));
-    let mut pcm = CapturePcm {
-        samples: 0,
-        chunks: 0,
-        gaps: temporary_gaps || spool.join(".incomplete").exists(),
+    let mut pcm = CapturePcm::new(
+        temporary_gaps || spool.join(".incomplete").exists(),
         all_encoded,
-    };
+    );
     super::encode::encode_pcm_stream_at_bitrate(
         sample_rate,
         1,
@@ -254,7 +307,22 @@ pub(super) fn encode_capture_at_bitrate(
             )
         },
     )?;
-    Ok((pcm.gaps, pcm.all_encoded))
+    Ok(CaptureEncode {
+        gaps: pcm.gaps,
+        all_encoded: pcm.all_encoded,
+        samples: pcm.samples,
+        sample_rate,
+        chunks: pcm.chunks,
+        read_time: pcm.read_time,
+        pipe_time: pcm.pipe_time,
+        total_time: started.elapsed(),
+    })
+}
+
+/// A published encode covers every sample that was handed to the encoder.
+/// Reads packet timing only (no decode), so it is quick even for long meetings.
+pub(super) fn encoded_covers_samples(path: &Path, samples: u64, sample_rate: u32) -> bool {
+    samples > 0 && sample_rate > 0 && recovered_covers_samples(path, samples, sample_rate)
 }
 
 pub(super) fn recover(folder: &Path) -> Result<AudioRecoveryStatus, String> {
@@ -331,12 +399,10 @@ fn recover_with_encoder(
     let result = (|| -> std::io::Result<AudioRecoveryStatus> {
         let mut writer = BufWriter::new(File::create(&staged)?);
         writer.write_all(&[0; 44])?;
-        let mut pcm = CapturePcm {
-            samples: 0,
-            chunks: 0,
-            gaps: temporary_gaps || spool.join(".incomplete").exists(),
+        let mut pcm = CapturePcm::new(
+            temporary_gaps || spool.join(".incomplete").exists(),
             all_encoded,
-        };
+        );
         // Standard WAV has a 32-bit length. Fail without touching recovery originals.
         write_capture_pcm(
             &mut writer,
@@ -460,6 +526,9 @@ pub(super) async fn release_recovered_capture(folder: &Path) -> Result<(), Strin
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         if super::recording_commands::active_recording_folder().protects(&folder) {
             return Err("Stop recording before releasing its recovery files".into());
+        }
+        if super::background_save::protects(&folder) {
+            return Err(super::background_save::STILL_SAVING.into());
         }
         let spool = folder.join(".audio-spool");
         if !spool.is_dir() {

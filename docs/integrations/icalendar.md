@@ -77,8 +77,10 @@ use the regular summary template settings. Series preferences are stored locally
 
 Choose **Preparation brief** for a recurring event under **Upcoming meetings**.
 The brief uses up to eight earlier reviewed occurrences of the same series and
-calendar source or Microsoft account. It lists open reviewed actions and
-approved decisions and notes with links to the source meetings. Briefs are
+calendar source or Microsoft account. It lists open reviewed actions, then
+the action items in each meeting's notes that are not saved or dismissed yet,
+marked as suggested, and approved decisions and notes with links to the source
+meetings. Briefs are
 assembled locally. Each saved recording needs a reviewed link to contribute.
 
 In the same dialog, choose a summary language and preferred follow-up for the

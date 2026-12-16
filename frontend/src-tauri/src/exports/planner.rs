@@ -85,19 +85,10 @@ pub fn build_task_request(
 /// Convert an extracted `YYYY-MM-DD` date into the ISO-8601 DateTimeOffset
 /// Planner expects. Returns `None` for anything that isn't a plain ISO date.
 fn to_due_date_time(date: &str) -> Option<String> {
+    // Only a real calendar date in YYYY-MM-DD form. Due text that is not a
+    // date ("bis Freitag") never reaches this point as a date.
     let date = date.trim();
-    let bytes = date.as_bytes();
-    let looks_iso = date.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && date.chars().enumerate().all(|(i, c)| {
-            if i == 4 || i == 7 {
-                c == '-'
-            } else {
-                c.is_ascii_digit()
-            }
-        });
-    looks_iso.then(|| format!("{date}T00:00:00Z"))
+    crate::exports::markdown_notes::is_iso_date(date).then(|| format!("{date}T00:00:00Z"))
 }
 
 /// Build the description (task notes) carrying context the single-line title
@@ -211,6 +202,25 @@ mod tests {
             due_date: None,
             details: None,
             legacy_action: None,
+        }
+    }
+
+    #[test]
+    fn only_a_real_iso_calendar_date_becomes_a_planner_due_date() {
+        let mut item = action("action-1", "Send the offer");
+        item.due_date = Some("2027-01-15".into());
+        let body = build_task_request(&dest(), &item).unwrap();
+        assert_eq!(body["dueDateTime"], "2027-01-15T00:00:00Z");
+        for text in [
+            "15.01.2027",
+            "bis Freitag",
+            "KW 3",
+            "2027-02-30",
+            "2027-1-15",
+        ] {
+            item.due_date = Some(text.into());
+            let body = build_task_request(&dest(), &item).unwrap();
+            assert!(body.get("dueDateTime").is_none(), "{text}");
         }
     }
 

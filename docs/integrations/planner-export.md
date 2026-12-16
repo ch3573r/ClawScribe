@@ -14,7 +14,8 @@ summaries can misread ownership, due dates, or action boundaries.
    opens the saved list. Choose **Add summary suggestions**, review the actions,
    and save before reopening the export.
    Suggestions available only in structured summary output go through this
-   review. Completed summary checklist items stay out of export.
+   review. Completed summary checklist items stay out of export. A suggestion
+   accepted in **Open actions** is a saved action and exports like one.
 4. User reviews, edits, and deselects tasks.
 5. User selects a plan and bucket, or creates a bucket when available.
 6. ClawScribe creates only the selected tasks.
@@ -55,7 +56,13 @@ Mapping rules:
   flow.
 - No automatic assignment from transcript speaker names unless the user has
   reviewed a concrete Microsoft user mapping.
-- No automatic due date unless extracted and reviewed.
+- No automatic due date unless extracted and reviewed. A due value in the
+  notes is read as a date when it is an ISO date (`2027-01-15`), a German
+  numeric date (`15.01.2027`, `15.1.2027`, `15.01.27`) or a date with an
+  English or German month name (`15. Januar 2027`, `15. Jan. 2027`,
+  `January 15, 2027`), and is stored as `YYYY-MM-DD`. Text that is not a date,
+  such as "bis Freitag" or "KW 3", stays visible in the action review as a
+  note and is never sent to Planner as a due date.
 - Selected bucket can differ per task when the UI supports it.
 
 ## Duplicate Protection

@@ -54,7 +54,7 @@ impl AudioLevelMonitor {
 
         info!(
             "Starting audio level monitoring for devices: {:?}",
-            device_names
+            crate::audio::device_log::labels("audio", &device_names)
         );
 
         AUDIO_LEVEL_STATE
@@ -81,10 +81,16 @@ impl AudioLevelMonitor {
                     let mut streams = self.streams.lock().await;
                     streams.push(stream);
                 } else {
-                    warn!("Failed to create audio stream for device: {}", device_name);
+                    warn!(
+                        "Failed to create audio stream for device: {}",
+                        crate::audio::device_log::label("audio", &device_name)
+                    );
                 }
             } else {
-                warn!("Device not found: {}", device_name);
+                warn!(
+                    "Device not found: {}",
+                    crate::audio::device_log::label("audio", &device_name)
+                );
             }
         }
 
@@ -172,7 +178,10 @@ impl AudioLevelMonitor {
             }
         }
 
-        Err(anyhow::anyhow!("Device not found: {}", device_name))
+        Err(anyhow::anyhow!(
+            "Device not found: {}",
+            crate::audio::device_log::label("audio", device_name)
+        ))
     }
 
     /// Create an audio stream for level monitoring
@@ -202,7 +211,11 @@ impl AudioLevelMonitor {
 
         debug!(
             "Creating audio level stream for {}: {}Hz, {} channels, {:?}, is_input: {}",
-            device_name, sample_rate, channels, sample_format, is_input
+            crate::audio::device_log::label("audio", &device_name),
+            sample_rate,
+            channels,
+            sample_format,
+            is_input
         );
 
         // Determine device type

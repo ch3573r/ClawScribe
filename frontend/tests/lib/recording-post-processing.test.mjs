@@ -9,6 +9,7 @@ function setup(t, { recording = { is_recording: true, is_paused: false, is_activ
   const events = new Map();
   const windowListeners = new Map();
   const toasts = [];
+  const routes = [];
   const calls = [];
   const subscriptions = [];
   const dismissed = [];
@@ -28,6 +29,7 @@ function setup(t, { recording = { is_recording: true, is_paused: false, is_activ
       dismiss: id => dismissed.push(id),
     } },
     '@/hooks/useRecordingStop': { useRecordingStop: () => {} },
+    'next/navigation': { useRouter: () => ({ push: route => routes.push(route) }) },
     '@/contexts/RecordingStateContext': {
       useRecordingState: () => ({ isRecording: uiRecording, isStopping: false, status: uiStatus, setStatus: value => calls.push(['setStatus', value]), reconcileNothingToStop }),
       RecordingStatus: Object.fromEntries(['IDLE', 'STARTING', 'RECORDING', 'STOPPING'].map(value => [value, value])),
@@ -46,7 +48,7 @@ function setup(t, { recording = { is_recording: true, is_paused: false, is_activ
   t.after(() => { hooks.unmount(); globalThis.window = previousWindow; });
   const render = () => hooks.render(() => RecordingPostProcessingProvider({ children: null }));
   render();
-  return { render, events, windowListeners, toasts, calls, subscriptions, dismissed };
+  return { render, events, windowListeners, toasts, calls, subscriptions, dismissed, routes };
 }
 
 test('a native no-op from sidebar Stop is reconciled without a failure toast', async t => {
@@ -90,7 +92,7 @@ test('listeners subscribe once across repeated renders', async t => {
   await flush();
   for (let index = 0; index < 5; index++) app.render();
   await flush();
-  assert.deepEqual([...app.subscriptions].sort(), ['batch-job-preempted', 'recording-disk-space-low', 'recording-error', 'recording-stop-failed', 'recording-stopped']);
+  assert.deepEqual([...app.subscriptions].sort(), ['batch-job-preempted', 'recording-audio-finished', 'recording-disk-space-low', 'recording-error', 'recording-stop-failed', 'recording-stopped']);
 });
 
 test('a capture failure that stopped the session shows a lasting error and saves what was captured', async t => {
@@ -207,4 +209,31 @@ test('a Stop from the tray that failed is reported and, while stopping, returns 
   idle.events.get('recording-stop-failed')({ payload: { message: NOT_RESPONDING } });
   assert.equal(idle.toasts.at(-1).description, NOT_RESPONDING);
   assert.deepEqual(idle.calls.filter(([name]) => name === 'setStatus'), []);
+});
+
+test('a failed background audio save stays until dismissed and opens Interrupted recordings', async t => {
+  const previousStorage = globalThis.sessionStorage;
+  const storage = new Map();
+  globalThis.sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  t.after(() => { globalThis.sessionStorage = previousStorage; });
+  const app = setup(t);
+  await flush();
+  const message = 'The audio could not be saved. Open Interrupted recordings to recover it.';
+  app.events.get('recording-audio-finished')({ payload: {
+    meeting_id: 'meeting-a', audio_saved: false, audio_save_failed: true, capture_incomplete: false, message,
+  } });
+  assert.equal(app.toasts.length, 1);
+  const notice = app.toasts[0];
+  assert.equal(notice.title, message);
+  assert.equal(notice.duration, Infinity);
+  assert.equal(notice.action.label, 'Open Interrupted recordings');
+  notice.action.onClick();
+  assert.equal(storage.get('recovery_open_requested'), 'true');
+  assert.deepEqual(app.routes, ['/']);
+
+  // A save that worked is quiet: the meeting page shows the player.
+  app.events.get('recording-audio-finished')({ payload: {
+    meeting_id: 'meeting-b', audio_saved: true, audio_save_failed: false, capture_incomplete: false, message: null,
+  } });
+  assert.equal(app.toasts.length, 1);
 });

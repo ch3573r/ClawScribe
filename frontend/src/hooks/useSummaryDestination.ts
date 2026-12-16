@@ -11,6 +11,12 @@ export interface SummaryDestination {
   unencrypted: boolean;
   fingerprint: string;
   approved: boolean;
+  /**
+   * Codex and Claude Code: the account the provider reports now, and the one
+   * approved for automatic notes. Personal data: never log these.
+   */
+  account?: string | null;
+  approvedAccount?: string | null;
 }
 
 export type ImportSummaryChoice = 'default' | 'off' | { fingerprint: string };
@@ -62,5 +68,7 @@ export function useSummaryDestination(active: boolean, modelConfig: ModelConfig,
     return () => { current = false; };
   }, [active, modelConfig, enabled, revision]);
 
-  return { destination, error, refresh: () => setRevision(value => value + 1) };
+  // Reading a sign-in account starts the provider's own program and can take a few seconds.
+  const loading = active && destination === null && error === null;
+  return { destination, error, loading, refresh: () => setRevision(value => value + 1) };
 }

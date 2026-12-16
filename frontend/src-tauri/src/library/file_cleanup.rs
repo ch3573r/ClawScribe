@@ -335,6 +335,14 @@ impl CleanupTarget {
                 Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
                 Err(_) => return Err(UNSAFE_PATH),
             };
+        // Stop frees the recording slot before the audio is encoded, so the
+        // slot alone no longer shows that nothing writes to this folder. The
+        // slot is held here, and a save registers before Stop frees it.
+        if let Self::Recording { folder, .. } = &self {
+            if crate::audio::background_save::protects(folder) {
+                return Err(BUSY);
+            }
+        }
         let exists = match &self {
             Self::Recording {
                 folder,

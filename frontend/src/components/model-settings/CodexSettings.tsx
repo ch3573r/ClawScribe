@@ -215,6 +215,13 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
 
 type CodexState = ReturnType<typeof useCodexSettings>;
 
+function codexAccountDescription(state: CodexState, preview: boolean): string {
+  if (preview) return 'Select Use Codex to check your account and runtime';
+  if (!state.runtime) return state.loadMessage === LOAD_ERROR ? LOAD_ERROR : state.busy || !state.ready ? 'Checking…' : 'Not checked yet';
+  if (state.modelError) return 'The model list is unavailable, so only the configured model is shown';
+  return state.runtime.accountEmail || state.runtime.authStatus || 'Not signed in';
+}
+
 export function CodexSettings({ state, model, chooseModel, preview, disabled, feedback }: {
   state: CodexState; model: string; chooseModel: (model: string) => void; preview: boolean; disabled: boolean; feedback?: FeedbackState;
 }) {
@@ -222,13 +229,16 @@ export function CodexSettings({ state, model, chooseModel, preview, disabled, fe
     <SimpleModelSelect value={model} options={state.options.map(option => ({
       value: option.id, label: `${option.displayName}${option.isDefault ? ' · recommended' : ''}`,
     }))} onChoose={chooseModel} loading={state.loading} disabled={disabled} feedback={feedback} />
-    <SettingsRow title="Account"
-      description={preview ? 'Select Use Codex to check your account and runtime' : state.modelError
-        ? 'The model list is unavailable, so only the configured model is shown' : (state.runtime?.accountEmail || state.runtime?.authStatus || 'Not signed in')}>
-      <Button type="button" variant="outline" onClick={() => void state.run('codex_login_browser')} disabled={state.busy || !state.ready || preview}>
-        <ExternalLink aria-hidden="true" />Sign in with ChatGPT
-      </Button>
-      <Button type="button" variant="outline" onClick={() => void state.run('codex_logout')} disabled={state.busy || !state.ready || preview || !state.signedIn}>Sign out</Button>
+    <SettingsRow title="Account" description={codexAccountDescription(state, preview)}>
+      {/* Until the first check returns, neither account action applies. */}
+      {(preview || state.runtime) && !state.signedIn && (
+        <Button type="button" variant="outline" onClick={() => void state.run('codex_login_browser')} disabled={state.busy || !state.ready || preview}>
+          <ExternalLink aria-hidden="true" />Sign in with ChatGPT
+        </Button>
+      )}
+      {!preview && state.runtime && state.signedIn && (
+        <Button type="button" variant="outline" onClick={() => void state.run('codex_logout')} disabled={state.busy || !state.ready}>Sign out</Button>
+      )}
     </SettingsRow>
   </>;
 }

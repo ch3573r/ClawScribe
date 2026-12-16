@@ -41,6 +41,9 @@ pub enum ClaudeCodeStatus {
 #[derive(Clone)]
 pub(crate) struct ClaudeCodeProvider {
     config: ClaudeCodeConfig,
+    /// When set, every generation first re-reads the signed-in account and
+    /// refuses unless it has this identity hash.
+    required_account: Option<String>,
 }
 
 pub(crate) fn normalize_model(model: &str) -> Result<&str, String> {
@@ -64,7 +67,10 @@ pub(crate) fn provider_from_data(data: &Path) -> Result<ClaudeCodeProvider, Stri
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ClaudeCodeConfig::default(),
         Err(_) => return Err("Could not read Claude Code settings".into()),
     };
-    Ok(ClaudeCodeProvider { config })
+    Ok(ClaudeCodeProvider {
+        config,
+        required_account: None,
+    })
 }
 fn app_data<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path()
@@ -170,6 +176,44 @@ fn parse_auth_status(value: &Value, version: String) -> Result<ClaudeCodeStatus,
         })
         .map(str::to_string);
     Ok(ClaudeCodeStatus::Ready { version, plan })
+}
+
+/// The account identity `auth status --json` reports: sign-in method, API
+/// provider, e-mail and organization ID. Unknown shapes, a signed-out status or
+/// a status without an e-mail or organization ID are never treated as an account.
+fn claude_account_identity(value: &Value) -> super::request_config::AccountState {
+    use super::request_config::{account_hash, AccountState, SignedInAccount};
+    match parse_auth_status(value, String::new()) {
+        Ok(ClaudeCodeStatus::Ready { .. }) => {}
+        Ok(ClaudeCodeStatus::NotSignedIn) => return AccountState::SignedOut,
+        _ => return AccountState::Unreadable,
+    }
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.len() <= 512)
+    };
+    let email = field("email").map(str::to_lowercase);
+    let organization = field("orgId");
+    if email.is_none() && organization.is_none() {
+        return AccountState::Unreadable;
+    }
+    let hash = account_hash(&[
+        "claude-code",
+        field("authMethod").unwrap_or_default(),
+        field("apiProvider").unwrap_or_default(),
+        email.as_deref().unwrap_or_default(),
+        organization.unwrap_or_default(),
+    ]);
+    let label = match (email, field("orgName")) {
+        (Some(email), Some(org)) => format!("{email} ({org})"),
+        (Some(email), None) => email,
+        (None, Some(org)) => org.to_owned(),
+        (None, None) => "Claude Code account".to_owned(),
+    };
+    AccountState::Identified(SignedInAccount { hash, label })
 }
 
 fn parse_version(bytes: &[u8]) -> Result<String, String> {
@@ -536,6 +580,52 @@ fn batch_argument(arg: &str) -> Result<String, String> {
 }
 
 impl ClaudeCodeProvider {
+    /// This provider, bound to the approved account for automatic notes.
+    pub(crate) fn requiring_account(mut self, hash: &str) -> Self {
+        self.required_account = Some(hash.to_owned());
+        self
+    }
+
+    /// Reads the signed-in account with `auth status --json`. Sends no meeting content.
+    pub(crate) async fn signed_in_account(&self) -> super::request_config::AccountState {
+        use super::request_config::AccountState;
+        let Ok(Some(program)) = resolve_program(&self.config) else {
+            return AccountState::Unreadable;
+        };
+        let Ok(auth) = self
+            .probe(
+                &program,
+                &["auth", "status", "--json"],
+                Duration::from_secs(15),
+            )
+            .await
+        else {
+            return AccountState::Unreadable;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&auth.stdout) else {
+            return AccountState::Unreadable;
+        };
+        match claude_account_identity(&value) {
+            AccountState::Identified(_) if !auth.status.success() => AccountState::Unreadable,
+            state => state,
+        }
+    }
+
+    async fn require_account(&self) -> Result<(), String> {
+        use super::request_config::{
+            account_changed, account_signed_out, account_unreadable, AccountState,
+        };
+        let Some(required) = self.required_account.as_deref() else {
+            return Ok(());
+        };
+        match self.signed_in_account().await {
+            AccountState::Identified(current) if current.hash == required => Ok(()),
+            AccountState::Identified(_) => Err(account_changed("Claude Code")),
+            AccountState::SignedOut => Err(account_signed_out("Claude Code")),
+            AccountState::Unreadable => Err(account_unreadable("Claude Code")),
+        }
+    }
+
     pub async fn status(&self) -> ClaudeCodeStatus {
         // Both saved settings and the UI's draft config use this validation.
         let program = match resolve_program(&self.config) {
@@ -601,6 +691,11 @@ impl ClaudeCodeProvider {
             return Err("Claude Code request cancelled".into());
         }
         let program = resolve_program(&self.config)?.ok_or(NOT_INSTALLED)?;
+        // Checked in a separate process just before the generation starts.
+        self.require_account().await?;
+        if token.is_cancelled() {
+            return Err("Claude Code request cancelled".into());
+        }
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         for persistence in [true, false] {
             let scratch = scratch()?;
@@ -638,9 +733,7 @@ impl ClaudeCodeProvider {
 }
 
 fn scratch() -> Result<tempfile::TempDir, String> {
-    tempfile::Builder::new()
-        .prefix("clawscribe-claude-")
-        .tempdir()
+    super::cli_scratch::create(super::cli_scratch::CLAUDE_CODE_PREFIX)
         .map_err(|_| "Could not prepare Claude Code working directory".into())
 }
 async fn run_process(
@@ -685,4 +778,4 @@ async fn read_bounded(
 
 #[cfg(test)]
 #[path = "claude_code_provider_tests.rs"]
-mod tests;
+pub(crate) mod tests;

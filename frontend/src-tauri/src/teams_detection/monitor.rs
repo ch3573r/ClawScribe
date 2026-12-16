@@ -22,7 +22,7 @@ pub(crate) mod prompt_window;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, WebviewWindow};
@@ -37,6 +37,15 @@ const JOIN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 static JOIN_STATE_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Consecutive completed scans that must show a call gone before it has ended.
 const MISSES_TO_END: u8 = 3;
+/// Waits before each automatic re-attempt after an automatic start failed in a
+/// way that may pass (a microphone not yet connected, a window that did not
+/// answer in time). The next scan after the wait tries again. After the last
+/// one the call gets the "Try again" prompt.
+const AUTO_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,6 +231,18 @@ impl ObservedCalls {
 pub struct Owner {
     pub call: CallWindow,
     pub session: String,
+    /// Started through Join and record. Such a recording always stops when its
+    /// call ends, whatever the continuous detection settings.
+    pub joined: bool,
+}
+
+/// An automatic start that failed and will be tried again while the same call
+/// is still the one detected.
+#[derive(Clone, Debug)]
+struct AutoRetry {
+    key: String,
+    attempts: u8,
+    not_before: Instant,
 }
 
 /// A call waiting for the user's answer.
@@ -272,6 +293,7 @@ pub struct Tracker {
     seen: ObservedCalls,
     owner: Option<Owner>,
     prompt: Option<Prompt>,
+    retry: Option<AutoRetry>,
 }
 
 impl Tracker {
@@ -283,6 +305,7 @@ impl Tracker {
             seen: ObservedCalls::default(),
             owner: None,
             prompt: None,
+            retry: None,
         }
     }
 
@@ -295,20 +318,35 @@ impl Tracker {
     }
 
     pub fn watching(&self) -> bool {
-        self.join.is_some() || self.settings.watching()
+        self.join.is_some() || self.settings.watching() || self.joined_owner().is_some()
+    }
+
+    /// The recording Join and record started, which is followed to its end
+    /// even with continuous detection off.
+    fn joined_owner(&self) -> Option<&Owner> {
+        self.owner.as_ref().filter(|owner| owner.joined)
     }
 
     fn providers(&self) -> Vec<Provider> {
-        let Some(join) = &self.join else {
+        let extra: Vec<Provider> = self
+            .join
+            .as_ref()
+            .map(|join| join.provider)
+            .into_iter()
+            .chain(self.joined_owner().map(|owner| owner.call.provider))
+            .collect();
+        if extra.is_empty() {
             return self.settings.providers.clone();
-        };
+        }
         let mut providers = if self.settings.watching() {
             self.settings.providers.clone()
         } else {
             vec![]
         };
-        if !providers.contains(&join.provider) {
-            providers.push(join.provider);
+        for provider in extra {
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
         }
         providers
     }
@@ -352,11 +390,13 @@ impl Tracker {
             self.prompt = None;
         }
         self.seen.interrupted();
+        self.retry = None;
         self.settings = next;
         let keep = self.owner.as_ref().is_some_and(|owner| {
-            self.settings.auto_stop
-                && self.settings.mode != Mode::Off
-                && self.settings.providers.contains(&owner.call.provider)
+            owner.joined
+                || (self.settings.auto_stop
+                    && self.settings.mode != Mode::Off
+                    && self.settings.providers.contains(&owner.call.provider))
         });
         if !keep {
             self.owner = None;
@@ -383,16 +423,22 @@ impl Tracker {
         }
         self.follow_owned_window(scan);
         let ended = self.seen.update(scan);
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| !self.seen.calls.contains_key(&retry.key))
+        {
+            // The call it was for has ended.
+            self.retry = None;
+        }
         let owner_ended = self
             .owner
             .as_ref()
             .is_some_and(|owner| ended.contains(&owner.call.key));
         if owner_ended {
             let owner = self.owner.take();
-            if self.settings.auto_stop {
-                if let Some(owner) = owner {
-                    return Decision::Stop(owner);
-                }
+            if let Some(owner) = owner.filter(|owner| owner.joined || self.settings.auto_stop) {
+                return Decision::Stop(owner);
             }
             return Decision::Nothing;
         }
@@ -401,6 +447,26 @@ impl Tracker {
         }
         let call = &scan.active[0];
         let mode = self.mode_for(call);
+        if let Some(retry) = self.retry.as_ref().filter(|retry| retry.key == call.key) {
+            if mode != Mode::Auto {
+                self.retry = None;
+            } else if Instant::now() < retry.not_before {
+                return Decision::Nothing;
+            } else if !ctx.idle {
+                if ctx.recording && self.owner.is_none() {
+                    // A recording started by hand covers this call now.
+                    self.retry = None;
+                }
+                return Decision::Nothing;
+            } else {
+                // A new serial: the failed attempt can no longer be admitted.
+                let serial = self.seen.remember(call);
+                return Decision::Start {
+                    call: call.clone(),
+                    serial,
+                };
+            }
+        }
         let baseline = self.join.as_ref().map_or(0, |join| join.baseline_serial);
         if mode == Mode::Off
             || self
@@ -523,19 +589,64 @@ impl Tracker {
     }
 
     /// The recording this call started is running; remember it for stopping.
-    pub fn started(&mut self, call: &CallWindow, session: Option<String>, revision: u64) {
+    /// A recording started through Join and record (`joined`) is always
+    /// stopped when its call ends; others only with automatic stop on.
+    pub fn started(
+        &mut self,
+        call: &CallWindow,
+        session: Option<String>,
+        revision: u64,
+        joined: bool,
+    ) {
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.key == call.key)
+        {
+            self.retry = None;
+        }
         if let Some(session) = session {
             if revision == self.revision
-                && self.settings.auto_stop
-                && self.settings.watching()
-                && self.settings.providers.contains(&call.provider)
+                && (joined
+                    || (self.settings.auto_stop
+                        && self.settings.watching()
+                        && self.settings.providers.contains(&call.provider)))
             {
                 self.owner = Some(Owner {
                     call: call.clone(),
                     session,
+                    joined,
                 });
             }
         }
+    }
+
+    /// An automatic start failed in a way a later attempt may fix. Schedules
+    /// the next attempt while the same call stays the detected one, and returns
+    /// false when the attempts are used up or the start is out of date; the
+    /// caller then offers the prompt.
+    pub fn retry_later(&mut self, call: &CallWindow, serial: u64, revision: u64) -> bool {
+        if revision != self.revision
+            || self.seen.serial(&call.key) != Some(serial)
+            || self.mode_for(call) != Mode::Auto
+        {
+            return false;
+        }
+        let attempts = self
+            .retry
+            .as_ref()
+            .filter(|retry| retry.key == call.key)
+            .map_or(0, |retry| retry.attempts);
+        let Some(delay) = AUTO_RETRY_DELAYS.get(usize::from(attempts)) else {
+            self.retry = None;
+            return false;
+        };
+        self.retry = Some(AutoRetry {
+            key: call.key.clone(),
+            attempts: attempts + 1,
+            not_before: Instant::now() + *delay,
+        });
+        true
     }
 
     /// The start did not happen because the app was busy: look again next scan.
@@ -661,6 +772,7 @@ pub(crate) fn capture_started<R: Runtime>(app: &AppHandle<R>) {
     let before = {
         let mut tracker = tracker();
         tracker.owner = None;
+        tracker.retry = None;
         let before = tracker.prompt_view();
         tracker.drop_prompt();
         before
@@ -750,6 +862,7 @@ async fn begin<R: Runtime>(
             .map(|j| (j.id.clone(), j.link.clone()))
     };
     let (join_id, calendar) = invitation.unzip();
+    let joined = calendar.is_some();
     // Admitting a calendar start consumes its invitation and advances the revision once.
     let admitted_revision = if calendar.is_some() {
         revision + 1
@@ -778,25 +891,30 @@ async fn begin<R: Runtime>(
             let mut monitor = tracker();
             let session_id = session_id
                 .filter(|id| crate::audio::recording_commands::active_capture(id).is_some());
-            monitor.started(&call, session_id, admitted_revision);
+            monitor.started(&call, session_id, admitted_revision, joined);
             drop(monitor);
             notify(app, "started", call.provider);
         }
         StartOutcome::Busy => {
             tracker().start_deferred(&call, serial);
         }
-        StartOutcome::Failed { retryable } => {
-            if !retryable {
-                if let Some(id) = join_id {
-                    join::cancel(app, &id);
-                }
+        StartOutcome::Failed { retryable: false } => {
+            if let Some(id) = join_id {
+                join::cancel(app, &id);
+            }
+        }
+        outcome @ (StartOutcome::Failed { retryable: true } | StartOutcome::TimedOut) => {
+            if outcome == StartOutcome::TimedOut {
+                log::warn!("The window did not answer the call recording request in time");
+            }
+            // An automatic start is tried again on later scans; a start the
+            // user asked for, or the last automatic attempt, gets the prompt.
+            let scheduled = !confirmed && tracker().retry_later(&call, serial, revision);
+            if scheduled {
+                log::info!("Automatic call recording did not start; trying again shortly");
             } else {
                 offer_retry(app, &call, serial, revision, true);
             }
-        }
-        StartOutcome::TimedOut => {
-            log::warn!("The window did not answer the call recording request in time");
-            offer_retry(app, &call, serial, revision, true);
         }
     }
 }
@@ -1336,7 +1454,7 @@ mod tests {
             panic!("expected a start, got {decision:?}");
         };
         assert!(tracker.may_begin(&call, serial, revision, true, false));
-        tracker.started(&call, Some("session-1".to_string()), revision);
+        tracker.started(&call, Some("session-1".to_string()), revision, false);
 
         // The same call is not started twice.
         let busy = Context {
@@ -1402,7 +1520,7 @@ mod tests {
         let Decision::Start { call, .. } = revoked.observe(revision, Some(&scan), IDLE) else {
             panic!("expected a start");
         };
-        revoked.started(&call, Some("session-2".to_string()), revision);
+        revoked.started(&call, Some("session-2".to_string()), revision, false);
         revoked.apply_settings(settings(Mode::Auto, false));
         let revision = revoked.revision();
         for _ in 0..4 {
@@ -1503,6 +1621,101 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_or_timed_out_automatic_start_is_tried_again_then_offers_the_prompt() {
+        const BUSY: Context = Context {
+            idle: false,
+            recording: false,
+        };
+        let mut tracker = Tracker::new(settings(Mode::Auto, false));
+        let revision = tracker.revision();
+        let scan = snapshot(&[meet()], &["9-a"], &[]);
+        let Decision::Start { call, mut serial } = tracker.observe(revision, Some(&scan), IDLE)
+        else {
+            panic!("expected a start");
+        };
+        for attempt in 0..AUTO_RETRY_DELAYS.len() {
+            // StartOutcome::TimedOut or a retryable failure in automatic mode.
+            assert!(tracker.retry_later(&call, serial, revision), "{attempt}");
+            assert!(tracker.prompt().is_none());
+            // Not before the wait, and not while anything else is starting.
+            assert_eq!(
+                tracker.observe(revision, Some(&scan), IDLE),
+                Decision::Nothing
+            );
+            tracker.retry.as_mut().unwrap().not_before = Instant::now();
+            assert_eq!(
+                tracker.observe(revision, Some(&scan), BUSY),
+                Decision::Nothing
+            );
+            let Decision::Start {
+                call: again,
+                serial: next,
+            } = tracker.observe(revision, Some(&scan), IDLE)
+            else {
+                panic!("expected automatic attempt {attempt}");
+            };
+            assert_eq!(again, call);
+            // The failed attempt can no longer be admitted: one recording.
+            assert!(!tracker.may_begin(&call, serial, revision, true, false));
+            assert!(tracker.may_begin(&call, next, revision, true, false));
+            // While this attempt runs, no other start is decided.
+            assert_eq!(
+                tracker.observe(revision, Some(&scan), BUSY),
+                Decision::Nothing
+            );
+            serial = next;
+        }
+        // The attempts are used up: the "Try again" prompt.
+        assert!(!tracker.retry_later(&call, serial, revision));
+        tracker.start_failed(&call, serial, revision, true);
+        assert!(tracker.prompt().unwrap().retry);
+        assert_eq!(
+            tracker.observe(revision, Some(&scan), IDLE),
+            Decision::Nothing
+        );
+
+        // A later attempt that succeeds ends the retries.
+        let mut recovering = Tracker::new(settings(Mode::Auto, false));
+        let revision = recovering.revision();
+        let Decision::Start { call, serial } = recovering.observe(revision, Some(&scan), IDLE)
+        else {
+            panic!("expected a start");
+        };
+        assert!(recovering.retry_later(&call, serial, revision));
+        recovering.retry.as_mut().unwrap().not_before = Instant::now();
+        let Decision::Start { serial, .. } = recovering.observe(revision, Some(&scan), IDLE) else {
+            panic!("expected the retry");
+        };
+        recovering.started(&call, Some("session".into()), revision, false);
+        assert!(recovering.retry.is_none());
+        assert_eq!(
+            recovering.observe(revision, Some(&scan), IDLE),
+            Decision::Nothing
+        );
+        assert!(!recovering.retry_later(&call, serial + 1, revision));
+
+        // The retry ends with the call.
+        let mut ending = Tracker::new(settings(Mode::Auto, false));
+        let revision = ending.revision();
+        let Decision::Start { call, serial } = ending.observe(revision, Some(&scan), IDLE) else {
+            panic!("expected a start");
+        };
+        assert!(ending.retry_later(&call, serial, revision));
+        for _ in 0..MISSES_TO_END {
+            ending.observe(revision, Some(&snapshot(&[], &[], &[])), IDLE);
+        }
+        assert!(ending.retry.is_none());
+
+        // A start the user confirmed in prompt mode is not retried on its own.
+        let mut prompted = Tracker::new(settings(Mode::Prompt, false));
+        let revision = prompted.revision();
+        prompted.observe(revision, Some(&scan), IDLE);
+        let key = prompted.prompt_view().unwrap().key;
+        let (call, serial, revision) = prompted.confirm(&key).unwrap();
+        assert!(!prompted.retry_later(&call, serial, revision));
+    }
+
+    #[test]
     fn next_teams_call_stays_eligible_while_the_owned_call_closes_and_saves() {
         let mut tracker = Tracker::new(CallSettings {
             mode: Mode::Auto,
@@ -1521,7 +1734,7 @@ mod tests {
         else {
             panic!("expected a start");
         };
-        tracker.started(&first_call, Some("first-session".into()), revision);
+        tracker.started(&first_call, Some("first-session".into()), revision, false);
         let next_call = call(Provider::Teams, "second-window", "second-call");
         let next = snapshot(&[next_call.clone()], &["second-window"], &[]);
         let running = Context {
@@ -1577,7 +1790,7 @@ mod tests {
             tracker.observe(revision, Some(&first), IDLE),
             Decision::Start { .. }
         ));
-        tracker.started(&original, Some("session".into()), revision);
+        tracker.started(&original, Some("session".into()), revision, false);
         let mut moved = call(Provider::Teams, "new-window", "new-call");
         moved.desktop_teams = true;
         let moved_scan = snapshot(&[moved.clone()], &["old-window", "new-window"], &[]);
@@ -1635,7 +1848,7 @@ mod tests {
         let Decision::Start { call, .. } = tracker.observe(revision, Some(&scan), IDLE) else {
             panic!("expected a start");
         };
-        tracker.started(&call, Some("session-3".to_string()), revision);
+        tracker.started(&call, Some("session-3".to_string()), revision, false);
         let busy = Context {
             idle: false,
             recording: true,

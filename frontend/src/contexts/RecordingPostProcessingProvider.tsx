@@ -10,8 +10,14 @@ import { captureHalted, recordingErrorMessage } from '@/lib/recording-capture';
 import { STOP_FAILED_TITLE, stopFailureMessage } from '@/lib/stop-error';
 import { diskSpaceLowText, type DiskSpaceLowPayload } from '@/lib/disk-space';
 import { openStorageDialog } from '@/lib/storage-dialog-controller';
+import { useRouter } from 'next/navigation';
+import { AUDIO_FINISHED_EVENT, AUDIO_SAVE_FAILED_MESSAGE, type AudioFinishedPayload } from '@/lib/audio-saving';
+import { markAudioFinished } from '@/hooks/useAudioSaving';
+import { errorText } from '@/lib/errorText';
+import { requestInterruptedRecordings } from '@/lib/interruptedRecordings';
 
 const DISK_SPACE_TOAST = 'recording-disk-space-low';
+const AUDIO_SAVE_FAILED_TOAST = 'recording-audio-save-failed';
 
 /** App-wide handling of native Stop completion and recording errors. */
 export function RecordingPostProcessingProvider({ children }: { children: React.ReactNode }) {
@@ -20,6 +26,12 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
   const latest = useRef(recording);
   latest.current = recording;
   const stopFlow = useRef<Promise<void> | null>(null);
+  const router = useRouter();
+  const openInterrupted = useRef(() => {});
+  openInterrupted.current = () => {
+    requestInterruptedRecordings();
+    router.push('/');
+  };
 
   // A Stop that failed leaves the recording running: say why and return to the
   // recording state at once. `onlyIfStopping` leaves other states alone.
@@ -114,6 +126,23 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
     }));
     // The warning is about the recording that has ended.
     subscribe(listen('recording-stopped', () => { toast.dismiss(DISK_SPACE_TOAST); }));
+
+    // The audio of a stopped recording is saved in the background. Success is
+    // quiet: the meeting page shows the player once it is there. A failure
+    // stays until dismissed and leads to the recovery dialog.
+    subscribe(listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, (event) => {
+      const payload = event.payload;
+      markAudioFinished(payload?.meeting_id);
+      if (payload?.audio_saved !== false) return;
+      toast.error(errorText(payload.message, AUDIO_SAVE_FAILED_MESSAGE), {
+        id: payload.meeting_id ? `${AUDIO_SAVE_FAILED_TOAST}-${payload.meeting_id}` : AUDIO_SAVE_FAILED_TOAST,
+        duration: Infinity,
+        action: {
+          label: 'Open Interrupted recordings',
+          onClick: () => openInterrupted.current(),
+        },
+      });
+    }));
 
     // A recording takes priority over a running batch job. Say which job it stopped.
     subscribe(listen<{ job: string }>('batch-job-preempted', (event) => {

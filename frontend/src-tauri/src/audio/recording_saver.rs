@@ -78,6 +78,181 @@ pub struct RecordingSaveReport {
     warnings: Vec<&'static str>,
 }
 
+impl RecordingSaveReport {
+    /// Fold the result of the audio job into the report of the files saved at Stop.
+    fn merge(&mut self, finished: RecordingSaveReport) {
+        self.audio_path = finished.audio_path;
+        self.raw_fully_encoded = finished.raw_fully_encoded;
+        self.outcome.audio_save_failed |= finished.outcome.audio_save_failed;
+        self.outcome.capture_incomplete |= finished.outcome.capture_incomplete;
+        self.outcome.recording_files_incomplete |= finished.outcome.recording_files_incomplete;
+        self.warnings.extend(finished.warnings);
+    }
+
+    pub(super) fn warnings(&self) -> &[&'static str] {
+        &self.warnings
+    }
+}
+
+const AUDIO_NOT_VERIFIED: &str = "encoded audio did not cover the capture";
+
+fn emit_recording_saved<R: Runtime>(
+    app: &AppHandle<R>,
+    report: &RecordingSaveReport,
+    meeting_name: Option<&str>,
+) {
+    let folder = report
+        .audio_path
+        .as_deref()
+        .and_then(|path| Path::new(path).parent());
+    let _ = app.emit(
+        "recording-saved",
+        serde_json::json!({
+            "audio_file": report.audio_path,
+            "transcript_file": folder.map(|folder| folder.join("transcripts.json")),
+            "meeting_name": meeting_name,
+            "meeting_folder": folder,
+        }),
+    );
+}
+
+/// The audio half of a Stop: encode the raw capture into a staged file,
+/// verify it, publish it, then release the raw capture. Holding the job
+/// keeps the folder protected from recovery and playback.
+pub(super) struct AudioJob {
+    pub(super) folder: PathBuf,
+    encoder: Arc<AsyncMutex<IncrementalAudioSaver>>,
+    metadata: Option<MeetingMetadata>,
+    metadata_lock: Arc<Mutex<()>>,
+    /// The outcome without the pending audio mark.
+    outcome: RecordingOutcome,
+    meeting_name: Option<String>,
+    pub(super) registration: super::background_save::Registration,
+}
+
+impl AudioJob {
+    pub(super) async fn encode(&self) -> Result<super::incremental_saver::StagedAudio, String> {
+        let encoder = self.encoder.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut saver = encoder.blocking_lock();
+            tokio::runtime::Handle::current()
+                .block_on(saver.encode_staged())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|_| "The audio finalization worker failed".to_string())?
+    }
+
+    pub(super) async fn verify(&self, staged: &super::incremental_saver::StagedAudio) -> bool {
+        let staged = staged.clone();
+        tokio::task::spawn_blocking(move || IncrementalAudioSaver::verify_staged(&staged))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(super) async fn discard(&self, staged: super::incremental_saver::StagedAudio) {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged.path)).await;
+    }
+
+    /// Publish a verified encode, or record that the audio is still unsaved.
+    /// The raw capture is removed only when `release_capture` is set, the
+    /// file was published and the encode used every captured chunk.
+    pub(super) async fn publish(
+        self,
+        encoded: Result<super::incremental_saver::StagedAudio, String>,
+        release_capture: bool,
+    ) -> RecordingSaveReport {
+        let mut report = RecordingSaveReport {
+            outcome: self.outcome.clone(),
+            ..Default::default()
+        };
+        match encoded {
+            Ok(staged) => {
+                let encoder = self.encoder.clone();
+                let published = tokio::task::spawn_blocking(move || {
+                    let mut saver = encoder.blocking_lock();
+                    let result = saver.publish_staged(&staged);
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&staged.path);
+                    }
+                    (result, saver.capture_incomplete, saver.raw_fully_encoded)
+                })
+                .await;
+                match published {
+                    Ok((Ok(path), gaps, raw_fully_encoded)) => {
+                        report.outcome.capture_incomplete |= gaps;
+                        report.audio_path = Some(path.to_string_lossy().into_owned());
+                        report.raw_fully_encoded = raw_fully_encoded;
+                    }
+                    Ok((Err(_), _, _)) | Err(_) => {
+                        report.outcome.audio_save_failed = true;
+                        report.warnings.push(final_audio_failure_message(""));
+                    }
+                }
+            }
+            Err(error) => {
+                report.outcome.audio_save_failed = true;
+                report.warnings.push(if error == AUDIO_NOT_VERIFIED {
+                    "The saved audio could not be verified. Keep the meeting recovery files and retry recovery."
+                } else if error == "The audio finalization worker failed" {
+                    "The audio finalization worker failed. Keep the meeting recovery files and retry recovery."
+                } else {
+                    final_audio_failure_message(&error)
+                });
+            }
+        }
+
+        if let Some(mut metadata) = self.metadata.clone() {
+            metadata.status = if report.outcome.audio_save_failed {
+                "error"
+            } else {
+                "completed"
+            }
+            .into();
+            if save_final_status(self.folder.clone(), metadata, self.metadata_lock.clone())
+                .await
+                .is_err()
+            {
+                report.outcome.recording_files_incomplete = true;
+                report
+                    .warnings
+                    .push("The recording details could not be saved.");
+            }
+        }
+        // Persist gaps before discarding redundant originals. Missing samples
+        // cannot be reconstructed by retaining an otherwise encoded raw spool.
+        let outcome = report.outcome.clone();
+        let folder = self.folder.clone();
+        let clean_spool =
+            release_capture && report.raw_fully_encoded && report.audio_path.is_some();
+        let outcome_saved = tokio::task::spawn_blocking(move || {
+            outcome.write(&folder)?;
+            if clean_spool {
+                let started = Instant::now();
+                let _ = std::fs::remove_dir_all(folder.join(".audio-spool"));
+                info!(
+                    "Raw capture released in {} ms",
+                    started.elapsed().as_millis()
+                );
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
+        if !outcome_saved {
+            report.outcome.recording_files_incomplete = true;
+            report
+                .warnings
+                .push("The recording warning status could not be saved.");
+        }
+        report
+    }
+
+    pub(super) fn meeting_name(&self) -> Option<&str> {
+        self.meeting_name.as_deref()
+    }
+}
+
 #[derive(Default)]
 struct TranscriptState {
     session_id: Option<String>,
@@ -608,12 +783,7 @@ impl RecordingSaver {
     ) -> Result<RecordingSaveReport, String> {
         let report = self.finalize_files(recording_duration, outcome).await?;
         if report.audio_path.is_some() {
-            let _ = app.emit("recording-saved", serde_json::json!({
-                "audio_file": report.audio_path,
-                "transcript_file": self.meeting_folder.as_ref().map(|f| f.join("transcripts.json")),
-                "meeting_name": self.meeting_name,
-                "meeting_folder": self.meeting_folder,
-            }));
+            emit_recording_saved(app, &report, self.meeting_name.as_deref());
         }
         if !report.warnings.is_empty() {
             let _ = app.emit("recording-warning", report.warnings.join(" "));
@@ -621,12 +791,54 @@ impl RecordingSaver {
         Ok(report)
     }
 
+    /// Stop and save everything except the audio file. The returned job
+    /// encodes the audio later; until it has published a verified file the
+    /// folder's outcome says the audio is not saved and the raw capture stays.
+    pub(super) async fn stop_and_prepare<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        recording_duration: Option<f64>,
+        outcome: RecordingOutcome,
+    ) -> Result<(RecordingSaveReport, Option<AudioJob>), String> {
+        let (report, job) = self.prepare_files(recording_duration, outcome).await;
+        if !report.warnings.is_empty() {
+            let _ = app.emit("recording-warning", report.warnings.join(" "));
+        }
+        Ok((report, job))
+    }
+
     async fn finalize_files(
         &mut self,
         recording_duration: Option<f64>,
         outcome: RecordingOutcome,
     ) -> Result<RecordingSaveReport, String> {
+        let (mut report, job) = self.prepare_files(recording_duration, outcome).await;
+        if let Some(job) = job {
+            let encoded = job.encode().await;
+            let encoded = match encoded {
+                Ok(staged) if job.verify(&staged).await => Ok(staged),
+                Ok(staged) => {
+                    job.discard(staged).await;
+                    Err(AUDIO_NOT_VERIFIED.to_string())
+                }
+                Err(error) => Err(error),
+            };
+            let finished = job.publish(encoded, true).await;
+            report.merge(finished);
+        }
+        Ok(report)
+    }
+
+    /// Everything Stop must have on disk before the meeting is committed:
+    /// the transcript snapshot, the stopped details and, while audio is still
+    /// to be encoded, an outcome that says the audio is not saved yet.
+    async fn prepare_files(
+        &mut self,
+        recording_duration: Option<f64>,
+        outcome: RecordingOutcome,
+    ) -> (RecordingSaveReport, Option<AudioJob>) {
         info!("Stopping recording saver");
+        let started = Instant::now();
         self.close_transcript_input();
         if let Some(mut task) = self.snapshot_task.take() {
             task.abort();
@@ -678,79 +890,79 @@ impl RecordingSaver {
             }
         }
 
-        if let Some(saver_arc) = &self.incremental_saver {
-            let saver_arc = saver_arc.clone();
-            let finalized = tokio::task::spawn_blocking(move || {
-                let mut saver = saver_arc.blocking_lock();
-                let result = tokio::runtime::Handle::current().block_on(saver.finalize());
-                (result, saver.capture_incomplete, saver.raw_fully_encoded)
-            })
-            .await;
-            match finalized {
-                Ok((Ok(path), gaps, raw_fully_encoded)) => {
-                    report.outcome.capture_incomplete |= gaps;
-                    report.audio_path = Some(path.to_string_lossy().into_owned());
-                    report.raw_fully_encoded = raw_fully_encoded;
+        let job = match (&self.incremental_saver, &self.meeting_folder) {
+            (Some(encoder), Some(folder)) => {
+                // Mark the audio as not saved before anything is committed, so
+                // a crash from here on leaves the state recovery repairs.
+                let pending = RecordingOutcome {
+                    audio_save_failed: true,
+                    ..report.outcome.clone()
+                };
+                let marker_folder = folder.clone();
+                if !tokio::task::spawn_blocking(move || pending.write(&marker_folder))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    // The final outcome write decides the persistent warning.
+                    debug!("Pending audio status could not be written; the final write will retry");
                 }
-                Ok((Err(error), _, _)) => {
-                    report.outcome.audio_save_failed = true;
+                Some(AudioJob {
+                    folder: folder.clone(),
+                    encoder: encoder.clone(),
+                    metadata: self.metadata.clone(),
+                    metadata_lock: self.metadata_write_lock.clone(),
+                    outcome: report.outcome.clone(),
+                    meeting_name: self.meeting_name.clone(),
+                    registration: super::background_save::Registration::new(folder),
+                })
+            }
+            _ => None,
+        };
+        if job.is_none() {
+            if let (Some(folder), Some(mut metadata)) =
+                (&self.meeting_folder, self.metadata.clone())
+            {
+                metadata.status = "completed".into();
+                if save_metadata(
+                    folder.clone(),
+                    metadata.clone(),
+                    false,
+                    self.metadata_write_lock.clone(),
+                )
+                .await
+                .is_err()
+                {
+                    report.outcome.recording_files_incomplete = true;
                     report
                         .warnings
-                        .push(final_audio_failure_message(&error.to_string()));
+                        .push("The recording details could not be saved.");
                 }
-                Err(_) => {
-                    report.outcome.audio_save_failed = true;
-                    report.warnings.push("The audio finalization worker failed. Keep the meeting recovery files and retry recovery.");
+                self.metadata = Some(metadata);
+            }
+            if let Some(folder) = &self.meeting_folder {
+                let outcome = report.outcome.clone();
+                let folder = folder.clone();
+                if !tokio::task::spawn_blocking(move || outcome.write(&folder))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    report.outcome.recording_files_incomplete = true;
+                    report
+                        .warnings
+                        .push("The recording warning status could not be saved.");
                 }
             }
         }
-
-        if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
-            metadata.status = if report.outcome.audio_save_failed {
-                "error"
+        info!(
+            "Recording files prepared in {} ms (audio {})",
+            started.elapsed().as_millis(),
+            if job.is_some() {
+                "to be encoded"
             } else {
-                "completed"
+                "not kept"
             }
-            .into();
-            if save_metadata(
-                folder.clone(),
-                metadata.clone(),
-                false,
-                self.metadata_write_lock.clone(),
-            )
-            .await
-            .is_err()
-            {
-                report.outcome.recording_files_incomplete = true;
-                report
-                    .warnings
-                    .push("The recording details could not be saved.");
-            }
-            self.metadata = Some(metadata);
-        }
-        // Persist gaps before discarding redundant originals. Missing samples
-        // cannot be reconstructed by retaining an otherwise encoded raw spool.
-        if let Some(folder) = &self.meeting_folder {
-            let outcome = report.outcome.clone();
-            let folder = folder.clone();
-            let clean_spool = report.raw_fully_encoded && report.audio_path.is_some();
-            let outcome_saved = tokio::task::spawn_blocking(move || {
-                outcome.write(&folder)?;
-                if clean_spool {
-                    let _ = std::fs::remove_dir_all(folder.join(".audio-spool"));
-                }
-                Ok::<_, String>(())
-            })
-            .await
-            .is_ok_and(|result| result.is_ok());
-            if !outcome_saved {
-                report.outcome.recording_files_incomplete = true;
-                report
-                    .warnings
-                    .push("The recording warning status could not be saved.");
-            }
-        }
-        Ok(report)
+        );
+        (report, job)
     }
 
     /// Get the meeting folder path (for passing to backend)
@@ -850,6 +1062,29 @@ async fn save_metadata(
             );
         }
         result
+    })
+    .await?
+}
+
+/// Set the final status on the folder's marker. The marker may have been
+/// stamped with its library meeting since Stop wrote it, so only the status
+/// changes; an unreadable marker is replaced with the full details.
+async fn save_final_status(
+    folder: PathBuf,
+    metadata: MeetingMetadata,
+    write_lock: Arc<Mutex<()>>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let _writer = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        match crate::database::meeting_files::read_marker(&folder) {
+            Some(mut marker) if marker.is_object() => {
+                marker["status"] = metadata.status.clone().into();
+                let json = serde_json::to_vec_pretty(&marker)?;
+                crate::library::atomic_write(&folder.join("metadata.json"), &json)
+                    .map_err(anyhow::Error::msg)
+            }
+            _ => write_metadata(&folder, &metadata),
+        }
     })
     .await?
 }

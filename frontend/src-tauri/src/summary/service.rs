@@ -1,4 +1,4 @@
-use super::request_config::{AuthorizedRequest, Execution};
+use super::request_config::{AuthorizedRequest, Execution, SignInRoute};
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
@@ -288,6 +288,9 @@ async fn finish_generation_error(
 
 pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     use super::automatic::{DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED};
+    if passes_through(error) {
+        return Some(error.to_owned());
+    }
     if [
         DESTINATION_CHANGED,
         DISABLED,
@@ -360,9 +363,15 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     None
 }
 
+/// Refusals that already name their reason and action are shown unchanged.
+fn passes_through(error: &str) -> bool {
+    error.starts_with(super::request_config::ACCOUNT_PAUSED)
+        || error == crate::library::local_only::KEPT_ON_THIS_PC
+}
+
 fn provider_diagnostic(provider: &LLMProvider, error: &str) -> String {
     use super::automatic::{DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED};
-    if [DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED].contains(&error) {
+    if [DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED].contains(&error) || passes_through(error) {
         return error.to_owned();
     }
     let provider = super::llm_client::provider_name(provider);
@@ -956,6 +965,40 @@ impl SummaryService {
             api_key
         };
 
+        // Keep on this PC: only a destination on this PC may receive this
+        // meeting. Checked before any request, including model metadata probes.
+        let destination_is_local = match execution {
+            Some(Execution::BuiltIn) => true,
+            Some(Execution::Ollama { base, .. }) => super::request_config::is_loopback(base),
+            Some(Execution::Compatible(compatible)) => {
+                provider == LLMProvider::CustomOpenAI
+                    && super::request_config::canonical_endpoint(&compatible.destination().0)
+                        .is_ok_and(|endpoint| super::request_config::is_loopback(&endpoint))
+            }
+            Some(_) => false,
+            None => crate::library::local_only::route_is_local(
+                &provider,
+                ollama_endpoint.as_deref(),
+                custom_openai_endpoint.as_deref(),
+            ),
+        };
+        if let Err(reason) = crate::library::local_only::ensure_route_allowed(
+            &pool,
+            &meeting_id,
+            destination_is_local,
+        )
+        .await
+        {
+            finish_provider_error(&pool, &meeting_id, cancellation_token, &reason).await;
+            return;
+        }
+        // A kept meeting got this far only because the destination is on this
+        // PC. Its requests are dialed directly: no proxy, no redirect and
+        // `localhost` pinned to this PC. An unreadable switch counts as kept.
+        let kept_on_this_pc = crate::library::local_only::is_kept(&pool, &meeting_id)
+            .await
+            .unwrap_or(true);
+
         let context_hint = if let Some(Execution::Ollama { client, .. }) = execution {
             let probe = async {
                 if let Some(check) = check {
@@ -1136,6 +1179,10 @@ impl SummaryService {
                 };
                 OpenAICompatibleProcessingProvider::new(provider_config)
             };
+            let openai_provider = match openai_provider {
+                Ok(provider) if kept_on_this_pc => provider.into_direct_loopback(),
+                other => other,
+            };
 
             let generation_model = openai_provider
                 .as_ref()
@@ -1249,7 +1296,18 @@ impl SummaryService {
                 }
             };
 
-            let codex_provider = provider_from_app(&app);
+            // An automatic request uses only its approved, account-bound route.
+            let codex_provider = match execution {
+                Some(Execution::SignIn {
+                    route: SignInRoute::Codex(bound),
+                    ..
+                }) => Ok(match check {
+                    Some(check) => bound.clone().with_dispatch_check(check.clone()),
+                    None => bound.clone(),
+                }),
+                Some(_) => Err("The authorized summary request has an invalid transport".into()),
+                None => provider_from_app(&app),
+            };
             let generation_model = codex_provider
                 .as_ref()
                 .ok()
@@ -1400,6 +1458,29 @@ impl SummaryService {
             Some(Execution::Ollama { client, .. } | Execution::Standard { client, .. }) => {
                 client.clone()
             }
+            _ if kept_on_this_pc && provider == LLMProvider::Ollama => {
+                let direct = super::request_config::canonical_endpoint(
+                    ollama_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|endpoint| !endpoint.is_empty())
+                        .unwrap_or("http://localhost:11434"),
+                )
+                .and_then(|endpoint| super::request_config::direct_loopback_client(&endpoint))
+                .and_then(|builder| {
+                    builder
+                        .build()
+                        .map_err(|_| "Could not initialize the Ollama connection".to_string())
+                });
+                match direct {
+                    Ok(client) => client,
+                    Err(reason) => {
+                        finish_provider_error(&pool, &meeting_id, cancellation_token, &reason)
+                            .await;
+                        return;
+                    }
+                }
+            }
             _ => reqwest::Client::new(),
         };
         let dispatch = execution.map(|execution| SummaryDispatch {
@@ -1410,6 +1491,13 @@ impl SummaryService {
                 _ => None,
             },
             check,
+            claude_code: match execution {
+                Execution::SignIn {
+                    route: SignInRoute::ClaudeCode(bound),
+                    ..
+                } => Some(bound),
+                _ => None,
+            },
         });
         let result = generate_meeting_summary(
             &client,
@@ -1958,7 +2046,7 @@ pub(crate) fn structured_provider_prompt(
     language: &str,
 ) -> String {
     let language = language_name_from_code(language).unwrap_or("English");
-    format!("{custom}\n\nPopulate notes_markdown with the complete meeting report in {language}, using the exact section layout and instructions below. Include supplied source links with supported claims. Also populate all structured decision, risk, question, action and email fields for exports. Do not omit structured fields just because they are in the report.\n\n{}\n\n{}", template.to_markdown_structure(), template.to_section_instructions())
+    format!("{custom}\n\nPopulate notes_markdown with the complete meeting report in {language}, using the exact section layout and instructions below. Write the section headings and filler text such as \"None noted.\" in {language} too, keeping the sections in the given order. Write due dates as YYYY-MM-DD. Include supplied source links with supported claims. Also populate all structured decision, risk, question, action and email fields for exports. Do not omit structured fields just because they are in the report.\n\n{}\n\n{}", template.to_markdown_structure(), template.to_section_instructions())
 }
 
 #[cfg(test)]

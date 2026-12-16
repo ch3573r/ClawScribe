@@ -68,6 +68,7 @@ import { exportMeetingSubtitles, isSubtitleFormat, subtitleFormats, type Subtitl
 import { useWebhookSettings } from "@/hooks/useWebhookSettings";
 import { canSendWebhook, webhookCommandError, webhookDeliveryMessage, type WebhookDelivery } from "@/lib/webhook";
 import { WebhookExportHistory } from "./WebhookExportHistory";
+import { fixedRefusal, KEPT_ON_THIS_PC, LOCAL_ONLY_REASON, localOnlyError } from "@/lib/meeting-local-only";
 
 interface MeetingExportButtonsProps {
   meetingId: string;
@@ -79,6 +80,8 @@ interface MeetingExportButtonsProps {
   onReviewActions?: () => void;
   onReviewEmail?: () => void;
   seriesDestination?: FollowUpDestination | null;
+  /** Keep on this PC is on: actions that send this meeting off the PC are disabled. */
+  keptOnThisPc?: boolean;
 }
 
 type LocalExportDestination = "word" | "markdown" | SubtitleFormat;
@@ -156,6 +159,13 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A fixed refusal from the core (Keep on this PC) replaces the generic failure toast. */
+function showRefusal(error: unknown): boolean {
+  const refusal = fixedRefusal(error);
+  if (refusal) toast.error(refusal);
+  return refusal !== null;
+}
+
 /**
  * Document exports share content options and stay available without a summary.
  * Microsoft destinations require a connection; task exports retain their review.
@@ -169,8 +179,12 @@ export function MeetingExportButtons({
   onReviewActions,
   onReviewEmail,
   seriesDestination,
+  keptOnThisPc = false,
 }: MeetingExportButtonsProps) {
   const router = useRouter();
+  // Read at send time: the switch can change while an export dialog is open.
+  const kept = useRef(keptOnThisPc);
+  kept.current = keptOnThisPc;
   const webhook = useWebhookSettings();
   const webhookConfig = webhook.status === "ready" ? webhook.value : null;
   const [connected, setConnected] = useState(false);
@@ -444,6 +458,7 @@ export function MeetingExportButtons({
       else await loadResumes();
     } catch (error) {
       const description = errorText(error);
+      if (showRefusal(error)) { setOneNoteOpen(false); return; }
       toast.error("OneNote export failed", { description, action: /export history/i.test(description)
         ? { label: "View history", onClick: () => { setOneNoteOpen(false); void openHistory(); } }
         : undefined });
@@ -542,6 +557,8 @@ export function MeetingExportButtons({
           return;
         } catch (restError) {
           const message = errorText(restError);
+          // Refused for Keep on this PC: no draft copy and no browser page either.
+          if (showRefusal(restError)) return;
           if (message.startsWith("Another export is in progress")) {
             toast.info("Another export is in progress", { description: "Wait for it to finish, then retry." });
             return;
@@ -582,6 +599,7 @@ export function MeetingExportButtons({
             : "Paste into the Confluence editor. Markdown was copied.",
       });
     } catch (e) {
+      if (showRefusal(e)) return;
       toast.error("Confluence export failed", {
         description: errorText(e),
       });
@@ -630,6 +648,7 @@ export function MeetingExportButtons({
       });
     } catch (e) {
       const description = errorText(e);
+      if (showRefusal(e)) return;
       toast.error("OneDrive export failed", {
         description,
         action: /export history/i.test(description)
@@ -688,7 +707,31 @@ export function MeetingExportButtons({
     }
   };
 
-  const submitDocumentExport = () => {
+  const submitDocumentExport = async () => {
+    if (documentDestination === "confluence" || documentDestination === "onedrive") {
+      // The browser-draft Confluence path never reaches the core, so the switch is read from the
+      // core here. A switch that cannot be read stops the export.
+      if (pending.current) return;
+      let keep = kept.current;
+      if (!keep) {
+        // Busy while the core answers, so a second click or closing the dialog cannot overtake it.
+        pending.current = true;
+        setBusy(documentDestination);
+        try {
+          keep = await invoke<boolean>("get_meeting_local_only", { meetingId });
+        } catch (e) {
+          toast.error(localOnlyError(e, "load"));
+          return;
+        } finally {
+          pending.current = false;
+          setBusy(null);
+        }
+      }
+      if (keep) {
+        toast.error(KEPT_ON_THIS_PC);
+        return;
+      }
+    }
     if (documentDestination === "confluence") return exportConfluence();
     if (documentDestination === "onedrive") return exportOneDrive();
     if (documentDestination) return exportLocalDocument(documentDestination);
@@ -729,6 +772,7 @@ export function MeetingExportButtons({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52">
           <DropdownMenuLabel>Export meeting to</DropdownMenuLabel>
+          {keptOnThisPc && <p id="export-kept-on-this-pc" className="px-2 pb-1.5 text-xs text-muted-foreground">{LOCAL_ONLY_REASON}</p>}
           <DropdownMenuItem onClick={() => openDocumentExport("word")}>
             <WordIcon className="mr-2 h-4 w-4" />
             Word document (.docx)
@@ -744,38 +788,38 @@ export function MeetingExportButtons({
             </DropdownMenuItem>
           ))}
           {connected && (
-            <DropdownMenuItem onClick={openOneNote}>
+            <DropdownMenuItem disabled={keptOnThisPc} aria-describedby={keptOnThisPc ? "export-kept-on-this-pc" : undefined} onClick={openOneNote}>
               <OneNoteIcon className="mr-2 h-4 w-4" />
               OneNote
             </DropdownMenuItem>
           )}
           {connected && (
-            <DropdownMenuItem onClick={() => openDocumentExport("onedrive")}>
+            <DropdownMenuItem disabled={keptOnThisPc} aria-describedby={keptOnThisPc ? "export-kept-on-this-pc" : undefined} onClick={() => openDocumentExport("onedrive")}>
               <OneDriveIcon className="mr-2 h-4 w-4" />
               OneDrive DOCX/PDF
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem onSelect={openPlanner}>
+          <DropdownMenuItem disabled={keptOnThisPc && plannerReady} aria-describedby={keptOnThisPc && plannerReady ? "export-kept-on-this-pc" : undefined} onSelect={openPlanner}>
             <PlannerIcon className="mr-2 h-4 w-4" />
             {plannerReady ? "Planner action items" : "Set up Planner"}
             {plannerReady && seriesDestination === "planner" && " · Series preference"}
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={openToDo}>
+          <DropdownMenuItem disabled={keptOnThisPc && toDoReady} aria-describedby={keptOnThisPc && toDoReady ? "export-kept-on-this-pc" : undefined} onSelect={openToDo}>
             <ToDoIcon className="mr-2 h-4 w-4" />
             {toDoReady ? "Microsoft To Do tasks" : "Set up Microsoft To Do"}
             {toDoReady && seriesDestination === "todo" && " · Series preference"}
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => openDocumentExport("confluence")}>
+          <DropdownMenuItem disabled={keptOnThisPc} aria-describedby={keptOnThisPc ? "export-kept-on-this-pc" : undefined} onClick={() => openDocumentExport("confluence")}>
             <ConfluenceIcon className="mr-2 h-4 w-4" />
             Confluence
           </DropdownMenuItem>
           {canSendWebhook(webhookConfig) && (
-            <DropdownMenuItem onSelect={() => void sendWebhook()}>
+            <DropdownMenuItem disabled={keptOnThisPc} aria-describedby={keptOnThisPc ? "export-kept-on-this-pc" : undefined} onSelect={() => void sendWebhook()}>
               <Webhook className="mr-2 h-4 w-4" />
               Send to webhook
             </DropdownMenuItem>
           )}
-          {onReviewEmail && <DropdownMenuItem onSelect={onReviewEmail}>Follow-up email{seriesDestination === "email" && " · Series preference"}</DropdownMenuItem>}
+          {onReviewEmail && <DropdownMenuItem disabled={keptOnThisPc} aria-describedby={keptOnThisPc ? "export-kept-on-this-pc" : undefined} onSelect={onReviewEmail}>Follow-up email{seriesDestination === "email" && " · Series preference"}</DropdownMenuItem>}
           <DropdownMenuItem onClick={() => void openHistory()}>Export history</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

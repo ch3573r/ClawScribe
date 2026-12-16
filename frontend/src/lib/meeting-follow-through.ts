@@ -54,8 +54,16 @@ export interface OpenAction {
   title: string;
   owner: string | null;
   dueDate: string | null;
+  /** The due value as written when it is not a date. Present only when the core sent it. */
+  dueText?: string;
   sourceKey: string | null;
   done: boolean;
+  /** An action item in the notes that is neither saved nor dismissed. Its `id`
+   * is the suggestion ID that Accept and Dismiss send back. */
+  suggested: boolean;
+  /** Where this saved action was exported ("Planner", "Microsoft To Do"). Such
+   * an action is changed and completed there. Always empty on a suggestion. */
+  exportedTo: string[];
 }
 
 export interface OpenActionRow {
@@ -74,11 +82,47 @@ export interface ActionExportGroup {
 export interface MeetingActionsOverview {
   openCount: number;
   hasSuggestions: boolean;
+  /** Open action items in the notes that are neither saved nor dismissed. */
+  suggestedCount: number;
 }
 
-export function meetingActionsLabel(overview: MeetingActionsOverview | null) {
+/** The Actions button text: "Actions (2) · 3 suggested". */
+export function meetingActionsText(overview: MeetingActionsOverview | null) {
   if (!overview) return "Actions";
-  return `Actions (${overview.openCount})${overview.hasSuggestions ? ", new summary suggestions" : ""}`;
+  const suggested = overview.suggestedCount > 0 ? ` · ${overview.suggestedCount} suggested` : "";
+  return `Actions (${overview.openCount})${suggested}`;
+}
+
+/** The Actions button's accessible name, without the visual separator. */
+export function meetingActionsLabel(overview: MeetingActionsOverview | null) {
+  return meetingActionsText(overview).replace(" · ", ", ");
+}
+
+/** Core errors the Open actions view answers by reloading the list. */
+export const SUGGESTION_GONE = "This suggestion is no longer in the notes. Reload the actions.";
+export const EXPORTED_LOCKED = "This task is now in Microsoft 365. Change or complete it there.";
+export const EXPORT_HISTORY_UNAVAILABLE = "Could not check where this task was exported. Try again.";
+
+const SUGGESTION_ID_PREFIX = "suggested:";
+
+/** A suggested row's ID ("suggested:<localId>:<titleHash>") never names a saved action. */
+export function isSuggestedActionId(id: string | null | undefined) {
+  return !!id?.startsWith(SUGGESTION_ID_PREFIX);
+}
+
+/** Where a saved action was exported; empty for suggestions and actions kept here. */
+export function exportedDestinations(action: Pick<OpenAction, "suggested" | "exportedTo">): readonly string[] {
+  return action.suggested ? [] : action.exportedTo ?? [];
+}
+
+/** The line shown on an exported action, in the meeting dialog and in Open actions. */
+export function exportedActionNotice(destinations: readonly string[]) {
+  return `Now in ${destinations.join(" and ")}. Change or complete it there.`;
+}
+
+/** Only open, saved actions that still live here can be exported. */
+export function canSelectForExport(action: Pick<OpenAction, "done" | "suggested" | "exportedTo">) {
+  return !action.done && !action.suggested && exportedDestinations(action).length === 0;
 }
 
 export function actionRowKey(meetingId: string, actionId: string) {
@@ -88,7 +132,7 @@ export function actionRowKey(meetingId: string, actionId: string) {
 export function groupSelectedActions(rows: readonly OpenActionRow[], selected: ReadonlySet<string>) {
   const groups = new Map<string, ActionExportGroup>();
   for (const { meetingId, meetingTitle, action } of rows) {
-    if (action.done || !selected.has(actionRowKey(meetingId, action.id))) continue;
+    if (!canSelectForExport(action) || !selected.has(actionRowKey(meetingId, action.id))) continue;
     let group = groups.get(meetingId);
     if (!group) {
       group = { meetingId, meetingTitle, actionIds: [] };
@@ -107,8 +151,12 @@ export interface SeriesOccurrence {
   actions: OpenAction[];
 }
 
+/** Opens the meeting's Actions dialog, focused on a saved action. A suggestion
+ * has no saved action to focus, so its link opens the dialog alone, which
+ * offers "Add summary suggestions". */
 export function meetingActionUrl(meetingId: string, actionId: string, fromArchive = true) {
-  const query = new URLSearchParams({ id: meetingId, archiveAction: "actions", actionId });
+  const query = new URLSearchParams({ id: meetingId, archiveAction: "actions" });
+  if (!isSuggestedActionId(actionId)) query.set("actionId", actionId);
   if (fromArchive) query.set("from", "archive");
   return `/meeting-details?${query}`;
 }

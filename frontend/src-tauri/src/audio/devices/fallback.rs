@@ -80,15 +80,18 @@ pub fn get_safe_recording_devices_macos() -> Result<(Option<AudioDevice>, Option
         let device_kind = InputDeviceKind::detect(&mic.name, 512, 48000);
 
         if device_kind.is_bluetooth() {
-            warn!("🎧 Bluetooth microphone detected: '{}'", mic.name);
+            warn!(
+                "🎧 Bluetooth microphone detected: {}",
+                crate::audio::device_log::label("microphone", &mic.name)
+            );
             warn!("   Bluetooth introduces variable sample rates with Core Audio");
 
             // Try to find built-in microphone as fallback
             match find_builtin_input_device()? {
                 Some(builtin_mic) => {
                     info!(
-                        "→ ✅ Overriding to stable built-in microphone: '{}'",
-                        builtin_mic.name
+                        "→ ✅ Overriding to stable built-in microphone: {}",
+                        crate::audio::device_log::label("microphone", &builtin_mic.name)
                     );
                     info!("   Built-in provides consistent sample rates for reliable mixing");
                     Some(builtin_mic)
@@ -103,8 +106,9 @@ pub fn get_safe_recording_devices_macos() -> Result<(Option<AudioDevice>, Option
         } else {
             // Not Bluetooth - use as-is
             info!(
-                "✅ Using wired/built-in microphone: '{}' (device type: {:?})",
-                mic.name, device_kind
+                "✅ Using wired/built-in microphone: {} (device type: {:?})",
+                crate::audio::device_log::label("microphone", &mic.name),
+                device_kind
             );
             Some(mic.clone())
         }
@@ -127,14 +131,18 @@ pub fn get_safe_recording_devices_macos() -> Result<(Option<AudioDevice>, Option
         let device_kind = InputDeviceKind::detect(&speaker.name, 512, 48000);
 
         if device_kind.is_bluetooth() {
-            warn!("🔊 Bluetooth speaker detected: '{}'", speaker.name);
+            warn!(
+                "🔊 Bluetooth speaker detected: {}",
+                crate::audio::device_log::label("output", &speaker.name)
+            );
             info!("   macOS: ScreenCaptureKit captures digital stream BEFORE Bluetooth encoding");
             info!("   Keeping Bluetooth speaker - captures from active output (pristine quality)");
             Some(speaker.clone())
         } else {
             info!(
-                "✅ Using wired/built-in speaker: '{}' (device type: {:?})",
-                speaker.name, device_kind
+                "✅ Using wired/built-in speaker: {} (device type: {:?})",
+                crate::audio::device_log::label("output", &speaker.name),
+                device_kind
             );
             Some(speaker.clone())
         }
@@ -147,18 +155,27 @@ pub fn get_safe_recording_devices_macos() -> Result<(Option<AudioDevice>, Option
     match (&final_mic, &final_speaker) {
         (Some(mic), Some(speaker)) => {
             info!("📋 [macOS] Recording device selection complete:");
-            info!("   Microphone: '{}'", mic.name);
-            info!("   System Audio: '{}' (via ScreenCaptureKit)", speaker.name);
+            info!(
+                "   Microphone: {}",
+                crate::audio::device_log::label("microphone", &mic.name)
+            );
+            info!(
+                "   System Audio: {} (via ScreenCaptureKit)",
+                crate::audio::device_log::label("output", &speaker.name)
+            );
         }
         (Some(mic), None) => {
             info!("📋 [macOS] Recording device selection complete:");
-            info!("   Microphone: '{}' (system audio unavailable)", mic.name);
+            info!(
+                "   Microphone: {} (system audio unavailable)",
+                crate::audio::device_log::label("microphone", &mic.name)
+            );
         }
         (None, Some(speaker)) => {
             warn!("📋 [macOS] Recording device selection complete:");
             warn!(
-                "   System Audio: '{}' (microphone unavailable)",
-                speaker.name
+                "   System Audio: {} (microphone unavailable)",
+                crate::audio::device_log::label("output", &speaker.name)
             );
         }
         (None, None) => {

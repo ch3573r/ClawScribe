@@ -197,8 +197,13 @@ pub struct LoudnessNormalizer {
     limiter: TruePeakLimiter,
     gain_linear: f32,
     loudness_buffer: Vec<f32>,
+    /// Interleaved samples per loudness update: one 100 ms block, the step at
+    /// which EBU R128 integrated loudness can change.
+    analyze_block: usize,
     true_peak_limit: f32,
     max_gain: f32,
+    #[cfg(test)]
+    loudness_queries: usize,
 }
 
 impl LoudnessNormalizer {
@@ -209,26 +214,32 @@ impl LoudnessNormalizer {
     /// * `sample_rate` - Sample rate in Hz (e.g., 48000)
     pub fn new(channels: u32, sample_rate: u32) -> Result<Self> {
         const TRUE_PEAK_LIMIT: f64 = -1.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
 
+        // The histogram keeps fixed-size gating state, so memory and the cost
+        // of a global loudness query do not grow with the meeting. Peaks are
+        // limited by `TruePeakLimiter`; the meter's true-peak mode was unused.
         let ebur128 = ebur128::EbuR128::new(
             channels,
             sample_rate,
-            ebur128::Mode::I | ebur128::Mode::TRUE_PEAK,
+            ebur128::Mode::I | ebur128::Mode::HISTOGRAM,
         )
         .map_err(|e| anyhow::anyhow!("Failed to create EBU R128 normalizer: {}", e))?;
 
         let true_peak_limit = 10_f32.powf(TRUE_PEAK_LIMIT as f32 / 20.0);
+        let analyze_block = (sample_rate as usize / 10).max(1) * channels.max(1) as usize;
 
         Ok(Self {
             ebur128,
             limiter: TruePeakLimiter::new(sample_rate),
             gain_linear: 1.0,
-            loudness_buffer: Vec::with_capacity(ANALYZE_CHUNK_SIZE),
+            loudness_buffer: Vec::with_capacity(analyze_block),
+            analyze_block,
             true_peak_limit,
             // Bound amplification to about +18 dB. Integrated loudness can
             // include a quiet microphone's background and far-end bleed.
             max_gain: 8.0,
+            #[cfg(test)]
+            loudness_queries: 0,
         })
     }
 
@@ -250,7 +261,6 @@ impl LoudnessNormalizer {
         }
 
         const TARGET_LUFS: f64 = -23.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
 
         let mut normalized_samples = Vec::with_capacity(samples.len());
 
@@ -258,11 +268,15 @@ impl LoudnessNormalizer {
             // Accumulate samples for loudness analysis
             self.loudness_buffer.push(sample);
 
-            // Analyze loudness every 512 samples
-            if self.loudness_buffer.len() >= ANALYZE_CHUNK_SIZE {
+            // Integrated loudness advances in 100 ms steps; query it once per step.
+            if self.loudness_buffer.len() >= self.analyze_block {
                 if let Err(e) = self.ebur128.add_frames_f32(&self.loudness_buffer) {
                     warn!("Failed to add frames to EBU R128: {}", e);
                 } else {
+                    #[cfg(test)]
+                    {
+                        self.loudness_queries += 1;
+                    }
                     // Update gain based on cumulative loudness
                     if let Ok(current_lufs) = self.ebur128.loudness_global() {
                         if current_lufs.is_finite() && current_lufs < 0.0 {
@@ -327,6 +341,32 @@ mod loudness_tests {
             .map(|sample| sample.abs())
             .fold(0.0, f32::max);
         assert!(peak <= amplitude * 8.0, "quiet input peak grew to {peak}");
+    }
+
+    #[test]
+    fn loudness_queries_stay_at_ten_a_second_with_bounded_state() {
+        let rate = 48_000;
+        let mut normalizer = LoudnessNormalizer::new(1, rate).unwrap();
+        // The histogram mode keeps fixed-size gating state for any duration.
+        assert!(normalizer
+            .ebur128
+            .mode()
+            .contains(ebur128::Mode::I | ebur128::Mode::HISTOGRAM));
+        assert!(!normalizer.ebur128.mode().contains(ebur128::Mode::TRUE_PEAK));
+        // Ten minutes of 10 ms callbacks, as a microphone delivers them.
+        let callback: Vec<f32> = (0..480)
+            .map(|index| 0.05 * (std::f32::consts::TAU * index as f32 / 48.0).sin())
+            .collect();
+        let seconds = 600;
+        for _ in 0..seconds * 100 {
+            assert_eq!(
+                normalizer.normalize_loudness(&callback).len(),
+                callback.len()
+            );
+        }
+        assert_eq!(normalizer.loudness_queries, seconds * 10);
+        assert!(normalizer.loudness_buffer.capacity() <= rate as usize / 10 + 480);
+        assert!(normalizer.gain_linear > 1.0 && normalizer.gain_linear <= 8.0);
     }
 }
 

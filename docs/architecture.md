@@ -60,11 +60,29 @@ use a consistent SQLite snapshot so committed WAL data is retained.
 Before pending migrations, startup writes a consistent database snapshot under
 the app-data backups folder and retains the newest two. Fresh databases with no
 user tables do not create an empty snapshot. After successful migrations, each
-startup removes snapshots older than 14 days. Deleted meeting data can remain
+startup removes snapshots older than 14 days except the newest, which is the
+only way back from the last update and is kept at any age. Deleted meeting data
+can remain
 longer while the app is closed or cleanup fails. A backup failure warns without
 blocking startup; already-applied migrations do not create another copy.
+The copy keeps every table, including rebuildable indexes, because the older
+version that may open it cannot rebuild them. The start log records how long
+the copy took and its size.
 
-An opening failure can start an isolated recovery profile with explicit user
+A failed open closes the pool and is classified for the startup dialog
+(`database/setup.rs`). SQLx reports a ledger row this build does not carry as
+`VersionMissing` before applying anything; a version above this build's newest
+migration means a newer build wrote the database, and no copy is offered. Any
+other migration error is a failed migration of this build; every other error
+means the file cannot be opened. After a failed migration the dialog offers the
+snapshot this process wrote just before running the migrations, never an older
+one. Restoring reads the snapshot through SQLite (`quick_check`, then
+`VACUUM INTO` a staged file), renames the live database and its SQLite sidecar
+files to `meeting_minutes-failed-update-<time>.sqlite*` without replacing any
+file, moves the staged copy into place without replacing a file, and restarts.
+Any failure moves the renamed files back.
+
+An opening failure can also start an isolated recovery profile with explicit user
 consent. Startup prepares and migrates a fresh SQLite database in a new app
 data folder, closes the pool, then atomically saves the active profile's UUID
 beside the original app data directory and requests a restart. The UUID resolves
@@ -222,7 +240,18 @@ whose asynchronous registration finishes after the provider unmounts.
 Per-source workers run DSP and pass the capture position of each block to the
 mixer. The mixer uses a pause-adjusted 48 kHz timeline for both inputs, with
 bounded lookahead and silence where a source has no samples. Saving and live
-speech detection receive the same mixed windows.
+speech detection receive the same mixed windows. A resampled source holds a
+partial input block between packets; while it does, the mixer waits for that
+source, and the worker flushes the block after 200 ms without packets, so
+loopback that stops in silence is not cut when playback resumes.
+`RecordingState::record_capture_loss` is the single place that counts lost
+samples. Each counting site (handoff full, microphone gap, mixer queue full,
+late at the mixer, mixer overflow) passes its place, source, position and
+amount; the state merges adjacent losses, keeps up to 64 events in the capture
+details, logs one sanitized line per event at most once a second, and raises a
+live warning specific to the place. Other capture gaps use
+`mark_capture_incomplete`, which the saved details report as
+`other_capture_gaps`.
 
 `audio/transcription/queue.rs` serves both live recognition and the retained
 recording spool. Startup removes abandoned UUID-named temporary transcription
@@ -262,7 +291,17 @@ A busy slot leaves the repair and its original files available for retry.
 Cached live rows still provide transcript recovery when available. The webview
 marks them saved only after the core returns success. A detached cache entry
 uses a durable meeting ID so a retry after a lost response returns the same meeting.
-Unsuccessful attempts retain the recovery entry and originals. Final transcript, audio and
+Unsuccessful attempts retain the recovery entry and originals. A failed audio
+rebuild reports its likely cause (low free space, or a recording too long for
+the WAV fallback) and allows a transcript-only save on request. That save does
+not encode again, leaves the capture files untouched, flags the meeting's audio
+as failed, and the scan later offers the saved meeting for audio repair. The
+startup disk scan visits each recording root newest first, unsaved folders
+before saved ones, and reads a saved folder only while capture files remain. It
+stays bounded in time and folders; an incomplete scan returns its reason and the
+number of listed folders it did not check, and a wider, still bounded scan can
+be requested. Roots that cannot be read are returned with a reason, except a
+built-in default folder that does not exist. Final transcript, audio and
 metadata writes are independent. Stopped duration and completion time are
 persisted before encoding, using the existing error status until finalization
 succeeds; capture gaps and artifact-save failures have
@@ -286,13 +325,38 @@ longer alternate file cannot authorize cleanup. Publishing a recovered format
 removes the superseded recovery format only after the new file is safely written.
 The core releases recovery files only from a registered meeting folder.
 Incomplete chunks retain their originals.
+`audio/background_save.rs` finishes a stopped recording's audio after Stop has
+released the recording slot. Stop writes the transcript, stopped metadata and
+an outcome with `audio_save_failed` set, then commits the meeting with that
+flag: the state the recovery scan already lists as `unfinished_audio`. The
+background task encodes the spool into `.audio-finalizing.mp4`, verifies that
+its presentation duration covers every spooled sample, sets
+`audio_save_failed = 0` only while the meeting still owns the folder, renames
+the staged file to `audio.mp4`, writes the final outcome and status, and
+removes the spool. The library update precedes the rename, so a crash at any
+step leaves either that recoverable state or a finished meeting. A failed
+encode, verification or rename restores the flag and keeps the spool. While a
+folder is registered, recovery, discard, the recovery scan, playback and
+retranscription refuse it with "The audio is still being saved."; the
+`get_meetings_saving_audio` command lists the meetings, and
+`recording-audio-finished` reports the result. Permanent deletion of the
+folder and installing an update are refused until the save has finished. Automatic notes and the
+recording-saved webhook start after the audio is attached. A Stop started by
+quitting waits for its task within the exit guard's deadline; quitting while an
+earlier recording's audio is saving ends the task and leaves the state above.
+Each step logs its duration and sizes, never paths or names.
+
 Shared stop ownership suppresses duplicate completion events. Quit waits on the
 same native Stop with a deadline. The webview associates its cleanup with the
 stopped recording ID. If a new recording starts, delayed work from the earlier
 Stop leaves the new session's state and navigation alone.
 `audio/outcome.rs` persists recording failures before the completion event;
 meeting/transcript/outcome database writes share a transaction. New schema is
-added through a migration; shipped migrations remain unchanged.
+added through a migration; shipped migrations remain unchanged. The capture
+details JSON carries total lost time, loss events and the longest system
+silence; older rows lack these fields and still load. `set_capture_reviewed`
+stores a per-meeting review time in `recording_outcomes.capture_reviewed_at`,
+and `list_archive_rows` exposes the lost time, other gaps and review state.
 
 `credentials.rs` supplies protected, provider-scoped references for legacy
 settings columns. Optional providers can fail independently without preventing
@@ -372,6 +436,15 @@ and releases the recording job. Recovery can wake the same job after it
 registers or repairs the saved recording. The summary worker reads the
 committed calendar and notes under their existing review and consent rules.
 
+`audio/device_monitor.rs` checks the recorded devices every five seconds (two
+while one is missing). When the system audio preference is the default output
+(Windows), the same pass reads the current default; a change to a listed device
+is reported as `DefaultDeviceChanged`, which the health watch handles through
+the disconnect path (gap marker, source marked missing) followed by an
+immediate reconnect to the new default. Named devices and the microphone are
+not switched. Device names in logs go through `audio/device_log.rs`, which
+prints the kind and a six-digit FNV-1a hash of the name.
+
 Home and Recording settings share one device inventory, refreshed on device
 change, window focus, and manual recheck. Home distinguishes unavailable
 preferred devices from an absent default system output, which permits
@@ -383,8 +456,11 @@ audio-saving and source attribution preferences in place.
 one transaction. The first recognized text is retained in `original_transcript`;
 a batch journal supports undo across restarts. Segment timing stays unchanged,
 and edited word alignment is cleared until an undo restores it or transcription
-rebuilds it. Active summary generation and native recording/processing jobs block
-corrections. Retranscription archives old correction batches instead of applying
+rebuilds it. Active summary generation blocks corrections. Corrections, the file
+retry, retranscription and speaker detection exclude each other per meeting
+(`database/transcript_guard.rs`): a running job on that meeting refuses a
+correction at once, and a correction in flight is waited for up to ten seconds.
+A recording, indexing or a job on another meeting does not block corrections. Retranscription archives old correction batches instead of applying
 undo to replacement segments. SQLite is authoritative. A durable pending marker
 and visible retry preserve corrections if the atomic `transcripts.json` mirror
 cannot be written. Existing migrations are immutable; the correction schema is
@@ -778,7 +854,16 @@ background. FTS deletion is explicit because virtual tables do not inherit
 ordinary foreign-key cascades.
 The FTS physical row ID matches the canonical SQLite transcript row ID, so
 per-row updates and deletions use point lookups rather than scanning the full
-FTS table. Evidence identities continue to use canonical transcript IDs and
+FTS table. A `scope` column holds one token per meeting (`m` followed by the
+lowercase hex of the meeting ID) with weight 0 in the configured rank, so a
+question about up to 32 meetings is matched and ranked inside the index. Larger
+scopes take the best ranked rows from the index first and widen the ranked read
+until 64 in-scope rows are found or the matches run out. Removing a meeting
+source deletes its remaining rows through that column. Migration
+`20261216120000` rebuilds the table in place for up to 100,000 transcript rows;
+larger libraries are filled after start in 5,000-row write transactions with a
+progress marker in `knowledge_settings`, so an interrupted fill resumes and
+never adds a row twice. Evidence identities continue to use canonical transcript IDs and
 spans, independently of that physical projection.
 
 FTS indexes current speaker labels in their own column. Speaker-only hits return
@@ -854,6 +939,18 @@ The native boundary uses the existing resolved SQLx 0.8.6 and libsqlite3-sys
 also support TEXT values and avoid whole-value copies from SQL substring/cast
 expressions. BLOB handles close before their SQLx guards and transactions.
 No SQLite or model runtime version changes accompany this dependency edge.
+
+Archive literal search (`knowledge/store/literal.rs`) finds candidates through
+contentless trigram indexes of titles and transcripts and confirms each on the
+canonical text. The check compares two folds of the Unicode-lowercase text: a
+base fold (ß as ss, ä/ö/ü as a/o/u) against the same fold of each term, and a
+spelled fold (ß as ss, umlauts kept) against the term with ae/oe/ue written as
+umlauts or umlauts written as ae/oe/ue. Highlights map folded matches back to
+canonical byte offsets. The index anchor for each term is an FTS5 expression of
+up to eight spellings of its most selective stretch; anchors of all terms are
+combined with AND. Anchors use only characters that SQLite's trigram tokenizer
+folds exactly like the app (a test checks every case pair against the bundled
+SQLite); others, and terms under three characters, fall back to the bounded scan.
 
 Display speaker, title and date strings are each capped at 1,024 UTF-8 bytes,
 with `metadata_truncated` explicitly marking incomplete previews. Complete

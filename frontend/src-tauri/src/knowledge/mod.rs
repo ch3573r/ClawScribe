@@ -13,6 +13,7 @@ pub mod documents;
 pub mod embedding;
 pub mod evidence;
 pub mod indexer;
+pub(crate) mod keyword_index;
 pub mod live;
 pub mod live_context;
 pub(crate) mod live_notes;

@@ -10,7 +10,16 @@ test('find is literal, case-insensitive and Unicode aware', () => {
   assert.deepEqual(plain(findRanges('a.b (c) [d] a.b', 'a.b')), [{ start: 0, end: 3 }, { start: 12, end: 15 }], 'regular expression characters are plain text');
   assert.deepEqual(plain(findRanges('anything', '(')), []);
   assert.deepEqual(plain(findRanges('anything', '   ')), []);
-  assert.deepEqual(plain(findRanges('Straße ist STRASSE', 'straße')), [{ start: 0, end: 6 }]);
+  assert.deepEqual(plain(findRanges('Straße ist STRASSE', 'straße')), [{ start: 0, end: 6 }, { start: 11, end: 18 }], 'ß and ss find each other');
+  // German spellings find each other, as in the library search.
+  for (const query of ['grösseren', 'groesseren', 'GRÖSSEREN', 'grosseren', 'größeren']) {
+    assert.deepEqual(plain(findRanges('Mit größeren Teams', query)), [{ start: 4, end: 12 }], query);
+  }
+  assert.deepEqual(plain(findRanges('Die Verfügbarkeit prüfen', 'verfugbarkeit')), [{ start: 4, end: 17 }]);
+  assert.deepEqual(plain(findRanges('mit groesseren Teams', 'größeren')), [{ start: 4, end: 14 }], 'an umlaut in the query finds ae/oe/ue in the text');
+  assert.deepEqual(plain(findRanges('mit groesseren Teams', 'grosseren')), [], 'a plain letter never stands for a two-letter spelling');
+  assert.deepEqual(plain(findRanges('Dumont is due', 'due')), [{ start: 10, end: 13 }], 'English words keep their exact meaning');
+  assert.deepEqual(plain(findRanges('Maße und Masse', 'masse')), [{ start: 0, end: 4 }, { start: 9, end: 14 }]);
   assert.equal(normalizeFindQuery('  two   words  '), 'two words');
   assert.equal(normalizeFindQuery('x'.repeat(MAX_FIND_QUERY_LENGTH + 50)).length, MAX_FIND_QUERY_LENGTH);
 });

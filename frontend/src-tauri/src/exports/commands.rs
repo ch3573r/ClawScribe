@@ -437,6 +437,7 @@ pub async fn export_to_onenote<R: Runtime>(
     summary_json: String,
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&section_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Notes.Create").await?;
@@ -487,6 +488,7 @@ pub async fn export_to_planner<R: Runtime>(
     plan_id: String,
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Tasks.ReadWrite").await?;
@@ -550,6 +552,7 @@ pub async fn export_meeting_markdown_to_onenote<R: Runtime>(
     markdown: String,
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&section_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Notes.Create").await?;
@@ -626,6 +629,7 @@ pub async fn export_meeting_to_onenote_section<R: Runtime>(
     resume_id: Option<String>,
     replace_existing: Option<bool>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     validate_onenote_notebook_input(&notebook_id, resume_id.as_deref())?;
     let replace_existing = replace_existing.unwrap_or(false);
     let scope = if replace_existing {
@@ -759,6 +763,36 @@ pub async fn get_meeting_export_history<R: Runtime>(
     meeting_id: String,
 ) -> Result<Vec<MeetingExportHistory>, String> {
     let ledger = load_ledger(&app, &meeting_id).await?;
+    let mut history = history_entries(ledger);
+    history.sort_by(|a, b| b.at.cmp(&a.at));
+    Ok(history)
+}
+
+/// Saved action ID to the destinations it was exported to.
+pub(crate) type ExportedActions = std::collections::HashMap<String, Vec<&'static str>>;
+
+/// The saved actions of a meeting that live in Microsoft 365 now: the same
+/// rule as the Actions dialog, export history entries for that action ID with
+/// status "succeeded". `app_data` is the app data folder.
+pub(crate) fn exported_actions(
+    app_data: &std::path::Path,
+    meeting_id: &str,
+) -> Result<ExportedActions, String> {
+    let folder = super::ledger::meeting_dir(app_data, meeting_id);
+    let ledger = ExportLedger::load_or_new(&folder, meeting_id)?;
+    let mut exported = ExportedActions::new();
+    for entry in history_entries(ledger) {
+        if let (Some(id), ExportStatus::Succeeded) = (entry.action_id, entry.status) {
+            let destinations = exported.entry(id.to_string()).or_default();
+            if !destinations.contains(&entry.destination) {
+                destinations.push(entry.destination);
+            }
+        }
+    }
+    Ok(exported)
+}
+
+fn history_entries(ledger: ExportLedger) -> Vec<MeetingExportHistory> {
     let mut history: Vec<_> = ledger
         .entries
         .into_iter()
@@ -835,8 +869,7 @@ pub async fn get_meeting_export_history<R: Runtime>(
                 can_confirm_absence: true,
             }),
     );
-    history.sort_by(|a, b| b.at.cmp(&a.at));
-    Ok(history)
+    history
 }
 
 #[tauri::command]
@@ -846,6 +879,8 @@ pub async fn list_export_recovery_candidates<R: Runtime>(
     meeting_id: String,
     entry_key: String,
 ) -> Result<super::resolution::ExportCandidates, String> {
+    // Looking for the earlier export sends the meeting's title to the service.
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let scope = super::resolution::scope_for(&entry_key)?;
     let (token, tenant, user, _) = get_token_and_context(&state, scope).await?;
     let account = ExportContext {
@@ -872,6 +907,7 @@ pub async fn reconcile_meeting_export<R: Runtime>(
     confluence_destination: Option<super::confluence::ConfluenceDestination>,
 ) -> Result<(), String> {
     let _guard = export_guard()?;
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let mut ledger = load_ledger(&app, &meeting_id).await?;
     if entry_key.starts_with("confluence:") {
         let destination = confluence_destination
@@ -916,6 +952,7 @@ pub async fn export_meeting_markdown_to_planner<R: Runtime>(
     plan_id: String,
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Tasks.ReadWrite").await?;
@@ -1292,6 +1329,7 @@ pub async fn export_selected_planner_tasks<R: Runtime>(
     tasks: Vec<PlannerTaskInput>,
     preview_candidates: Option<Vec<TaskPreviewCandidate>>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let tasks: Vec<PlannerTaskInput> = tasks
         .into_iter()
         .filter(|t| !t.title.trim().is_empty() && !t.bucket_id.trim().is_empty())
@@ -1437,6 +1475,7 @@ pub async fn export_selected_todo_tasks<R: Runtime>(
     tasks: Vec<ToDoTaskInput>,
     preview_candidates: Option<Vec<TaskPreviewCandidate>>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&list_id])?;
     let tasks: Vec<ToDoTaskInput> = tasks
         .into_iter()
@@ -1674,6 +1713,7 @@ pub async fn export_meeting_to_onedrive_files<R: Runtime>(
     timestamps: Option<bool>,
 ) -> Result<files::OneDriveExportResponse, String> {
     let _guard = export_guard()?;
+    crate::library::local_only::ensure_may_leave_app(&app, &request.meeting_id).await?;
     let (token, tenant_id, user_id, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let app_state = app.state::<crate::state::AppState>();
     let header = super::metadata::Header::load(
@@ -1734,6 +1774,83 @@ pub async fn list_todo_lists(
 #[cfg(test)]
 mod export_history_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_accepted_suggestion_is_exportable_and_an_open_one_is_not() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        let notes = serde_json::json!({
+            "markdown": "## Action items\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Angebot senden | Björn | 2027-01-15 |\n| Bericht schreiben | | |"
+        })
+        .to_string();
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES ('review-test', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(&notes).execute(&pool).await.unwrap();
+        let open = super::super::actions::open_suggestions(&notes, None).unwrap();
+        let accepted =
+            super::super::actions::accept_suggestion(&pool, "review-test", &open[0].row_id())
+                .await
+                .unwrap();
+        let reviewed = super::super::actions::load(&pool, "review-test")
+            .await
+            .unwrap()
+            .unwrap();
+        let history = SelectedTaskHistory::new(Some(&reviewed), None).unwrap();
+        let task = |local_id: &str| PlannerTaskInput {
+            local_id: local_id.into(),
+            original_title_hash: None,
+            title: "Angebot senden".into(),
+            owner: Some("Björn".into()),
+            due_date: Some("2027-01-15".into()),
+            bucket_id: "bucket".into(),
+            details: None,
+        };
+        let items = planner_action_items(vec![task(&accepted.id)], &history).unwrap();
+        let item = &items["bucket"][0];
+        assert_eq!(item.local_action_id, accepted.id);
+        assert_eq!(item.legacy_action, accepted.legacy_action);
+        // The other suggestion stays outside the export until it is accepted.
+        assert!(planner_action_items(vec![task(&open[1].row_id())], &history).is_err());
+    }
+
+    #[test]
+    fn only_succeeded_task_exports_count_as_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ledger = ExportLedger::new("meeting");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
+        for (scope, action, entry) in [
+            (
+                "planner:t:u:p",
+                id,
+                serde_json::json!({"status": "succeeded", "resourceId": "a", "attempts": 1}),
+            ),
+            (
+                "todo:t:u:l",
+                id,
+                serde_json::json!({"status": "succeeded", "resourceId": "b", "attempts": 1}),
+            ),
+            (
+                "planner:t:u:p",
+                other,
+                serde_json::json!({"status": "failed", "attempts": 1}),
+            ),
+        ] {
+            ledger.entries.insert(
+                super::super::ledger::task_key(scope, "meeting", action, ""),
+                serde_json::from_value(entry).unwrap(),
+            );
+        }
+        ledger
+            .save(&super::super::ledger::meeting_dir(root.path(), "meeting"))
+            .unwrap();
+        let exported = exported_actions(root.path(), "meeting").unwrap();
+        assert_eq!(exported.len(), 1);
+        let mut destinations = exported[id].clone();
+        destinations.sort();
+        assert_eq!(destinations, ["Microsoft To Do", "Planner"]);
+        assert!(exported_actions(root.path(), "never-exported")
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn resuming_onenote_uses_the_saved_notebook_instead_of_the_request_field() {

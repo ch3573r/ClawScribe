@@ -6,3 +6,4 @@ pub(crate) mod recovery;
 pub mod repositories;
 pub mod setup;
 pub mod transcript_edits;
+pub(crate) mod transcript_guard;

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronRight, Ellipsis } from "lucide-react";
+import { ChevronRight, Ellipsis, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -17,6 +17,9 @@ import { archiveRecordingFacts, archiveReview, formatArchiveDate, visibleSelecti
 import { MEETING_SERIES_TEMPLATE_CHANGED } from "@/lib/meetingCalendarStore";
 import { ArchiveAudioRemoval, type ArchiveMeeting } from "./ArchiveAudioRemoval";
 import type { BulkAction } from "./ArchiveBulkActions";
+import { displayMeetingTitle } from "@/lib/meeting-title";
+import { AUDIO_FINISHED_EVENT, AUDIO_SAVING_TEXT, withAudioSaving, type AudioFinishedPayload } from "@/lib/audio-saving";
+import { useMeetingsSavingAudio } from "@/hooks/useAudioSaving";
 
 const selectionLimit = 100;
 function meetingHref(id: string, action: ArchiveAction = "review") {
@@ -39,7 +42,12 @@ function actionLabel(review: ReturnType<typeof archiveReview>) {
 }
 
 export function useArchiveMetadata(active: boolean, revision: number, librarySize: number) {
-  const [metadata, setMetadata] = useState<Map<string, ArchiveRow> | null>(null);
+  const [stored, setMetadata] = useState<Map<string, ArchiveRow> | null>(null);
+  // A meeting whose audio Stop is still saving is not a failed save.
+  const savingAudio = useMeetingsSavingAudio();
+  const metadata = useMemo(() => stored && (savingAudio.size
+    ? new Map([...stored].map(([id, row]) => [id, withAudioSaving(row, savingAudio)]))
+    : stored), [stored, savingAudio]);
   const [error, setError] = useState(false);
   const request = useRef(0);
   const refresh = useCallback(async () => {
@@ -60,6 +68,18 @@ export function useArchiveMetadata(active: boolean, revision: number, librarySiz
     window.addEventListener("focus", refresh);
     window.addEventListener(MEETING_SERIES_TEMPLATE_CHANGED, refresh);
     const subscriptions = ["retranscription-complete", "transcript-files-synchronized", "summary-job-changed", "library-changed"].map(event => listen(event, refresh));
+    // A saved audio clears the old "not saved" mark at once, so the row does
+    // not flash "Audio needs recovery" before the rows are read again.
+    subscriptions.push(listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, ({ payload }) => {
+      const id = payload?.meeting_id;
+      if (id && payload.audio_saved) {
+        setMetadata(current => {
+          const row = current?.get(id);
+          return row && current ? new Map(current).set(id, { ...row, audio_save_failed: false }) : current;
+        });
+      }
+      void refresh();
+    }));
     for (const subscription of subscriptions) void subscription.catch(() => {});
     return () => {
       request.current += 1;
@@ -166,13 +186,14 @@ export function ArchiveMeetingRows({
       <div className="min-w-0 flex-1">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Link href={href} onClick={open} className={`block w-fit max-w-full ${hrefClass}`}>{renderTitle?.(meeting) ?? meeting.title}</Link>
+            <Link href={href} onClick={open} className={`block w-fit max-w-full ${hrefClass}`}>{renderTitle?.(meeting) ?? displayMeetingTitle(meeting.title)}</Link>
           </TooltipTrigger>
-          <TooltipContent className="max-w-sm break-words">{meeting.title}</TooltipContent>
+          <TooltipContent className="max-w-sm break-words">{displayMeetingTitle(meeting.title)}</TooltipContent>
         </Tooltip>
         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span>{formatArchiveDate(meeting.created_at)}</span>
           {row && archiveRecordingFacts(row).map(fact => <span key={fact}>{fact}</span>)}
+          {row?.audio_saving && <span className="inline-flex items-center gap-1"><Loader2 aria-hidden="true" className="size-3 animate-spin" />{AUDIO_SAVING_TEXT}</span>}
           {review && <>
             <span>{review.transcript}</span>
             <span className={review.summary === "Summary needs retry" ? "text-warning-foreground" : undefined}>{review.summary}</span>

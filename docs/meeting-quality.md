@@ -22,17 +22,38 @@ On Windows, recording uses the exact name of each selected device. If a device
 disappears, ClawScribe reports the missing source. If two devices have the
 same name, rename one in Windows Sound settings before recording.
 
+When system audio is set to the default output, recording follows that default:
+if Windows switches the default output during a recording (a headset is
+connected or chosen), the system source reopens on the new default within a few
+seconds. The switch is saved as a capture gap. A named output device is never
+switched. The microphone does not follow a changed default: opening a newly
+default Bluetooth headset microphone moves the headset to its hands-free profile
+for every app while the previous microphone still records the speaker.
+
+Logs name audio devices only by kind and a short hash of the name, such as
+`output device 3f9a1c`, because device names often contain a person's name.
+
 The Settings microphone test is independent of recording capture. On Windows,
 an unavailable preferred microphone falls back to the current default, with the
 actual tested device and fallback shown beside its levels. Saved preferences
 remain unchanged.
 
-The recorder counts each stretch of at least 15 seconds without audible
-system samples while the selected output is connected. Pausing resets the timer.
-The saved meeting shows these stretches as quiet periods. Capture warnings
-track separate evidence such as device failures, stalls in a previously
-responsive microphone stream, and dropped samples. Confirm microphone and
-meeting audio in saved playback.
+The recorder measures stretches without audible system samples while the
+selected output is connected, and stores the longest one. A stretch counts as a
+quiet period only when it lasts at least five minutes: one person speaking for
+a few minutes is normal in a call, while capture that follows the wrong output
+stays quiet far longer. Pausing resets the timer. Capture warnings track
+separate evidence such as device failures, stalls in a previously responsive
+microphone stream, and lost samples. Confirm microphone and meeting audio in
+saved playback.
+
+Every loss of samples is recorded with where it happened (the device handoff,
+a microphone delivery gap, the queue into the mixer, audio that reached the
+mixer too late, or a mixer buffer overflow), the source, its position in the
+recording and its length. The saved meeting stores the total lost time and up
+to 64 such events; the live warning names the cause. A normal pause in system
+playback loses nothing: a resampled output's last partial block is delivered
+when playback stops, not when it resumes.
 
 The recorder watches the selected input and output during capture, including
 while the main window is hidden or reloading. It tries to restore the same
@@ -46,7 +67,14 @@ during inference. Whisper reports its runtime backend. Parakeet reports its
 loaded CPU or DirectML/CPU session. Nemotron reports its encoder and decoder
 backends. CPU fallback is shown when reported by the engine. Mixer overflow,
 capture-queue loss and source disconnects can leave gaps. The saved meeting
-flags those gaps even after capture reconnects successfully.
+flags those gaps even after capture reconnects successfully, and records
+whether the gap was counted sample loss or another cause. A person can mark a
+meeting's capture problems as reviewed; the meeting keeps its stored details.
+
+Speech detection keeps short replies such as "Ja" or the "No" in "No, thanks"
+when the model is clearly sure they are speech (at least 120 ms voiced with a
+mean speech probability of 0.85); other speech still needs 250 ms. In synthetic
+tests, clicks, key taps, a 1 kHz tone and white-noise bursts stayed below it.
 
 Speak with the microphone at a usable level, avoid clipping, and use the intended
 language/model selection. Playback is the reference when a name, number, short
@@ -207,15 +235,30 @@ audio and recovery. A torn temporary tail records a gap without retaining the
 spool; unreadable published chunks and originals needed after a failed save
 are retained.
 
-Stopped duration and completion time are saved before the final encode. A crash
-during encoding leaves a stopped, unfinished meeting available to recovery.
+Stopped duration and completion time are saved before the final encode. Stop
+saves the transcript, details and outcome, commits the meeting to the library
+with its audio marked as not yet saved, and frees the recorder. A new recording
+can start at once. The audio is then encoded in the background into a hidden
+file, checked to cover every captured sample, marked as saved in the library,
+and published as `audio.mp4`; only then is the raw capture removed. Until it
+finishes, the meeting page says the audio is still being saved, and playback,
+recovery and retranscription of that folder wait. If the encode or the check
+fails, or the app ends during it, the meeting stays in the library with its raw
+capture, and **Interrupted recordings** offers to finish the audio. Quitting
+during a recording waits for its audio within the normal quit deadline; quitting
+later, while an earlier recording's audio is still being saved, leaves that
+audio to **Interrupted recordings**.
+
 Final audio is encoded once from available raw chunks, avoiding repeated AAC
 priming at checkpoint joins. Missing or unreadable chunks do not prevent saving
 the rest. The encode deadline scales with recording duration (one fifth of the
-duration plus one minute, bounded between four minutes and one hour); the outer
-save deadline allows two additional minutes for publication and fallback work.
-If raw encoding fails, existing legacy checkpoints are tried and originals are
-retained. New sessions rely on their raw spool for recovery.
+duration plus one minute, bounded between four minutes and one hour); writing
+the transcript and details at Stop has its own two-minute deadline. If raw
+encoding fails, existing legacy checkpoints are tried and originals are
+retained. New sessions rely on their raw spool for recovery. The log records
+how long each save step took (capture flush, transcript drain, files, library
+commit, encode with its spool read and encoder input, verification, publication
+and raw-capture cleanup), with sizes and durations only.
 
 Older unsaved transcripts remain available in **Interrupted recordings**, including
 transcripts held only in the app's local recovery cache. A recording already
@@ -251,7 +294,9 @@ five more seconds for stream release. If the pipeline flush completes, a slow
 driver release is recorded in diagnostics. A driver busy reconnecting has a
 separate 20-second wait when Stop is requested. Live transcription gets up to
 two minutes to drain and five
-seconds to cancel. Saved audio remains available for manual retranscription
+seconds to cancel. A live speech segment that fails, or returns an incomplete
+result, is transcribed once more from the same audio before it counts as
+failed. Saved audio remains available for manual retranscription
 when speech segments are unfinished. Live capture and Stop use local
 transcription even when a hosted file provider is configured.
 

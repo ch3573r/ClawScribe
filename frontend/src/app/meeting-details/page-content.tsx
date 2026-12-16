@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
 import { getMeetingContext } from '@/lib/meetingContext';
 import { meetingDraft, reportSaveError } from '@/lib/meetingDrafts';
 import { motion } from 'framer-motion';
@@ -25,6 +25,9 @@ import { useMeetingOperations } from '@/hooks/meeting-details/useMeetingOperatio
 import { useSummaryConfig } from '@/contexts/ConfigContext';
 import { useSourceAttribution } from '@/hooks/useSourceAttribution';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
+import { markAudioSaving, useAudioSaving } from '@/hooks/useAudioSaving';
+import { isStillSavingAudio } from '@/lib/audio-saving';
+import { AudioSavingNotice } from '@/components/MeetingDetails/AudioSavingNotice';
 import type { TranscriptTextPatch } from '@/lib/meetingTranscripts';
 import { usePlaybackShortcuts } from '@/hooks/usePlaybackShortcuts';
 import { stepPlaybackRate } from '@/lib/playback-controls';
@@ -38,7 +41,7 @@ import { useRouter } from 'next/navigation';
 import { ChevronLeft } from 'lucide-react';
 import { isActiveSummary, type SummaryJobSnapshot } from '@/lib/summary-job-status';
 import type { SubscribeToSummary } from '@/lib/summary-updates';
-import { meetingActionUrl, SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
+import { isSuggestedActionId, meetingActionUrl, SERIES_REVIEW_CHANGED, type SeriesPreferences } from '@/lib/meeting-follow-through';
 import { getMeetingCalendar, MEETING_SERIES_TEMPLATE_CHANGED } from '@/lib/meetingCalendarStore';
 import { MICROSOFT_CALENDAR_CLEARED } from '@/lib/meetingCalendar';
 
@@ -71,6 +74,7 @@ export default function PageContent({
   emptyLiveMessage,
   loadedCount,
   onLoadMore,
+  captureNotice,
 }: {
   meeting: MeetingDetails;
   evidenceToken?: string | null;
@@ -100,6 +104,8 @@ export default function PageContent({
   emptyLiveMessage?: string | null;
   loadedCount?: number;
   onLoadMore?: () => void;
+  /** Capture state notice; receives a jump to a recording position while saved audio is ready. */
+  captureNotice?: (jump: ((seconds: number) => void) | undefined) => ReactNode;
 }) {
   const [focusedBookmark, setFocusedBookmark] = useState<string | null>(null);
   const [seriesDefaults, setSeriesDefaults] = useState<{ meetingId: string; value: SeriesPreferences | null } | null>(null);
@@ -160,6 +166,8 @@ export default function PageContent({
   // Why saved audio cannot be opened, when the core reports a reason.
   const [audioUnavailableReason, setAudioUnavailableReason] = useState<string | null>(null);
   const [audioCheck, setAudioCheck] = useState(0);
+  // Stop saves the audio in the background; until then there is nothing to play.
+  const audioSaving = useAudioSaving(meeting.id);
   const audioPlayer = useAudioPlayer(audioPath, meeting.id);
   const { seek, play, pause, isPlaying } = audioPlayer;
   // Review tools: follow-along, bookmarks on the timeline, and requests raised by keyboard shortcuts.
@@ -363,6 +371,12 @@ export default function PageContent({
       setAudioStatus('missing');
       return;
     }
+    // Resolved again when saving has finished.
+    if (audioSaving) {
+      setAudioUnavailableReason(null);
+      setAudioStatus('missing');
+      return;
+    }
 
     invoke<string | null>('resolve_meeting_audio_file', { meetingId: meeting.id })
       .then((path) => {
@@ -374,6 +388,8 @@ export default function PageContent({
       })
       .catch((error) => {
         console.warn('Could not resolve meeting audio file:', error);
+        // Stop is still saving this audio: show that and resolve again when it ends.
+        if (isStillSavingAudio(error)) markAudioSaving(meeting.id);
         if (!cancelled) {
           setAudioPath(null);
           setAudioUnavailableReason(typeof error === 'string' && error.trim() ? error : null);
@@ -384,7 +400,7 @@ export default function PageContent({
     return () => {
       cancelled = true;
     };
-  }, [meeting.id, meeting.folder_path, audioCheck]);
+  }, [meeting.id, meeting.folder_path, audioCheck, audioSaving]);
 
   const handleTimelineSeek = useCallback((seconds: number) => {
     void seek(seconds);
@@ -396,6 +412,12 @@ export default function PageContent({
       if (played === false) reportFailure();
     }, reportFailure);
   }, [seek, play]);
+
+  // A capture loss position plays from there and the transcript follows it.
+  const jumpToCaptureLoss = useCallback((seconds: number) => {
+    setFollowPlayback(true);
+    playPassage(seconds);
+  }, [playPassage]);
 
   const handleTimelinePlayPause = useCallback(() => {
     if (isPlaying) {
@@ -439,13 +461,15 @@ export default function PageContent({
       className="meeting-details-review custom-scrollbar flex h-full flex-col bg-background"
     >
       <SpeakerVoiceOptionsProvider meetingId={meeting.id}>
+      {captureNotice?.(isAudioReady ? jumpToCaptureLoss : undefined)}
       {fromArchive && <div className="shrink-0 px-4 pt-2">
         <Button variant="ghost" size="sm" asChild><Link href="/meetings"><ChevronLeft />{archiveAction === 'actions' ? 'Back to open actions' : 'Back to archive'}</Link></Button>
       </div>}
       <EvidenceRoute token={evidenceToken} meetingId={meeting.id} audioReady={isAudioReady} audioStatus={audioStatus} audioError={audioPlayer.error} onReveal={revealEvidence} onPlay={playEvidence} />
       {savedSourceToken && <SavedSearchRoute key={savedSourceToken} token={savedSourceToken} meetingId={meeting.id} onBookmark={setFocusedBookmark} onPlay={isAudioReady ? playPassage : undefined} />}
       <MeetingHeader meeting={meeting} title={meetingData.meetingTitle} isEditing={meetingData.isEditingTitle}
-        initialActionId={archiveAction === 'actions' ? actionId : null}
+        initialActionId={archiveAction === 'actions' && !isSuggestedActionId(actionId) ? actionId : null}
+        initialActionsOpen={archiveAction === 'actions'}
         actionRequest={archiveAction === 'actions' ? actionRequest : null}
         initialSeriesOpen={archiveAction === 'series'}
         seriesDestination={series?.destination}
@@ -456,6 +480,7 @@ export default function PageContent({
         getMarkdown={getSummaryMarkdown} onOpenFolder={meetingOperations.handleOpenMeetingFolder}
         attendance={<SavedMeetingAttendance key={meeting.id} meetingId={meeting.id} createdAt={meeting.created_at}
           durationSeconds={audioPlayer.duration || undefined} disabled={summaryBusy} />} />
+      {audioSaving && !isAudioReady && <AudioSavingNotice />}
       {isAudioReady && (
         <SpeakerLaneTimeline
           bindings={playerBindings}
@@ -513,6 +538,7 @@ export default function PageContent({
           meetingFolderPath={hasRecordingFolder ? meeting.folder_path : null}
           audioStatus={audioStatus}
           audioUnavailableReason={audioUnavailableReason}
+          audioSaving={audioSaving}
           audioError={audioPlayer.error}
           onRetryAudio={hasRecordingFolder ? () => setAudioCheck(check => check + 1) : undefined}
           isLoadingTranscript={isLoadingTranscript}

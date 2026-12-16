@@ -13,7 +13,7 @@ function nodes(root) {
 const text = root => typeof root === 'string' ? root : Array.isArray(root) ? root.map(text).join('') : text(root?.props?.children ?? '');
 const find = (root, type, label) => nodes(root).find(node => node.type === type && (label === undefined || text(node) === label));
 
-async function setup({ connected = true, planner = true, todo = true, rest = false, restFailure = false, restOutcome = 'published', save = async () => 'export.docx', canOpen = true, readFailure = false, resumes = [], history = [], candidates = [], webhook = null } = {}) {
+async function setup({ kept = false, connected = true, planner = true, todo = true, rest = false, restFailure = false, restOutcome = 'published', save = async () => 'export.docx', canOpen = true, readFailure = false, resumes = [], history = [], candidates = [], webhook = null, coreKept = false, switchFailure = null } = {}) {
   const harness = createHookHarness();
   const calls = [], errors = [], notices = [];
   const draft = loadTsModule('src/lib/confluenceDraft.ts');
@@ -43,6 +43,10 @@ async function setup({ connected = true, planner = true, todo = true, rest = fal
         return save();
       }
       calls.push({ kind: command, args });
+      if (command === 'get_meeting_local_only') {
+        if (switchFailure) throw switchFailure;
+        return coreKept;
+      }
       if (command === 'send_meeting_webhook') return { outcome: 'succeeded', httpStatus: 204 };
       if (['export_local_word', 'export_local_markdown', 'export_local_subtitles'].includes(command)) return canOpen;
       if (command === 'get_meeting_export_header') {
@@ -82,11 +86,11 @@ async function setup({ connected = true, planner = true, todo = true, rest = fal
       return { title: 'Page', outcome: restOutcome, webUrl: 'https://confluence.example.com/pages/viewpage.action?pageId=321' };
     } } },
   });
-  const props = { meetingId: 'meeting', meetingTitle: 'Review', meetingCreatedAt: '2026-01-01', getMarkdown: async () => 'Edited notes' };
+  const props = { meetingId: 'meeting', meetingTitle: 'Review', meetingCreatedAt: '2026-01-01', getMarkdown: async () => 'Edited notes', keptOnThisPc: kept, onReviewEmail: () => calls.push({ kind: 'email' }) };
   const render = () => harness.render(() => MeetingExportButtons(props));
   render();
   await flush();
-  return { render, calls, errors, notices };
+  return { render, calls, errors, notices, setKept: value => { props.keptOnThisPc = value; } };
 }
 
 const destinations = [
@@ -252,7 +256,7 @@ test('Confluence does not copy a browser draft when the direct publish may have 
   const view = await setup({ rest: true, restFailure: 'Check Confluence and resolve the outcome in Export history.' });
   find(view.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
   await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
-  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_export_header', 'confluence']);
+  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
 });
 
 test('One Confluence page can be opened after a repeat or an edited draft without claiming new success', async () => {
@@ -262,7 +266,7 @@ test('One Confluence page can be opened after a repeat or an edited draft withou
     await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
     assert.deepEqual(view.notices.map(([kind, title]) => [kind, title]), [['info', headline]]);
     assert.equal(view.notices[0][2].action.label, 'Open');
-    assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_export_header', 'confluence']);
+    assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
   }
 });
 
@@ -493,4 +497,61 @@ test('unnamed Confluence history offers a manual recovery path', async () => {
   assert.ok(text(form).includes('review a browser draft before publishing manually'));
   assert.ok(find(form, 'SelectItem', 'I found the exported item'));
   assert.equal(find(form, 'SelectItem', 'I confirmed the item is missing'), undefined);
+});
+
+const KEPT = 'Keep on this PC is on for this meeting, so nothing was sent. Turn it off on the meeting page to allow this.';
+
+test('Keep on this PC disables every export that leaves the PC and names the reason', async () => {
+  const configuration = { configured: true, destination: 'https://hooks.example.com', revision: 'example-revision', enabled: true };
+  const view = await setup({ kept: true, webhook: configuration });
+  const tree = view.render();
+  const reason = nodes(tree).find(node => node.props?.id === 'export-kept-on-this-pc');
+  assert.equal(text(reason), 'Keep on this PC is on for this meeting.');
+  for (const label of ['OneNote', 'OneDrive DOCX/PDF', 'Planner action items', 'Microsoft To Do tasks', 'Confluence', 'Send to webhook', 'Follow-up email']) {
+    const item = find(tree, 'DropdownMenuItem', label);
+    assert.equal(item.props.disabled, true, label);
+    assert.equal(item.props['aria-describedby'], 'export-kept-on-this-pc', label);
+  }
+  for (const label of ['Word document (.docx)', 'Markdown (.md)', 'Export history']) {
+    assert.ok(!find(tree, 'DropdownMenuItem', label).props.disabled, label);
+  }
+
+  const open = await setup({ webhook: configuration });
+  const openTree = open.render();
+  assert.equal(nodes(openTree).find(node => node.props?.id === 'export-kept-on-this-pc'), undefined);
+  for (const label of ['OneNote', 'Confluence', 'Send to webhook', 'Follow-up email']) {
+    assert.ok(!find(openTree, 'DropdownMenuItem', label).props.disabled, label);
+  }
+});
+
+test('Keep on this PC stops a browser-draft Confluence export opened before the switch changed', async () => {
+  const view = await setup();
+  find(view.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  // The switch turns on while the dialog is open.
+  view.setKept(true);
+  await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(view.calls, []);
+  assert.deepEqual(view.errors, [[KEPT]]);
+});
+
+test('a browser-draft Confluence export asks the core for the switch and stops when it is on or unreadable', async () => {
+  const turnedOn = await setup({ coreKept: true });
+  find(turnedOn.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  await find(turnedOn.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(turnedOn.calls.map(call => call.kind), ['get_meeting_local_only']);
+  assert.deepEqual(turnedOn.errors, [[KEPT]]);
+
+  const unreadable = await setup({ switchFailure: 'Could not read whether this meeting is kept on this PC.' });
+  find(unreadable.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  await find(unreadable.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(unreadable.calls.map(call => call.kind), ['get_meeting_local_only']);
+  assert.deepEqual(unreadable.errors, [['Could not read whether this meeting is kept on this PC.']]);
+});
+
+test('a Keep on this PC refusal is shown unchanged and no fallback draft is copied', async () => {
+  const view = await setup({ rest: true, restFailure: KEPT });
+  find(view.render(), 'DropdownMenuItem', 'Confluence').props.onClick();
+  await find(view.render(), 'Button', 'Export to Confluence').props.onClick();
+  assert.deepEqual(view.calls.map(call => call.kind), ['get_meeting_local_only', 'get_meeting_export_header', 'confluence']);
+  assert.deepEqual(view.errors, [[KEPT]]);
 });

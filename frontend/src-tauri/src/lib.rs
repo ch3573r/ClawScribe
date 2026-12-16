@@ -367,7 +367,7 @@ async fn start_audio_level_monitoring<R: Runtime>(
 ) -> Result<Vec<audio::simple_level_monitor::MonitoredMicrophone>, String> {
     log_info!(
         "Starting audio level monitoring for devices: {:?}",
-        device_names
+        audio::device_log::labels("microphone", &device_names)
     );
 
     audio::simple_level_monitor::start_monitoring(app, device_names)
@@ -697,6 +697,9 @@ pub fn run() {
                 return Ok(());
             }
             log::info!("Application setup complete");
+            // Leftover provider scratch folders of an earlier run can hold
+            // transcript text; remove them in the background.
+            summary::cli_scratch::spawn_startup_sweep();
             library::backup_schedule::start(_app.handle().clone());
             #[cfg(windows)]
             windows_lifecycle::install(_app.handle());
@@ -892,6 +895,7 @@ pub fn run() {
             library::calendar::migrate_legacy_meeting_calendars,
             library::calendar::get_meeting_series_template,
             library::follow_through::list_open_reviewed_actions,
+            library::follow_through::edit_open_reviewed_action,
             library::follow_through::get_meeting_series_review,
             library::follow_through::get_meeting_series_preferences,
             library::follow_through::get_upcoming_series_brief,
@@ -918,6 +922,8 @@ pub fn run() {
             library::rename_meeting_bookmark,
             library::summary_bookmarks::get_meeting_summary_bookmarks,
             library::summary_bookmarks::set_meeting_summary_bookmarks,
+            library::local_only::get_meeting_local_only,
+            library::local_only::set_meeting_local_only,
             library::export_local_word,
             library::export_local_markdown,
             library::export_local_subtitles,
@@ -952,6 +958,8 @@ pub fn run() {
             set_native_theme,
             get_transcription_status,
             audio::outcome::get_recording_outcome,
+            audio::background_save::get_meetings_saving_audio,
+            audio::outcome::set_capture_reviewed,
             resolve_meeting_audio_file,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_acceleration_status,
@@ -1309,6 +1317,8 @@ pub fn run() {
             exports::actions::resolve_reviewed_action_source,
             exports::actions::get_reviewed_action_editor,
             exports::actions::get_meeting_actions_overview,
+            exports::actions::accept_suggested_meeting_action,
+            exports::actions::dismiss_suggested_meeting_action,
             exports::actions::edit_reviewed_meeting_actions,
             exports::actions::save_previewed_summary_actions,
             exports::actions::save_reviewed_meeting_actions,

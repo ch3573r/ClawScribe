@@ -15,10 +15,13 @@ import { LiveAssistanceDock } from '@/components/LiveAssistanceDock';
 import { HomeDashboard } from '@/components/HomeDashboard';
 import { RecordingControls } from '@/components/RecordingControls';
 import { ActiveRecordingTitle } from './_components/ActiveRecordingTitle';
+import { KeepOnThisPcNote, KeepOnThisPcSwitch } from '@/components/KeepOnThisPc';
+import { useMeetingLocalOnly } from '@/hooks/useMeetingLocalOnly';
+import { useActiveRecordingId } from '@/hooks/useActiveRecordingId';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
-import { RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
+import { describeRecoveryResult, RECOVERY_OPEN_ALL, RECOVERY_OPEN_EVENT, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
@@ -34,13 +37,18 @@ export default function Home() {
 
   // Use contexts for state management
   // Subscribes to title and presence only, so Home does not re-render per live segment.
-  const { meetingTitle, setActiveRecordingTitle, hasTranscripts } = useTranscriptMeta();
+  const { meetingTitle, setActiveRecordingTitle, hasTranscripts, recordingBinding } = useTranscriptMeta();
   const { transcriptModelConfig, selectedDevices } = useTranscriptionConfig();
   const recordingState = useRecordingState();
   const liveAssistance = useLiveAssistanceOwner();
 
   // Extract status from global state
   const { status, isRecording, isStarting, isStopping, isProcessing, isSaving } = recordingState;
+  // Keep on this PC is stored under the ID the saved meeting will have. Only an ID
+  // that belongs to the current session is used (from the start event, or from the
+  // core's state after a reload); otherwise the switch is hidden.
+  const keepRecordingId = useActiveRecordingId(isRecording, recordingState.sessionId, recordingBinding);
+  const recordingLocalOnly = useMeetingLocalOnly(keepRecordingId);
 
   // Hooks
   const { hasMicrophone } = usePermissionCheck();
@@ -67,6 +75,8 @@ export default function Home() {
     isLoading: isRecoveryScanning,
     scanFailed: recoveryScanFailed,
     hasUnverifiedFolders,
+    scanCoverage: recoveryScanCoverage,
+    isThoroughScan: recoveryThoroughScan,
     checkForRecoverableTranscripts,
     keepRecoverableMeeting,
     recoverMeeting,
@@ -100,49 +110,50 @@ export default function Home() {
     performStartupChecks();
   }, [checkForRecoverableTranscripts, recordingState.isRecording, status]);
 
-  // Settings > General can ask for the dialog again ("Interrupted recordings").
-  // A user-requested scan can also find older recordings during capture.
+  // Settings > General and the failed audio save notice can ask for the dialog
+  // ("Interrupted recordings"). A user-requested scan can also find older
+  // recordings during capture.
   useEffect(() => {
-    let requested: string | null = null;
-    try {
-      requested = sessionStorage.getItem(RECOVERY_OPEN_REQUEST);
-      sessionStorage.removeItem(RECOVERY_OPEN_REQUEST);
-    } catch {
-      return;
-    }
-    if (!requested) return;
-    // "Show kept" also lists the recordings the user asked not to be asked about.
-    setShowRecoveryDialog(true);
-    void checkForRecoverableTranscripts({ includeKept: requested === RECOVERY_OPEN_ALL });
+    const openRequested = () => {
+      let requested: string | null = null;
+      try {
+        requested = sessionStorage.getItem(RECOVERY_OPEN_REQUEST);
+        sessionStorage.removeItem(RECOVERY_OPEN_REQUEST);
+      } catch {
+        return;
+      }
+      if (!requested) return;
+      // "Show kept" also lists the recordings the user asked not to be asked about.
+      setShowRecoveryDialog(true);
+      void checkForRecoverableTranscripts({ includeKept: requested === RECOVERY_OPEN_ALL });
+    };
+    openRequested();
+    if (typeof window === 'undefined') return;
+    window.addEventListener(RECOVERY_OPEN_EVENT, openRequested);
+    return () => window.removeEventListener(RECOVERY_OPEN_EVENT, openRequested);
   }, [checkForRecoverableTranscripts]);
 
   // Watch for recoverable meetings changes and show dialog once per session
   useEffect(() => {
     // Only show dialog if we have meetings and haven't shown it yet this session
-    if (recoverableMeetings.length > 0 || recoveryScanFailed) {
+    // A scan that stopped early may have missed a recording: say so once.
+    if (recoverableMeetings.length > 0 || recoveryScanFailed || recoveryScanCoverage?.truncated) {
       const shownThisSession = sessionStorage.getItem('recovery_dialog_shown');
       if (!shownThisSession) {
         setShowRecoveryDialog(true);
         sessionStorage.setItem('recovery_dialog_shown', 'true');
       }
     }
-  }, [recoverableMeetings, recoveryScanFailed]);
+  }, [recoverableMeetings, recoveryScanFailed, recoveryScanCoverage]);
 
   // Handle recovery with toast notifications and navigation
-  const handleRecovery = async (meetingId: string) => {
-    const result = await recoverMeeting(meetingId);
+  const handleRecovery = async (meetingId: string, options?: { transcriptOnly?: boolean }) => {
+    const result = await recoverMeeting(meetingId, options);
 
     if (result.success) {
-      toast.success('Meeting recovered', {
-        description: result.audioRecoveryStatus?.status === 'partial'
-          ? 'Available audio recovered with gaps. You can transcribe it from the saved meeting.'
-          : result.audioRecoveryStatus?.status === 'success'
-            ? result.transcriptCount === 0
-              ? 'Audio recovered. You can transcribe it from the saved meeting.'
-              : 'Transcripts and audio recovered'
-            : result.audioRecoveryStatus?.status === 'failed'
-              ? 'Transcripts saved. Audio recovery needs a retry; original recording files were kept.'
-              : 'Transcripts recovered (no audio available)',
+      const notice = describeRecoveryResult(result);
+      toast.success(notice.title, {
+        description: notice.description,
         action: result.meetingId ? {
           label: 'View meeting',
           onClick: () => {
@@ -170,8 +181,8 @@ export default function Home() {
 
   const handleDialogClose = () => {
     setShowRecoveryDialog(false);
-    // Keep a failed scan dismissed for this session. Settings can reopen it.
-    if (recoverableMeetings.length === 0 && !recoveryScanFailed) {
+    // Keep a failed or incomplete scan dismissed for this session. Settings can reopen it.
+    if (recoverableMeetings.length === 0 && !recoveryScanFailed && !recoveryScanCoverage?.truncated) {
       sessionStorage.removeItem('recovery_dialog_shown');
     }
   };
@@ -221,7 +232,10 @@ export default function Home() {
         isScanning={isRecoveryScanning}
         scanFailed={recoveryScanFailed}
         hasUnverifiedFolders={hasUnverifiedFolders}
+        scanCoverage={recoveryScanCoverage}
+        isThoroughScan={recoveryThoroughScan}
         onRetryScan={() => { void checkForRecoverableTranscripts(); }}
+        onScanAgain={() => { void checkForRecoverableTranscripts({ thorough: true }); }}
         onRecover={handleRecovery}
         onDelete={deleteRecoverableMeeting}
         onKeep={keepRecoverableMeeting}
@@ -233,8 +247,12 @@ export default function Home() {
           <>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {isRecording && recordingState.sessionId && !isRecordingDisabled && (
-                <div className="flex shrink-0 justify-center border-b border-border bg-card px-4 py-2">
-                  <ActiveRecordingTitle key={recordingState.sessionId} sessionId={recordingState.sessionId} onSaved={setActiveRecordingTitle} />
+                <div className="flex shrink-0 flex-col items-center gap-1 border-b border-border bg-card px-4 py-2">
+                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+                    <ActiveRecordingTitle key={recordingState.sessionId} sessionId={recordingState.sessionId} onSaved={setActiveRecordingTitle} />
+                    {keepRecordingId && <KeepOnThisPcSwitch control={recordingLocalOnly} id="recording-keep-on-this-pc" />}
+                  </div>
+                  {keepRecordingId && <KeepOnThisPcNote control={recordingLocalOnly} id="recording-keep-on-this-pc" className="text-center" />}
                 </div>
               )}
               <LiveAssistanceDock

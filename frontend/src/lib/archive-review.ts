@@ -1,4 +1,5 @@
 import type { RecordingOutcome } from './recording-outcome';
+import { captureLossFromRow, captureLossLevel, type CaptureLossRow } from './capture-loss';
 
 interface ArchiveSeries {
   id: string;
@@ -6,7 +7,7 @@ interface ArchiveSeries {
   date?: string;
 }
 
-export interface ArchiveRow extends RecordingOutcome {
+export interface ArchiveRow extends RecordingOutcome, CaptureLossRow {
   id: string;
   has_folder: boolean;
   has_transcript: boolean;
@@ -17,6 +18,8 @@ export interface ArchiveRow extends RecordingOutcome {
   recording_source: 'recording' | 'import' | null;
   /** Measured duration in seconds, when available. */
   duration_seconds: number | null;
+  /** Set by the UI while Stop saves the audio in the background; `audio_save_failed` is then cleared. */
+  audio_saving?: boolean;
   series?: ArchiveSeries | null;
 }
 
@@ -81,9 +84,11 @@ export function archiveReview(row: ArchiveRow): {
   const transcript = row.transcription_incomplete ? 'Transcript incomplete' : row.has_transcript ? 'Transcript saved' : 'No transcript';
   const warnings: string[] = [];
   const localRecovery = row.audio_save_failed || row.transcription_incomplete;
+  // Short counted losses and reviewed ones are not warnings; see capture-loss.ts.
+  const captureAttention = captureLossLevel(captureLossFromRow(row)) === 'attention';
   if (row.recovery_files_elsewhere) warnings.push('Recovery files are on the original computer');
   if (row.audio_save_failed) warnings.push('Audio needs recovery');
-  if (row.capture_incomplete) warnings.push('Audio was lost during capture');
+  if (captureAttention) warnings.push('Audio was lost during capture');
   if (row.pending_file_sync) warnings.push('Recording-folder copy needs updating');
   else if (row.recording_files_incomplete) warnings.push('Recording files need review');
   const base = { transcript, summary, warnings };
@@ -97,7 +102,7 @@ export function archiveReview(row: ArchiveRow): {
   if (row.pending_file_sync || row.recording_files_incomplete) {
     return { ...base, needsAttention: true, action: row.has_folder && row.has_transcript ? 'files' : 'review' };
   }
-  if (row.capture_incomplete || localRecovery) {
+  if (captureAttention || localRecovery) {
     return { ...base, needsAttention: true, action: 'review' };
   }
   if (row.has_folder && !row.has_transcript) {

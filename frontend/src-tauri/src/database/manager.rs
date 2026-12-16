@@ -72,6 +72,24 @@ impl DatabaseManager {
         migrate_credentials: bool,
         publish_snapshot: SnapshotPublisher,
     ) -> Result<Self> {
+        Self::open_with(
+            tauri_db_path,
+            backend_db_path,
+            migrate_credentials,
+            publish_snapshot,
+            &sqlx::migrate!("./migrations"),
+        )
+        .await
+    }
+
+    async fn open_with(
+        tauri_db_path: &str,
+        backend_db_path: &str,
+        migrate_credentials: bool,
+        publish_snapshot: SnapshotPublisher,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<Self> {
+        forget_pre_update_copy(Path::new(tauri_db_path));
         if let Some(parent_dir) = Path::new(tauri_db_path).parent() {
             if !parent_dir.exists() {
                 fs::create_dir_all(parent_dir).map_err(|e| sqlx::Error::Io(e))?;
@@ -108,48 +126,66 @@ impl DatabaseManager {
             .connect_with(connection_options(Path::new(tauri_db_path)))
             .await?;
 
-        let migrator = sqlx::migrate!("./migrations");
-        if remove_abandoned_snapshot_staging(Path::new(tauri_db_path)).is_err() {
+        let path = Path::new(tauri_db_path);
+        match Self::prepare(&pool, path, migrator, publish_snapshot, migrate_credentials).await {
+            Ok(()) => Ok(DatabaseManager {
+                pool,
+                path: PathBuf::from(tauri_db_path),
+            }),
+            Err(error) => {
+                // Release every file handle, so the startup dialog can keep the
+                // failed database under a new name and put a copy in its place.
+                pool.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Backup, migration and startup repairs of an opened database.
+    async fn prepare(
+        pool: &SqlitePool,
+        path: &Path,
+        migrator: &sqlx::migrate::Migrator,
+        publish_snapshot: SnapshotPublisher,
+        migrate_credentials: bool,
+    ) -> Result<()> {
+        if remove_abandoned_snapshot_staging(path).is_err() {
             log::warn!("Could not remove abandoned pre-migration database staging files");
         }
-        if backup_before_migrations(&pool, Path::new(tauri_db_path), &migrator, publish_snapshot)
+        if backup_before_migrations(pool, path, migrator, publish_snapshot)
             .await
             .is_err()
         {
             log::warn!("Could not create the pre-migration database backup; continuing startup");
         }
-        Self::reconcile_line_ending_checksums(&pool, &migrator).await?;
-        migrator.run(&pool).await?;
+        Self::reconcile_line_ending_checksums(pool, migrator).await?;
+        migrator.run(pool).await?;
         // Earlier builds could leave enrolled voices behind after opt-out.
         sqlx::query(
             "DELETE FROM speaker_profiles WHERE (SELECT enabled FROM speaker_profile_preferences WHERE id = 1) = 0",
         )
-        .execute(&pool)
+        .execute(pool)
         .await?;
         sqlx::query("UPDATE knowledge_requests SET status='interrupted',failure='application_interrupted' WHERE status IN ('preparing','running')")
-            .execute(&pool).await?;
-        if prune_expired_snapshots(Path::new(tauri_db_path)).is_err() {
+            .execute(pool).await?;
+        if prune_expired_snapshots(path).is_err() {
             log::warn!("Could not remove expired pre-migration database backups");
         }
-        if scrub_speaker_profile_snapshots(Path::new(tauri_db_path))
-            .await
-            .is_err()
-        {
+        if scrub_speaker_profile_snapshots(path).await.is_err() {
             log::warn!("Could not scrub saved voices from pre-migration database backups");
         }
-        crate::database::repositories::summary::SummaryProcessesRepository::fail_interrupted_processes(&pool).await?;
+        crate::database::repositories::summary::SummaryProcessesRepository::fail_interrupted_processes(pool).await?;
         if migrate_credentials {
-            crate::database::repositories::setting::migrate_provider_credentials(&pool).await;
+            crate::database::repositories::setting::migrate_provider_credentials(pool).await;
         }
         // SQLite owns WAL recovery and checkpointing for the live database.
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&pool)
+            .execute(pool)
             .await?;
+        // A large library fills its rebuilt keyword index after the window opens.
+        crate::knowledge::keyword_index::resume(pool).await;
 
-        Ok(DatabaseManager {
-            pool,
-            path: PathBuf::from(tauri_db_path),
-        })
+        Ok(())
     }
 
     /// The live DB uses secure_delete on every connection. Checkpoint old WAL
@@ -422,11 +458,24 @@ async fn backup_before_migrations(
         .suffix(".sqlite")
         .tempfile_in(&root)?
         .into_temp_path();
+    // The copy keeps every table, derived indexes included: the old version
+    // that may open it has no way to rebuild them.
+    let started = std::time::Instant::now();
     sqlx::query("VACUUM INTO ?")
         .bind(staged.to_string_lossy().as_ref())
         .execute(pool)
         .await?;
+    let bytes = fs::metadata(&staged).map(|metadata| metadata.len()).ok();
     publish_snapshot(staged, &target)?;
+    remember_pre_update_copy(database, &target);
+    log::info!(
+        "Pre-migration database backup took {} ms for {} MiB",
+        started.elapsed().as_millis(),
+        bytes.map_or_else(
+            || "unknown".to_owned(),
+            |bytes| (bytes / (1024 * 1024)).to_string()
+        ),
+    );
     if scrub_snapshot_profiles(&target).await.is_err() {
         log::warn!("Could not scrub saved voices from the new pre-migration database backup; keeping the rollback copy");
     }
@@ -616,23 +665,213 @@ fn prune_expired_snapshots(database: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
     let pattern = regex::Regex::new(SNAPSHOT_NAME).expect("snapshot filename pattern");
+    let mut snapshots = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !pattern.is_match(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.is_file()
-            && !crate::local_path::is_link(&metadata)
-            && metadata
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age > Duration::from_secs(14 * 24 * 60 * 60))
+        if metadata.is_file() && !crate::local_path::is_link(&metadata) {
+            snapshots.push((metadata.modified()?, entry.path()));
+        }
+    }
+    // The newest copy is the only way back from the last update, however long
+    // ago that was. Older copies expire after 14 days.
+    snapshots.sort_by(|a, b| b.cmp(a));
+    for (modified, path) in snapshots.into_iter().skip(1) {
+        if modified
+            .elapsed()
+            .is_ok_and(|age| age > Duration::from_secs(14 * 24 * 60 * 60))
         {
-            fs::remove_file(entry.path())?;
+            fs::remove_file(path)?;
         }
     }
     Ok(())
+}
+
+/// Why the meeting database could not be opened at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupFailure {
+    /// A newer ClawScribe applied a migration this build does not know.
+    NewerBuild,
+    /// A migration of this build could not be applied.
+    MigrationFailed,
+    /// The file could not be opened or read as a meeting database.
+    Unopenable,
+}
+
+/// The newest migration this build carries.
+fn latest_known_migration() -> i64 {
+    sqlx::migrate!("./migrations")
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Sorts an opening error into the causes the startup dialog names. SQLx
+/// reports a database stamped with a migration it does not carry as
+/// `VersionMissing` before it applies anything.
+pub(crate) fn classify_open_error(error: &sqlx::Error) -> StartupFailure {
+    use sqlx::migrate::MigrateError;
+    match error {
+        sqlx::Error::Migrate(error) => match error.as_ref() {
+            MigrateError::VersionMissing(version) if *version > latest_known_migration() => {
+                StartupFailure::NewerBuild
+            }
+            // An older unknown migration comes from another build line; a copy
+            // from before this update carries it too.
+            MigrateError::VersionMissing(_) => StartupFailure::Unopenable,
+            _ => StartupFailure::MigrationFailed,
+        },
+        _ => StartupFailure::Unopenable,
+    }
+}
+
+/// The copy this process made of each database just before running its
+/// pending migrations. Only that copy is offered for restoring: an older one
+/// could predate meetings saved since.
+static PRE_UPDATE_COPIES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn pre_update_copies(
+) -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, PathBuf>> {
+    PRE_UPDATE_COPIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn remember_pre_update_copy(database: &Path, copy: &Path) {
+    pre_update_copies().insert(database.to_path_buf(), copy.to_path_buf());
+}
+
+fn forget_pre_update_copy(database: &Path) {
+    pre_update_copies().remove(database);
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !crate::local_path::is_link(&metadata))
+}
+
+/// The copy made just before this start ran its migrations on `database`,
+/// while it still exists. None when no copy was made.
+pub(crate) fn pre_update_copy(database: &Path) -> Option<PathBuf> {
+    pre_update_copies()
+        .get(database)
+        .filter(|copy| is_regular_file(copy))
+        .cloned()
+}
+
+const RESTORE_FAILED: &str = "The copy could not be put back. Your current database was not changed. Check available disk space and access to the app data folder.";
+
+/// Puts the pre-update `copy` in place of `database`. The current database and
+/// its SQLite sidecar files are first kept beside it under a new name (never
+/// deleted); the copy itself stays in the backups folder. Returns the name the
+/// current database is kept under. Every handle on `database` must be closed.
+pub(crate) async fn restore_pre_update_copy(
+    database: &Path,
+    copy: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let root = database.parent().unwrap_or(Path::new("."));
+    let backups = root.join("backups");
+    let name = copy.file_name().map(|name| name.to_string_lossy());
+    let pattern = regex::Regex::new(SNAPSHOT_NAME).expect("snapshot filename pattern");
+    if copy.parent() != Some(backups.as_path())
+        || !name.is_some_and(|name| pattern.is_match(&name))
+        || !is_regular_file(copy)
+        || verify_snapshot_directory(&backups).is_err()
+    {
+        return Err("The copy made before this update is no longer available.".into());
+    }
+    if database.file_name() != Some(std::ffi::OsStr::new(DATABASE_FILENAME))
+        || !matches!(database_exists(root), Ok(true))
+    {
+        return Err(RESTORE_FAILED.into());
+    }
+    // Read the whole copy through SQLite into a staged file beside the
+    // database. A damaged copy fails here, before anything is moved.
+    let staged = tempfile::Builder::new()
+        .prefix(".meeting_minutes-restore-")
+        .suffix(".sqlite")
+        .tempfile_in(root)
+        .map_err(|_| RESTORE_FAILED)?
+        .into_temp_path();
+    let read = async {
+        let mut source = SqliteConnectOptions::new()
+            .filename(copy)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await?;
+        let checked: Result<String> = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&mut source)
+            .await;
+        let copied = match checked {
+            Ok(result) if result == "ok" => sqlx::query("VACUUM INTO ?")
+                .bind(staged.to_string_lossy().as_ref())
+                .execute(&mut source)
+                .await
+                .map(|_| ()),
+            Ok(_) => Err(sqlx::Error::Protocol("the copy is damaged".into())),
+            Err(error) => Err(error),
+        };
+        source.close().await?;
+        copied?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)?
+            .sync_all()?;
+        Ok::<_, sqlx::Error>(())
+    };
+    if read.await.is_err() {
+        return Err("The copy made before this update could not be read. Your current database was not changed.".into());
+    }
+
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
+    let kept_name = format!("meeting_minutes-failed-update-{stamp}.sqlite");
+    let kept = root.join(&kept_name);
+    let mut moves = Vec::new();
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let from = root.join(format!("{DATABASE_FILENAME}{suffix}"));
+        let to = root.join(format!("{kept_name}{suffix}"));
+        match fs::symlink_metadata(&from) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(metadata) if metadata.is_file() && !crate::local_path::is_link(&metadata) => {}
+            _ => {
+                undo_moves(&moves);
+                return Err(RESTORE_FAILED.into());
+            }
+        }
+        // `rename` replaces an existing target on Windows; never let it.
+        if fs::symlink_metadata(&to).is_ok() || fs::rename(&from, &to).is_err() {
+            undo_moves(&moves);
+            return Err(RESTORE_FAILED.into());
+        }
+        moves.push((from, to));
+    }
+    if staged.persist_noclobber(database).is_err() {
+        if undo_moves(&moves) {
+            return Err(RESTORE_FAILED.into());
+        }
+        return Err(format!(
+            "The copy could not be put back, and the current database could not be returned to its place. It is kept as {kept_name} in the app data folder."
+        ));
+    }
+    Ok(kept)
+}
+
+/// Moves renamed files back, newest first. True when all of them returned.
+fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> bool {
+    let mut restored = true;
+    for (from, to) in moves.iter().rev() {
+        if fs::symlink_metadata(from).is_ok() || fs::rename(to, from).is_err() {
+            restored = false;
+        }
+    }
+    restored
 }
 
 fn paths_refer_to_same_file(source: &Path, target: &Path) -> bool {
@@ -701,6 +940,133 @@ fn line_ending_variant_checksums(sql: &str) -> [Vec<u8>; 2] {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha384};
+
+    /// Measures the update path on a synthetic library copy that is safe to
+    /// change: `CLAWSCRIBE_SYNTHETIC_DB` names a file migrated up to the
+    /// previous release, with its `_sqlx_migrations` ledger. Never point it
+    /// at a real library.
+    #[tokio::test]
+    #[ignore = "needs a synthetic library; run by hand for measurements"]
+    async fn measure_update_and_search_on_a_synthetic_library() {
+        use crate::knowledge::{keyword_index, retrieval, store::literal};
+        use std::time::Instant;
+        let path = PathBuf::from(std::env::var("CLAWSCRIBE_SYNTHETIC_DB").unwrap());
+        let pool = SqlitePool::connect_with(connection_options(&path))
+            .await
+            .unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        let started = Instant::now();
+        backup_before_migrations(&pool, &path, &migrator, publish_migration_snapshot)
+            .await
+            .unwrap();
+        println!("pre-migration copy: {} ms", started.elapsed().as_millis());
+        let started = Instant::now();
+        DatabaseManager::reconcile_line_ending_checksums(&pool, &migrator)
+            .await
+            .unwrap();
+        migrator.run(&pool).await.unwrap();
+        println!("migrations: {} ms", started.elapsed().as_millis());
+        println!(
+            "fill pending: {}",
+            keyword_index::pending(&pool).await.unwrap()
+        );
+        let started = Instant::now();
+        let added = keyword_index::backfill(&pool).await.unwrap();
+        println!(
+            "background fill: {added} rows in {} ms",
+            started.elapsed().as_millis()
+        );
+        let meetings: Vec<String> = sqlx::query_scalar("SELECT id FROM meetings ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for query in [
+            "Özgür",
+            "jörg",
+            "bär",
+            "söder",
+            "größeren",
+            "grösseren",
+            "groesseren",
+            "GRÖSSEREN",
+            "verfugbarkeit",
+            "kosten budget",
+            "projekt",
+        ] {
+            let mut conn = pool.acquire().await.unwrap();
+            let started = Instant::now();
+            let hits = literal::search_transcript_terms(&mut conn, query, None, 50)
+                .await
+                .unwrap();
+            println!(
+                "archive {query:?}: {} ms, passages {}, oldest meeting found {}, limited {}",
+                started.elapsed().as_millis(),
+                hits.passages.len(),
+                hits.passages
+                    .iter()
+                    .any(|hit| hit.meeting_id == meetings[0]),
+                hits.limited
+            );
+        }
+        let question = "Was haben wir zum Budget der nächsten Phase entschieden";
+        let body = r#""haben" OR "wir" OR "Budget" OR "nächsten" OR "Phase" OR "entschieden""#;
+        let expression = format!(
+            r#"text: ({body}) OR speaker: ("Was" OR "haben" OR "wir" OR "zum" OR "Budget" OR "der" OR "nächsten" OR "Phase" OR "entschieden")"#
+        );
+        for (label, scope) in [
+            ("oldest meeting", &meetings[..1]),
+            ("newest meeting", &meetings[meetings.len() - 1..]),
+            ("20 meetings", &meetings[..20]),
+            ("100 meetings", &meetings[..100]),
+            ("all meetings", &meetings[..]),
+        ] {
+            let allowed = serde_json::to_string(scope).unwrap();
+            for (term, expression) in [
+                ("question", expression.as_str()),
+                ("projekt", r#"text: ("projekt")"#),
+            ] {
+                let started = Instant::now();
+                let hits =
+                    retrieval::keyword_candidates(&pool, scope, &allowed, "[]", expression, body)
+                        .await
+                        .unwrap();
+                println!(
+                    "keyword {label} {term}: {} ms SQL, {} hits",
+                    started.elapsed().as_millis(),
+                    hits.len()
+                );
+            }
+        }
+        let frozen = retrieval::FrozenScope {
+            scope: crate::knowledge::types::KnowledgeScope::Meeting {
+                meeting_id: meetings[0].clone(),
+            },
+            meeting_ids: vec![meetings[0].clone()],
+            document_ids: Vec::new(),
+        };
+        let started = Instant::now();
+        let passages = retrieval::search_channels(&pool, &frozen, question, None)
+            .await
+            .unwrap();
+        println!(
+            "one-meeting question end to end (with passage checks): {} ms, {} passages",
+            started.elapsed().as_millis(),
+            passages.len()
+        );
+        let mut tx = pool.begin().await.unwrap();
+        let started = Instant::now();
+        sqlx::query("DELETE FROM knowledge_sources WHERE meeting_id=?")
+            .bind(&meetings[5])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        println!(
+            "source delete trigger: {} ms",
+            started.elapsed().as_millis()
+        );
+        tx.rollback().await.unwrap();
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn fresh_database_uses_the_literal_filename() {
@@ -807,8 +1173,12 @@ mod tests {
 
         assert_eq!(fs::read(&old).unwrap(), bytes);
         assert_eq!(fs::metadata(&old).unwrap().modified().unwrap(), modified);
+        // The newest copy is never pruned by age; a newer one lets this expire.
+        let newer = backups.join("meeting_minutes-2-20261201T000000000000000.sqlite");
+        fs::write(&newer, b"snapshot").unwrap();
         prune_expired_snapshots(&path).unwrap();
         assert!(!old.exists());
+        assert!(newer.exists());
     }
 
     #[tokio::test]
@@ -1494,5 +1864,278 @@ mod tests {
 
         imported.cleanup().await.unwrap();
         legacy_pool.close().await;
+    }
+
+    /// Opens a library built by this build's migrations, with one meeting.
+    async fn library_with_a_meeting(dir: &Path) -> PathBuf {
+        let database = dir.join(DATABASE_FILENAME);
+        let manager = DatabaseManager::new_isolated(
+            database.to_str().unwrap(),
+            dir.join("absent.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('kept-meeting', 'Synthetic meeting', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+            .execute(manager.pool())
+            .await
+            .unwrap();
+        manager.cleanup().await.unwrap();
+        database
+    }
+
+    async fn read_only(path: &Path) -> sqlx::SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .create_if_missing(false)
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn has_table(path: &Path, table: &str) -> bool {
+        let mut connection = read_only(path).await;
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .bind(table)
+                .fetch_optional(&mut connection)
+                .await
+                .unwrap();
+        connection.close().await.unwrap();
+        found.is_some()
+    }
+
+    async fn has_kept_meeting(path: &Path) -> bool {
+        let mut connection = read_only(path).await;
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT title FROM meetings WHERE id = 'kept-meeting'")
+                .fetch_optional(&mut connection)
+                .await
+                .unwrap();
+        connection.close().await.unwrap();
+        found.is_some()
+    }
+
+    /// This build's migrations plus `extra`, as a later build would carry them.
+    fn migrator_with(extra: &[(&'static str, &'static str)]) -> sqlx::migrate::Migrator {
+        use sqlx::migrate::{Migration, MigrationType};
+        let mut migrator = sqlx::migrate!("./migrations");
+        let mut migrations = migrator.migrations.to_vec();
+        for (offset, (description, sql)) in extra.iter().enumerate() {
+            migrations.push(Migration::new(
+                latest_known_migration() + 1 + offset as i64,
+                (*description).into(),
+                MigrationType::Simple,
+                (*sql).into(),
+                false,
+            ));
+        }
+        migrator.migrations = std::borrow::Cow::Owned(migrations);
+        migrator
+    }
+
+    fn files_named(dir: &Path, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_build_is_reported_as_the_newer_version_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = library_with_a_meeting(dir.path()).await;
+        // A later build applied one migration this build does not carry.
+        let future = latest_known_migration() + 1;
+        {
+            let mut connection = SqliteConnectOptions::new()
+                .filename(&database)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?, 'synthetic future', 1, X'00', 0)")
+                .bind(future)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+            connection.close().await.unwrap();
+        }
+        let error = match DatabaseManager::new_isolated(
+            database.to_str().unwrap(),
+            dir.path().join("absent.db").to_str().unwrap(),
+        )
+        .await
+        {
+            Ok(_) => panic!("a database from a newer build must not open"),
+            Err(error) => error,
+        };
+        // How SQLx reports it, observed rather than assumed.
+        match &error {
+            sqlx::Error::Migrate(migrate) => assert!(
+                matches!(migrate.as_ref(), sqlx::migrate::MigrateError::VersionMissing(version) if *version == future),
+                "unexpected migration error: {migrate}"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(classify_open_error(&error), StartupFailure::NewerBuild);
+        // No copy is made or offered: it would be older than the user's data.
+        assert_eq!(pre_update_copy(&database), None);
+        assert!(!dir.path().join("backups").exists());
+        assert!(has_kept_meeting(&database).await);
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_migration_the_copy_from_before_it_can_be_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = library_with_a_meeting(dir.path()).await;
+        // The first new migration applies, the second fails.
+        let update = migrator_with(&[
+            (
+                "synthetic progress",
+                "CREATE TABLE synthetic_progress (id INTEGER);",
+            ),
+            ("synthetic failure", "CREATE TABLE meetings (id TEXT);"),
+        ]);
+        let error = match DatabaseManager::open_with(
+            database.to_str().unwrap(),
+            dir.path().join("absent.db").to_str().unwrap(),
+            false,
+            publish_migration_snapshot,
+            &update,
+        )
+        .await
+        {
+            Ok(_) => panic!("the synthetic migration must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            sqlx::Error::Migrate(migrate) if matches!(migrate.as_ref(), sqlx::migrate::MigrateError::ExecuteMigration(_, version) if *version == latest_known_migration() + 2)
+        ));
+        assert_eq!(classify_open_error(&error), StartupFailure::MigrationFailed);
+        assert!(has_table(&database, "synthetic_progress").await);
+
+        let copy = pre_update_copy(&database).expect("the copy made before the update");
+        assert!(!has_table(&copy, "synthetic_progress").await);
+        let kept = restore_pre_update_copy(&database, &copy).await.unwrap();
+
+        // The failed database is kept beside the library under a new name.
+        assert_eq!(kept.parent(), Some(dir.path()));
+        assert!(kept
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("meeting_minutes-failed-update-"));
+        assert!(has_table(&kept, "synthetic_progress").await);
+        assert!(has_kept_meeting(&kept).await);
+        // The copy is in place and stays in the backups folder.
+        assert!(!has_table(&database, "synthetic_progress").await);
+        assert!(has_kept_meeting(&database).await);
+        assert!(copy.is_file());
+        assert!(files_named(dir.path(), ".meeting_minutes-restore-").is_empty());
+
+        // The library opens normally again.
+        let manager = DatabaseManager::new_isolated(
+            database.to_str().unwrap(),
+            dir.path().join("absent.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let title: String =
+            sqlx::query_scalar("SELECT title FROM meetings WHERE id = 'kept-meeting'")
+                .fetch_one(manager.pool())
+                .await
+                .unwrap();
+        assert_eq!(title, "Synthetic meeting");
+        manager.cleanup().await.unwrap();
+        assert!(kept.is_file());
+    }
+
+    #[tokio::test]
+    async fn without_a_copy_from_this_start_no_restore_is_offered() {
+        fn refuse(_: tempfile::TempPath, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("synthetic publish failure"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let database = library_with_a_meeting(dir.path()).await;
+        // A copy left by an earlier update may predate meetings saved since.
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        fs::copy(
+            &database,
+            backups.join("meeting_minutes-1-20260101T000000000000000.sqlite"),
+        )
+        .unwrap();
+        let update = migrator_with(&[("synthetic failure", "CREATE TABLE meetings (id TEXT);")]);
+        let error = match DatabaseManager::open_with(
+            database.to_str().unwrap(),
+            dir.path().join("absent.db").to_str().unwrap(),
+            false,
+            refuse,
+            &update,
+        )
+        .await
+        {
+            Ok(_) => panic!("the synthetic migration must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(classify_open_error(&error), StartupFailure::MigrationFailed);
+        assert_eq!(pre_update_copy(&database), None);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_copy_is_not_put_back_and_the_database_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = library_with_a_meeting(dir.path()).await;
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        let copy = backups.join("meeting_minutes-1-20260101T000000000000000.sqlite");
+        fs::write(&copy, b"not a database").unwrap();
+        let before = fs::read(&database).unwrap();
+        assert!(restore_pre_update_copy(&database, &copy).await.is_err());
+        assert_eq!(fs::read(&database).unwrap(), before);
+        assert!(files_named(dir.path(), "meeting_minutes-failed-update-").is_empty());
+        assert!(files_named(dir.path(), ".meeting_minutes-restore-").is_empty());
+        // Only copies in the backups folder qualify.
+        let outside = dir
+            .path()
+            .join("meeting_minutes-1-20260101T000000000000000.sqlite");
+        fs::copy(&database, &outside).unwrap();
+        assert!(restore_pre_update_copy(&database, &outside).await.is_err());
+        assert_eq!(fs::read(&database).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_newest_copy_survives_pruning_at_any_age_while_older_ones_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join(DATABASE_FILENAME);
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = std::time::SystemTime::now();
+        let copies = [
+            ("meeting_minutes-1-20260101T000000000000000.sqlite", 90),
+            ("meeting_minutes-2-20260201T000000000000000.sqlite", 60),
+            ("meeting_minutes-3-20260301T000000000000000.sqlite", 30),
+        ];
+        for (name, age) in copies {
+            let path = backups.join(name);
+            fs::write(&path, b"snapshot").unwrap();
+            stamp_snapshot(&path, now - day * age).unwrap();
+        }
+        prune_expired_snapshots(&database).unwrap();
+        assert_eq!(files_named(&backups, "meeting_minutes-"), vec![copies[2].0]);
+        // Still the only way back after another year.
+        stamp_snapshot(&backups.join(copies[2].0), now - day * 400).unwrap();
+        prune_expired_snapshots(&database).unwrap();
+        assert_eq!(files_named(&backups, "meeting_minutes-"), vec![copies[2].0]);
+        // A newer copy takes over; the old one then expires as usual.
+        let newer = "meeting_minutes-4-20261201T000000000000000.sqlite";
+        fs::write(backups.join(newer), b"snapshot").unwrap();
+        prune_expired_snapshots(&database).unwrap();
+        assert_eq!(files_named(&backups, "meeting_minutes-"), vec![newer]);
     }
 }

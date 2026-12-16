@@ -3,12 +3,13 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { BookmarkPlus } from 'lucide-react';
+import { BookmarkPlus, Ellipsis } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
 import { bookmarkTime, MeetingBookmark } from '@/lib/library';
 import { parseBookmarkTime } from '@/lib/bookmark-time';
@@ -39,11 +40,9 @@ export function LiveBookmarkButton({ sessionId, disabled, className }: LiveBookm
 
 export function MeetingBookmarks({ meetingId, focusedBookmark, getPlaybackTime, initialTime, duration, onSeek, addOpen = false, onAddOpenChange, onBookmarksChange, onReturnFocus }: { focusedBookmark?: string | null; addOpen?: boolean; onAddOpenChange?: (open: boolean) => void; onBookmarksChange?: (bookmarks: MeetingBookmark[]) => void; meetingId: string; getPlaybackTime?: () => number; initialTime?: number; duration?: number; onSeek?: (time: number) => void; onReturnFocus?: () => void }) {
   const [bookmarks, setBookmarks] = useState<MeetingBookmark[]>([]);
-  const [section, setSection] = useState('bookmarks');
-  const hasBookmarks = bookmarks.length > 0;
-  // Notes made during recording arrive through the same saved list. Open the
-  // section on its first populated load and respect collapses during refreshes.
-  useEffect(() => { if (hasBookmarks) setSection('bookmarks'); }, [hasBookmarks]);
+  // Folded to one row by default so the transcript keeps the height; a
+  // bookmark chosen elsewhere (timeline, search) opens it.
+  const [section, setSection] = useState('');
   const hasFocusTarget = !!focusedBookmark && bookmarks.some(mark => mark.id === focusedBookmark);
   useEffect(() => {
     if (!hasFocusTarget || !focusedBookmark) return;
@@ -150,15 +149,22 @@ export function MeetingBookmarks({ meetingId, focusedBookmark, getPlaybackTime, 
     {error && <p role="alert" className="mt-2 text-destructive">{error} <Button variant="ghost" className="h-auto gap-0 rounded-none p-0 text-sm font-normal underline hover:bg-transparent hover:text-current" onClick={() => setRevision(r => r + 1)}>Retry</Button></p>}
     {bookmarks.length > 0 && <Accordion type="single" collapsible value={section} onValueChange={setSection} className="border-b border-border px-3 py-2 text-sm"><AccordionItem value="bookmarks" className="group/details border-0">
     <AccordionTrigger className="cursor-pointer rounded-none py-0 font-medium hover:no-underline">Bookmarks ({bookmarks.length})</AccordionTrigger><AccordionContent forceMount className="p-0 group-data-[state=closed]/details:hidden">
-    <ul className="mt-2 max-h-48 space-y-2 overflow-y-auto">{bookmarks.map(mark => <li key={mark.id} id={`bookmark-row-${mark.id}`} tabIndex={-1} className="flex flex-wrap items-center gap-1 focus-visible:ring-2 focus-visible:ring-ring">
+    <ul className="mt-2 max-h-48 space-y-0.5 overflow-y-auto">{bookmarks.map(mark => <li key={mark.id} id={`bookmark-row-${mark.id}`} tabIndex={-1} className="flex items-center gap-1 focus-visible:ring-2 focus-visible:ring-ring">
       {editing === mark.id ? <>
         <Input aria-label="Bookmark label" maxLength={160} className="h-auto shadow-none text-sm md:text-sm min-w-0 flex-1 rounded border border-input bg-background p-1" value={editLabel} onChange={e => setEditLabel(e.target.value)} />
         <Button size="sm" disabled={busy || !editLabel.trim()} onClick={() => change(() => invoke('rename_meeting_bookmark', { id: mark.id, label: editLabel }))}>Save</Button>
         <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>Cancel</Button>
       </> : <>
-      <Button variant="ghost" className="block h-auto gap-0 rounded-none p-0 text-sm font-normal hover:bg-transparent hover:text-primary disabled:opacity-100 w-full truncate text-left text-primary underline disabled:text-muted-foreground" disabled={!onSeek} onClick={() => onSeek?.(mark.seconds)} title={`${bookmarkTime(mark.seconds)} · ${mark.label}`}>{bookmarkTime(mark.seconds)} · {mark.label}</Button>
-      <Button size="sm" variant="ghost" disabled={busy} aria-label={`Rename bookmark ${mark.label}`} onClick={() => { setEditing(mark.id); setEditLabel(mark.label); }}>Rename</Button>
-      <Button size="sm" variant="ghost" disabled={busy} aria-label={`Remove bookmark ${mark.label}`} onClick={() => change(() => invoke('delete_meeting_bookmark', { id: mark.id }))}>Remove</Button>
+      <Button variant="ghost" className="block h-auto min-w-0 flex-1 gap-0 rounded-none p-0 text-sm font-normal hover:bg-transparent hover:text-primary disabled:opacity-100 truncate text-left text-primary underline disabled:text-muted-foreground" disabled={!onSeek} onClick={() => onSeek?.(mark.seconds)} title={`${bookmarkTime(mark.seconds)} · ${mark.label}`}>{bookmarkTime(mark.seconds)} · {mark.label}</Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" disabled={busy} aria-label={`Actions for bookmark ${mark.label}`}><Ellipsis aria-hidden="true" /></Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem onSelect={() => { setEditing(mark.id); setEditLabel(mark.label); }}>Rename</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void change(() => invoke('delete_meeting_bookmark', { id: mark.id }))}>Remove</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       </>}
     </li>)}</ul>
     {!onSeek && <p className="mt-2 text-xs text-muted-foreground">Audio playback is unavailable for this meeting.</p>}

@@ -377,6 +377,10 @@ async fn run_retranscription<R: Runtime>(
                 5,
                 "Uploading audio for cloud transcription...",
             );
+            // Keep on this PC may have been turned on since the job was accepted.
+            crate::library::local_only::ensure_may_leave_app(&app, &meeting_id)
+                .await
+                .map_err(|message| anyhow!(message))?;
             let outcome = approved
                 .transcribe(
                     &app,
@@ -910,6 +914,7 @@ async fn commit_retranscription(
             .bind(chrono::Utc::now().to_rfc3339()).bind(serde_json::to_string(&previous)?)
             .bind(provenance)
             .execute(&mut *tx).await?;
+        crate::database::transcript_edits::prune_revisions(&mut tx, meeting_id).await?;
     }
 
     sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
@@ -1287,6 +1292,8 @@ pub async fn start_retranscription_command<R: Runtime>(
         .as_deref()
         .filter(|id| cloud::is_cloud_provider(Some(id)))
     {
+        // Keep on this PC: the audio of a kept meeting is not uploaded.
+        crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
         let destination =
             super::import::queue::import_cloud_destination(app.clone(), provider.to_owned())
                 .await?;
@@ -1302,6 +1309,12 @@ pub async fn start_retranscription_command<R: Runtime>(
     // Admission errors go directly to the caller. Accepted jobs always publish
     // their terminal result, even after the dialog has closed.
     let (job, guard, phase) = claim_retranscription().await?;
+    // Corrections of this meeting wait or are refused until the new transcript is saved.
+    let transcript = crate::database::transcript_guard::claim(
+        &meeting_id,
+        crate::database::transcript_guard::TranscriptWork::Retranscription,
+    )
+    .await?;
     let started_at = Instant::now();
     let run_id = NEXT_STATUS_REVISION.fetch_add(1, Ordering::Relaxed);
     let progress = RetranscriptionProgress {
@@ -1384,6 +1397,7 @@ pub async fn start_retranscription_command<R: Runtime>(
                 false
             }
         };
+        drop(transcript);
         drop(guard);
         drop(job);
         if published {

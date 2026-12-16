@@ -330,6 +330,42 @@ fn request(url: url::Url) -> Request {
 }
 
 #[tokio::test]
+async fn a_meeting_kept_on_this_pc_is_refused_before_its_content_is_read() {
+    let pool = crate::database::transcript_edits::tests::fixture().await;
+    let route = || super::settings::Route {
+        switches: Switches {
+            enabled: true,
+            on_summary: true,
+            on_recording: true,
+            include_summary: true,
+            include_transcript: true,
+            allow_unencrypted: false,
+        },
+        credentials: Ok(Some(super::settings::Credentials {
+            url: "https://hooks.example.com/clawscribe".into(),
+            signing_secret: None,
+        })),
+    };
+    let job = || super::DeliveryJob {
+        event: Event::SummaryReady,
+        meeting: Some("review-test".into()),
+        completion: None,
+        generated_markdown: None,
+    };
+    assert!(super::prepare(&pool, job(), route(), "delivery".into())
+        .await
+        .is_ok());
+    crate::library::local_only::keep_for_test(&pool, "review-test").await;
+    assert_eq!(
+        super::prepare(&pool, job(), route(), "delivery".into())
+            .await
+            .err(),
+        Some(Failure::KeptOnThisPc)
+    );
+    assert_eq!(Failure::KeptOnThisPc.class(), "kept_on_this_pc");
+}
+
+#[tokio::test]
 async fn retry_policy_reuses_the_same_delivery_and_bounds_attempts() {
     let request = request(url::Url::parse("https://hooks.example.com/example").unwrap());
     let (_sender, mut changed) = watch::channel(());

@@ -12,7 +12,11 @@ import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
 import { listen } from '@tauri-apps/api/event';
 import type { SummaryJobSnapshot } from '@/lib/summary-job-status';
 import { createSummaryUpdates } from '@/lib/summary-updates';
-import { emptyLiveTranscriptMessage, type CaptureDetails, type RecordingOutcome, recordingBlocksAutoSummary, recordingRecoveryMessage } from '@/lib/recording-outcome';
+import { emptyLiveTranscriptMessage, meetingRecoveryWarning, type CaptureDetails, type RecordingOutcome } from '@/lib/recording-outcome';
+import { AUDIO_FINISHED_EVENT, type AudioFinishedPayload } from '@/lib/audio-saving';
+import { useAudioSaving } from '@/hooks/useAudioSaving';
+import { formatLostAudio } from '@/lib/capture-loss';
+import { CaptureLossNotice } from '@/components/MeetingDetails/CaptureLossNotice';
 
 const emptySummaryView: {
   snapshot: SummaryJobSnapshot | null;
@@ -32,8 +36,13 @@ function MeetingDetailsContent() {
   const [{ snapshot: summaryJob, content: meetingSummary }, setSummaryView] = useState(emptySummaryView);
   const summaryUpdates = useMemo(() => meetingId && meetingId !== 'intro-call' ? createSummaryUpdates(meetingId) : null, [meetingId]);
   const [error, setError] = useState<string | null>(null);
-  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
-  const [capture, setCapture] = useState<{ meetingId: string; details: CaptureDetails } | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
+  const [capture, setCapture] = useState<{ meetingId: string; outcome: RecordingOutcome; details: CaptureDetails | null } | null>(null);
+  const setCaptureReviewed = useCallback((id: string, reviewedAt: string | null) => {
+    setCapture(current => current?.meetingId === id
+      ? { ...current, outcome: { ...current.outcome, capture_reviewed_at: reviewedAt } }
+      : current);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -42,14 +51,11 @@ function MeetingDetailsContent() {
       try {
         const outcome = await invoke<RecordingOutcome | null>('get_recording_outcome', { meetingId });
         if (active) {
-          setCapture(outcome?.capture_details ? { meetingId, details: outcome.capture_details } : null);
-          const warning = outcome && recordingRecoveryMessage(outcome);
-          setRecoveryMessage(warning && recordingBlocksAutoSummary(outcome)
-            ? `${warning} Automatic notes are paused.`
-            : warning);
+          setCapture(outcome ? { meetingId, outcome, details: outcome.capture_details ?? null } : null);
+          setStatusUnavailable(false);
         }
       } catch {
-        if (active) setRecoveryMessage('Recording status could not be checked. Check the transcript before generating notes.');
+        if (active) setStatusUnavailable(true);
       }
     };
     void refresh();
@@ -59,12 +65,29 @@ function MeetingDetailsContent() {
     const subscriptions = [
       listen('retranscription-complete', refreshMeeting),
       listen('transcript-files-synchronized', refreshMeeting),
+      listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, event => {
+        if (!meetingId || event.payload?.meeting_id !== meetingId) return;
+        // Clear the old "not saved" mark at once so the banner does not flash
+        // before the stored outcome is read again.
+        if (event.payload.audio_saved) {
+          setCapture(current => current?.meetingId === meetingId
+            ? { ...current, outcome: { ...current.outcome, audio_save_failed: false } }
+            : current);
+        }
+        void refresh();
+      }),
     ];
     return () => {
       active = false;
       subscriptions.forEach(subscription => void subscription.then(unlisten => unlisten()).catch(() => {}));
     };
   }, [meetingId]);
+  const audioSaving = useAudioSaving(meetingId);
+  const recoveryMessage = useMemo(() => {
+    if (statusUnavailable) return 'Recording status could not be checked. Check the transcript before generating notes.';
+    const outcome = capture?.meetingId === meetingId ? capture.outcome : null;
+    return outcome ? meetingRecoveryWarning(outcome, { audioSaving }) : null;
+  }, [statusUnavailable, capture, meetingId, audioSaving]);
 
   // Use pagination hook for efficient transcript loading
   const {
@@ -167,11 +190,7 @@ function MeetingDetailsContent() {
       <div className="flex h-full items-center justify-center">
         <div className="text-center">
           <p className="text-destructive mb-4">{error}</p>
-          <Button
-            variant="ghost"
-            onClick={() => router.push('/')}
-            className="h-auto gap-0 whitespace-normal text-base font-normal px-4 py-2 bg-primary text-primary-foreground rounded hover:bg-primary hover:text-primary-foreground"
-          >
+          <Button onClick={() => router.push('/')}>
             Go back
           </Button>
         </div>
@@ -192,7 +211,7 @@ function MeetingDetailsContent() {
     {recoveryMessage && <div role="alert" className="shrink-0 border-b border-warning-border/40 bg-warning px-4 py-3 text-sm text-foreground">
       <strong>Meeting needs review. </strong>{recoveryMessage}
     </div>}
-    {capture?.meetingId === meetingId && capture && <RecordingCaptureDetails details={capture.details} />}
+    {capture?.meetingId === meetingId && capture.details && <RecordingCaptureDetails details={capture.details} />}
     <div className="min-h-0 flex-1 [container-name:meeting-details] [container-type:size]"><PageContent
     key={meetingDetails.id}
     meeting={meetingDetails}
@@ -225,20 +244,31 @@ function MeetingDetailsContent() {
     isLoadingTranscript={isLoadingTranscript && !loadedCount}
     isLoadingMore={isLoadingMore}
     totalCount={totalCount}
-    emptyLiveMessage={capture?.meetingId === meetingId ? emptyLiveTranscriptMessage(capture?.details.empty_live_transcript ?? null) : null}
+    emptyLiveMessage={capture?.meetingId === meetingId ? emptyLiveTranscriptMessage(capture?.details?.empty_live_transcript ?? null) : null}
     loadedCount={loadedCount}
     onLoadMore={loadMore}
+    captureNotice={capture?.meetingId === meetingId ? jump => <CaptureLossNotice meetingId={capture.meetingId}
+      outcome={capture.outcome} onJump={jump}
+      onReviewedChange={reviewedAt => setCaptureReviewed(capture.meetingId, reviewedAt)} /> : undefined}
   /></div></div>;
 }
 
 function RecordingCaptureDetails({ details }: { details: CaptureDetails }) {
-  const items = [
-    details.backend,
-    details.dropped_samples > 0 ? 'Some samples were dropped during capture.' : null,
-    details.system_silence_periods > 0 ? 'System audio was quiet for one or more periods.' : null,
+  // Lost audio is shown by CaptureLossNotice. Quiet periods are reported only
+  // for recordings that store amounts: older ones counted 15-second stretches,
+  // which happen whenever one person speaks.
+  const longest = details.longest_system_silence_ms ?? 0;
+  const quiet = details.lost_ms != null && details.system_silence_periods > 0 && longest > 0;
+  const notes = [
+    quiet ? (details.system_silence_periods === 1
+      ? `The other participants' audio was silent for ${formatLostAudio(longest)}.`
+      : `The other participants' audio was silent ${details.system_silence_periods} times, the longest for ${formatLostAudio(longest)}.`)
+      : null,
   ].filter(Boolean);
-  return items.length > 0
-    ? <p className="shrink-0 border-b border-border px-4 py-2 text-xs text-muted-foreground">{items.join(' ')}</p>
+  // The engine name has no full stop of its own, so it gets one before any note.
+  const text = [details.backend ? `${details.backend}${notes.length ? '.' : ''}` : null, ...notes].filter(Boolean).join(' ');
+  return text
+    ? <p className="shrink-0 border-b border-border px-4 py-2 text-xs text-muted-foreground">{text}</p>
     : null;
 }
 

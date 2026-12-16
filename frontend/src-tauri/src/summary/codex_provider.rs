@@ -1,3 +1,4 @@
+use crate::exports::labels::LabelLanguage;
 use crate::external_url::open_url_in_default_browser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +91,144 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut command = TokioCommand::new(node);
         command.arg(script).arg(scenario);
         AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
+    }
+
+    fn account_session(
+        temp: &tempfile::TempDir,
+        scenario: &str,
+        required: Option<&str>,
+    ) -> AppServerSession {
+        let script = temp.path().join("account-server.cjs");
+        fs::write(&script, r#"
+const fs=require('fs'),path=require('path'),readline=require('readline');
+const scenario=process.argv[2];
+const log=path.join(__dirname,'methods.log');
+const send=m=>process.stdout.write(JSON.stringify(m)+'\n');
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line);
+ fs.appendFileSync(log,m.method+'\n');
+ if(m.method==='initialize') send({id:m.id,result:{}});
+ if(m.method==='account/read') {
+   const accounts={
+     approved:{account:{type:'chatgpt',email:'user@example.com',planType:'plus'},requiresOpenaiAuth:true},
+     other:{account:{type:'chatgpt',email:'other@example.com',planType:'plus'},requiresOpenaiAuth:true},
+     workspace:{account:{type:'chatgpt',email:'user@example.com',planType:'team'},requiresOpenaiAuth:true},
+     signedout:{account:null,requiresOpenaiAuth:true},
+     apikey:{account:{type:'apiKey'},requiresOpenaiAuth:true},
+   };
+   send({id:m.id,result:accounts[scenario]});
+ }
+ if(m.method==='config/read') send({id:m.id,result:{config:{}}});
+ if(m.method==='thread/start') send({id:m.id,result:{thread:{id:'public-thread'}}});
+ if(m.method==='turn/start') {
+   send({id:m.id,result:{text:'One completed answer.'}});
+   send({method:'turn/completed',params:{turn:{status:'completed'}}});
+ }
+});
+"#).unwrap();
+        let mut provider = CodexAppServerProvider::new(
+            CodexProviderConfig {
+                codex_home_path: Some(
+                    temp.path()
+                        .join("isolated-profile")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            script.clone(),
+        )
+        .unwrap();
+        if let Some(hash) = required {
+            provider = provider.requiring_account(hash);
+        }
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .expect("Node is required for protocol tests");
+        let mut command = TokioCommand::new(node);
+        command.arg(script).arg(scenario);
+        AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bound_sessions_send_nothing_unless_the_same_session_reports_the_approved_account() {
+        use super::super::request_config::{
+            account_changed, account_hash, account_signed_out, account_unreadable,
+        };
+        let approved = account_hash(&["codex", "chatgpt", "user@example.com", "plus"]);
+        for (scenario, expected) in [
+            ("approved", None),
+            ("other", Some(account_changed("Codex"))),
+            ("workspace", Some(account_changed("Codex"))),
+            ("signedout", Some(account_signed_out("Codex"))),
+            ("apikey", Some(account_unreadable("Codex"))),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut session = account_session(&temp, scenario, Some(&approved));
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                session.complete_text(
+                    "test-model",
+                    "Synthetic transcript",
+                    &tokio_util::sync::CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            let methods = fs::read_to_string(temp.path().join("methods.log")).unwrap();
+            assert!(methods.contains("account/read"), "{scenario}");
+            match expected {
+                None => {
+                    assert_eq!(result.as_deref(), Ok("One completed answer."));
+                    assert!(methods.contains("turn/start"));
+                }
+                Some(message) => {
+                    assert_eq!(result.unwrap_err(), message, "{scenario}");
+                    assert!(
+                        !methods.contains("thread/start") && !methods.contains("turn/start"),
+                        "{scenario}: nothing may be sent after a refused account"
+                    );
+                }
+            }
+        }
+        // Without a binding (manual generation) the behaviour is unchanged.
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = account_session(&temp, "other", None);
+        assert!(session
+            .complete_text(
+                "test-model",
+                "Synthetic transcript",
+                &tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn account_identity_comes_only_from_account_read() {
+        use super::super::request_config::AccountState;
+        let identity = |value: Value| codex_account_identity(&parse_account_state(&value));
+        let AccountState::Identified(account) = identity(serde_json::json!({
+            "account": {"type": "chatgpt", "email": "User@Example.com", "planType": "plus"},
+            "requiresOpenaiAuth": true
+        })) else {
+            panic!("an e-mail account is identified");
+        };
+        assert_eq!(account.label, "user@example.com (plus)");
+        assert_eq!(
+            identity(serde_json::json!({"account": null, "requiresOpenaiAuth": true})),
+            AccountState::SignedOut
+        );
+        assert_eq!(
+            identity(serde_json::json!({"account": {"type": "apiKey"}})),
+            AccountState::Unreadable
+        );
+        assert_eq!(
+            identity(serde_json::json!({"account": null, "requiresOpenaiAuth": false})),
+            AccountState::Unreadable
+        );
     }
 
     #[tokio::test]
@@ -1208,6 +1347,22 @@ pub struct CodexAppServerProvider {
     pub config: CodexProviderConfig,
     pub app_server_binary: PathBuf,
     pub codex_home: Option<PathBuf>,
+    /// When set, every session refuses to send anything unless the runtime
+    /// reports the account with this identity hash in that same session.
+    required_account: Option<String>,
+    /// When set, asked before every thread and turn: an automatic run stops
+    /// once automatic notes were turned off or the destination changed.
+    dispatch_check: Option<DispatchGate>,
+}
+
+/// A dispatch check that can sit in a `Debug` provider.
+#[derive(Clone)]
+struct DispatchGate(super::request_config::DispatchCheck);
+
+impl std::fmt::Debug for DispatchGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DispatchGate")
+    }
 }
 
 pub type CodexProcessingProvider = CodexAppServerProvider;
@@ -1349,7 +1504,42 @@ impl CodexAppServerProvider {
             config,
             app_server_binary,
             codex_home,
+            required_account: None,
+            dispatch_check: None,
         })
+    }
+
+    /// This provider, bound to the approved account for automatic notes.
+    pub(crate) fn requiring_account(mut self, hash: &str) -> Self {
+        self.required_account = Some(hash.to_owned());
+        self
+    }
+
+    /// This provider, asking `check` before every thread and turn it starts.
+    pub(crate) fn with_dispatch_check(
+        mut self,
+        check: super::request_config::DispatchCheck,
+    ) -> Self {
+        self.dispatch_check = Some(DispatchGate(check));
+        self
+    }
+
+    /// Reads the signed-in account through `account/read`. Sends no meeting content.
+    pub(crate) async fn signed_in_account(&self) -> super::request_config::AccountState {
+        use super::request_config::AccountState;
+        if validate_codex_runtime_file(&self.app_server_binary).is_err() {
+            return AccountState::Unreadable;
+        }
+        let Ok(mut session) = AppServerSession::start(self).await else {
+            return AccountState::Unreadable;
+        };
+        let account = session.account_read().await;
+        session.cleanup().await;
+        match account {
+            Ok(account) => codex_account_identity(&account),
+            Err(error) if is_auth_failure_message(&error) => AccountState::SignedOut,
+            Err(_) => AccountState::Unreadable,
+        }
     }
 
     pub async fn check_installation(&self) -> Result<CodexInstallationStatus, String> {
@@ -2572,6 +2762,7 @@ fn raw_turn_start_request(id: u64, thread_id: &str, model: &str, prompt: &str) -
 
 #[derive(Debug, Default)]
 struct CodexAccountState {
+    account_type: Option<String>,
     auth_status: Option<String>,
     account_email: Option<String>,
     plan_type: Option<String>,
@@ -2647,6 +2838,8 @@ struct AppServerSession {
     cwd: PathBuf,
     _scratch: Option<tempfile::TempDir>,
     codex_home: Option<PathBuf>,
+    required_account: Option<String>,
+    dispatch_check: Option<DispatchGate>,
     /// Saved answers are bounded in total; summary turns keep only the per-line cap.
     limit_received_bytes: bool,
     received_bytes: usize,
@@ -2766,6 +2959,8 @@ impl AppServerSession {
             cwd,
             _scratch: scratch,
             codex_home: provider.codex_home.clone(),
+            required_account: provider.required_account.clone(),
+            dispatch_check: provider.dispatch_check.clone(),
             limit_received_bytes: false,
             received_bytes: 0,
         };
@@ -2810,8 +3005,30 @@ impl AppServerSession {
         Ok(account)
     }
 
+    /// The caller's own check that this content may still be sent.
+    fn check_dispatch(&self) -> Result<(), String> {
+        match &self.dispatch_check {
+            Some(gate) => (gate.0)(),
+            None => Ok(()),
+        }
+    }
+
     async fn require_authenticated(&mut self) -> Result<(), String> {
+        self.check_dispatch()?;
         let account = self.account_read().await?;
+        if let Some(required) = self.required_account.as_deref() {
+            // The same session that will carry the transcript must report the
+            // approved account; nothing is sent otherwise.
+            use super::request_config::{
+                account_changed, account_signed_out, account_unreadable, AccountState,
+            };
+            return match codex_account_identity(&account) {
+                AccountState::Identified(current) if current.hash == required => Ok(()),
+                AccountState::Identified(_) => Err(account_changed("Codex")),
+                AccountState::SignedOut => Err(account_signed_out("Codex")),
+                AccountState::Unreadable => Err(account_unreadable("Codex")),
+            };
+        }
         if account.is_unauthenticated() {
             return Err(codex_reauth_message(self.codex_home.as_deref()).to_string());
         }
@@ -2920,6 +3137,8 @@ impl AppServerSession {
                 metadata.clone(),
             );
             restrict_turn(&mut request, &self.cwd);
+            // A repeat after an overload carries the content again.
+            self.check_dispatch()?;
             self.send(&request).await?;
             match self.read_turn_result(id).await {
                 Ok(output) => return Ok(output),
@@ -2954,6 +3173,8 @@ impl AppServerSession {
             let id = self.next_id();
             let mut request = raw_turn_start_request(id, &thread_id, model, prompt);
             restrict_turn(&mut request, &self.cwd);
+            // A repeat after an overload carries the content again.
+            self.check_dispatch()?;
             self.send(&request).await?;
             match self.read_turn_result(id).await {
                 Ok(output) => return Ok(output),
@@ -3190,6 +3411,36 @@ fn build_app_server_turn_text(
     text
 }
 
+/// The identity `account/read` reports: account type, e-mail and plan type.
+/// The plan type is the only reported signal that separates a personal from a
+/// business workspace of the same e-mail, so a change of plan also needs a new
+/// approval. An API-key account reports no identity and is refused.
+fn codex_account_identity(account: &CodexAccountState) -> super::request_config::AccountState {
+    use super::request_config::{account_hash, AccountState, SignedInAccount};
+    if account.is_unauthenticated() {
+        return AccountState::SignedOut;
+    }
+    let Some(email) = account
+        .account_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+    else {
+        return AccountState::Unreadable;
+    };
+    let kind = account.account_type.as_deref().unwrap_or_default();
+    let plan = account.plan_type.as_deref().unwrap_or_default();
+    let email = email.to_lowercase();
+    AccountState::Identified(SignedInAccount {
+        hash: account_hash(&["codex", kind, &email, plan]),
+        label: if plan.is_empty() {
+            email
+        } else {
+            format!("{email} ({plan})")
+        },
+    })
+}
+
 fn parse_account_state(value: &Value) -> CodexAccountState {
     let account_value = value.get("account");
     let account = account_value.unwrap_or(value);
@@ -3215,6 +3466,9 @@ fn parse_account_state(value: &Value) -> CodexAccountState {
             }
         });
     CodexAccountState {
+        account_type: account_value
+            .filter(|account| !account.is_null())
+            .and_then(|account| json_string_at(account, &["type"])),
         auth_status,
         account_email: email,
         plan_type: plan,
@@ -3672,7 +3926,7 @@ pub fn output_schema_json() -> String {
                     "properties": {
                         "task": { "type": "string" },
                         "owner": { "type": ["string", "null"] },
-                        "due_date": { "type": ["string", "null"] },
+                        "due_date": { "type": ["string", "null"], "description": "Due date in the form YYYY-MM-DD only, for example 2027-01-15. Convert a stated date to this form, using the meeting date for relative dates when it is given. Null when no date was stated or it cannot be resolved to one calendar day; never put other text here." },
                         "source_timestamp": { "type": ["string", "null"], "description": "Source tag of the supporting passage, copied exactly with brackets, such as [S12 00:12:34]. Null when no tag was supplied." },
                         "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
                     },
@@ -3782,26 +4036,41 @@ pub fn render_meeting_notes_markdown(
     {
         return markdown.trim().to_string();
     }
+    // The fixed headings follow the language the model wrote the content in.
+    let labels = LabelLanguage::of_text(&content_sample(output));
     let title = meeting_title
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Meeting Notes");
+        .unwrap_or(labels.pick("Meeting Notes", "Besprechungsnotizen"));
     let mut markdown = format!(
-        "# {title}\n\n## Executive Summary\n\n{}\n",
+        "# {title}\n\n## {}\n\n{}\n",
+        labels.pick("Executive Summary", "Zusammenfassung"),
         output.executive_summary.trim()
     );
 
-    markdown.push_str("\n## Decisions\n\n");
-    push_decisions(&mut markdown, &output.decisions);
-    markdown.push_str("\n## Risks And Blockers\n\n");
-    push_risks(&mut markdown, &output.risks_blockers);
-    markdown.push_str("\n## Open Questions\n\n");
-    push_questions(&mut markdown, &output.open_questions);
-    markdown.push_str("\n## Action Items\n\n");
-    push_actions(&mut markdown, &output.action_items);
-    markdown.push_str("\n## Follow-Up Email Draft\n\n");
+    let heading = |markdown: &mut String, english, german| {
+        markdown.push_str(&format!("\n## {}\n\n", labels.pick(english, german)));
+    };
+    heading(&mut markdown, "Decisions", "Entscheidungen");
+    push_decisions(&mut markdown, &output.decisions, labels);
+    heading(
+        &mut markdown,
+        "Risks And Blockers",
+        "Risiken und Hindernisse",
+    );
+    push_risks(&mut markdown, &output.risks_blockers, labels);
+    heading(&mut markdown, "Open Questions", "Offene Fragen");
+    push_questions(&mut markdown, &output.open_questions, labels);
+    heading(&mut markdown, "Action Items", "Aufgaben");
+    push_actions(&mut markdown, &output.action_items, labels);
+    heading(
+        &mut markdown,
+        "Follow-Up Email Draft",
+        "Entwurf der Folge-E-Mail",
+    );
     markdown.push_str(&format!(
-        "**Subject:** {}\n\n{}",
+        "**{}:** {}\n\n{}",
+        labels.pick("Subject", "Betreff"),
         output.follow_up_email.subject.trim(),
         output.follow_up_email.body_markdown.trim()
     ));
@@ -3809,9 +4078,75 @@ pub fn render_meeting_notes_markdown(
     markdown
 }
 
+/// The model's own prose in the structured output, to tell its language.
+fn content_sample(output: &MeetingNotesOutput) -> String {
+    let mut sample = output.executive_summary.clone();
+    for text in output
+        .decisions
+        .iter()
+        .map(|item| item.decision.as_str())
+        .chain(output.risks_blockers.iter().map(|item| item.risk.as_str()))
+        .chain(
+            output
+                .open_questions
+                .iter()
+                .map(|item| item.question.as_str()),
+        )
+        .chain(output.action_items.iter().map(|item| item.task.as_str()))
+    {
+        sample.push('\n');
+        sample.push_str(text);
+    }
+    sample
+}
+
+fn none_noted(labels: LabelLanguage) -> &'static str {
+    labels.pick("None noted.\n", "Keine festgehalten.\n")
+}
+
 #[cfg(test)]
 mod template_report_tests {
     use super::*;
+
+    #[test]
+    fn fallback_notes_use_german_scaffolding_for_german_content_and_stay_parseable() {
+        let raw = serde_json::json!({
+            "executive_summary": "Das Team hat den Zeitplan für die Einführung besprochen und die nächsten Schritte für das Angebot festgelegt.",
+            "decisions": [], "risks_blockers": [], "open_questions": [],
+            "action_items": [{"task":"Angebot an den Kunden senden","owner":"Björn","due_date":"2027-01-15","source_timestamp":null,"confidence":"high"}],
+            "follow_up_email": {"subject":"Nachbereitung","body_markdown":"Danke für das Gespräch."}
+        });
+        let german: MeetingNotesOutput = serde_json::from_value(raw).unwrap();
+        let markdown = render_meeting_notes_markdown(&None, &german);
+        for expected in [
+            "# Besprechungsnotizen",
+            "## Zusammenfassung",
+            "## Entscheidungen\n\nKeine festgehalten.",
+            "## Aufgaben",
+            "- [ ] Angebot an den Kunden senden (Verantwortlich: Björn; fällig: 2027-01-15; Konfidenz: hoch)",
+            "**Betreff:** Nachbereitung",
+        ] {
+            assert!(markdown.contains(expected), "{expected}\n{markdown}");
+        }
+        assert!(!markdown.contains("None noted"));
+        let parsed = crate::exports::markdown_notes::parse_action_items(&markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].task, "Angebot an den Kunden senden");
+        assert_eq!(parsed[0].owner.as_deref(), Some("Björn"));
+        assert_eq!(parsed[0].due_date.as_deref(), Some("2027-01-15"));
+
+        let english: MeetingNotesOutput = serde_json::from_value(serde_json::json!({
+            "executive_summary": "The team discussed the rollout schedule and agreed on the next steps for the offer.",
+            "decisions": [], "risks_blockers": [], "open_questions": [],
+            "action_items": [], "follow_up_email": {"subject":"","body_markdown":""}
+        }))
+        .unwrap();
+        let markdown = render_meeting_notes_markdown(&None, &english);
+        assert!(markdown.contains("## Action Items\n\nNone noted."));
+        let schema: serde_json::Value = serde_json::from_str(&output_schema_json()).unwrap();
+        let due = &schema["properties"]["action_items"]["items"]["properties"]["due_date"];
+        assert!(due["description"].as_str().unwrap().contains("YYYY-MM-DD"));
+    }
 
     #[test]
     fn template_report_retains_structured_exports_and_legacy_outputs_still_render() {
@@ -3844,9 +4179,12 @@ mod template_report_tests {
     }
 }
 
-fn push_decisions(markdown: &mut String, items: &[DecisionItem]) {
+// The metadata labels stay readable for the action parser in both languages
+// (`exports::markdown_notes`): "owner"/"Verantwortlich", "due"/"fällig",
+// "timestamp"/"Zeitstempel" and "confidence"/"Konfidenz" mark the tail it cuts.
+fn push_decisions(markdown: &mut String, items: &[DecisionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3854,17 +4192,26 @@ fn push_decisions(markdown: &mut String, items: &[DecisionItem]) {
             "- {}{}\n",
             item.decision.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
-                ("confidence", Some(confidence_str(&item.confidence))),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
+                (
+                    labels.pick("confidence", "Konfidenz"),
+                    Some(confidence_str(&item.confidence, labels)),
+                ),
             ])
         ));
     }
 }
 
-fn push_risks(markdown: &mut String, items: &[RiskBlockerItem]) {
+fn push_risks(markdown: &mut String, items: &[RiskBlockerItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3872,18 +4219,27 @@ fn push_risks(markdown: &mut String, items: &[RiskBlockerItem]) {
             "- {}{}\n",
             item.risk.trim(),
             metadata_suffix([
-                ("impact", item.impact.as_deref()),
-                ("mitigation", item.mitigation.as_deref()),
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
+                (labels.pick("impact", "Auswirkung"), item.impact.as_deref()),
+                (
+                    labels.pick("mitigation", "Gegenmaßnahme"),
+                    item.mitigation.as_deref()
+                ),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
             ])
         ));
     }
 }
 
-fn push_questions(markdown: &mut String, items: &[OpenQuestionItem]) {
+fn push_questions(markdown: &mut String, items: &[OpenQuestionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3891,16 +4247,22 @@ fn push_questions(markdown: &mut String, items: &[OpenQuestionItem]) {
             "- {}{}\n",
             item.question.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
             ])
         ));
     }
 }
 
-fn push_actions(markdown: &mut String, items: &[ActionItem]) {
+fn push_actions(markdown: &mut String, items: &[ActionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3908,10 +4270,19 @@ fn push_actions(markdown: &mut String, items: &[ActionItem]) {
             "- [ ] {}{}\n",
             item.task.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("due", item.due_date.as_deref()),
-                ("timestamp", item.source_timestamp.as_deref()),
-                ("confidence", Some(confidence_str(&item.confidence))),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (labels.due(), item.due_date.as_deref()),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.source_timestamp.as_deref()
+                ),
+                (
+                    labels.pick("confidence", "Konfidenz"),
+                    Some(confidence_str(&item.confidence, labels)),
+                ),
             ])
         ));
     }
@@ -3939,11 +4310,11 @@ where
     }
 }
 
-fn confidence_str(confidence: &Confidence) -> &'static str {
+fn confidence_str(confidence: &Confidence, labels: LabelLanguage) -> &'static str {
     match confidence {
-        Confidence::High => "high",
-        Confidence::Medium => "medium",
-        Confidence::Low => "low",
+        Confidence::High => labels.pick("high", "hoch"),
+        Confidence::Medium => labels.pick("medium", "mittel"),
+        Confidence::Low => labels.pick("low", "niedrig"),
     }
 }
 

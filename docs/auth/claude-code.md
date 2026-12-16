@@ -37,7 +37,13 @@ missing so a mistaken path can be repaired.
 
 **Check again** runs only `--version` (10-second limit) and `auth status --json`
 (15-second limit). It does not generate text. Status shows the version and a
-recognized plan label, never an email or account identifier. Unknown auth JSON
+recognized plan label, never an email or account identifier. The separate
+account review for automatic notes reads `email`, `orgId`, `orgName`,
+`authMethod`, and `apiProvider` from the same JSON, stores only a hash and a
+display label, and repeats the check before each automatic generation. A
+status without an e-mail address or organization ID is not treated as an
+account. Whether every Claude Code version reports these fields has not been
+verified against a real installation. Unknown auth JSON
 fails closed. The parser currently accepts explicit `loggedIn` or `authenticated`
 booleans at the top level; a false flag wins if they conflict. Optional
 `subscriptionType` or `plan` labels are restricted to known subscription names.
@@ -59,7 +65,11 @@ these files or settings.
   contain only fixed options, the allowed model alias, and the temporary file
   path. Neither prompt is placed on the command line, including for long prompts.
 - Each child starts in a fresh temporary directory containing only that system
-  prompt file. ClawScribe removes the directory after the child has been reaped.
+  prompt file and a small marker file that names ClawScribe as its owner.
+  ClawScribe removes the directory after the child has been reaped. At startup
+  it also removes marked directories left behind by a ClawScribe process that
+  has ended, for example after a crash. If that process ID is in use again, the
+  directory is removed once it is older than one hour.
   The directory is not an OS sandbox.
 - Claude Code does not receive ClawScribe's saved Anthropic API key. Inherited
   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,

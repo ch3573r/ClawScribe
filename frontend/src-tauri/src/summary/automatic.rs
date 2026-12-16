@@ -41,6 +41,16 @@ static APPROVAL_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
 struct Preference {
     enabled: bool,
     external_fingerprint: Option<String>,
+    /// The sign-in account approved together with `external_fingerprint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_account: Option<ApprovedAccount>,
+}
+
+/// Stored locally with the approval; never logged.
+#[derive(Clone, Serialize, Deserialize)]
+struct ApprovedAccount {
+    hash: String,
+    label: String,
 }
 
 impl Preference {
@@ -51,6 +61,7 @@ impl Preference {
         Self {
             enabled: backing.read(LEGACY_AUTO_SUMMARY).and_then(|v| v.as_bool()) == Some(true),
             external_fingerprint: None,
+            approved_account: None,
         }
     }
 
@@ -58,6 +69,16 @@ impl Preference {
         self.enabled
             && (!review.external
                 || self.external_fingerprint.as_deref() == Some(review.fingerprint.as_str()))
+    }
+
+    /// The specific refusal when a sign-in provider now reports another account.
+    fn refusal(&self, review: &DestinationReview) -> String {
+        match (&self.approved_account, review.account_hash.as_deref()) {
+            (Some(approved), Some(current)) if approved.hash != current => {
+                super::request_config::account_changed(sign_in_name(review.provider))
+            }
+            _ => REVIEW_REQUIRED.into(),
+        }
     }
 
     fn migrate(backing: &dyn Backing, legacy_enabled: Option<bool>) -> Result<Self, String> {
@@ -99,7 +120,8 @@ fn with_preference<R: Runtime, T>(
 pub(crate) fn invalidate_external_review<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     with_preference(app, |store| {
         let mut preference = Preference::read(store);
-        if preference.external_fingerprint.take().is_some() {
+        let account = preference.approved_account.take();
+        if preference.external_fingerprint.take().is_some() || account.is_some() {
             preference.persist(store)?;
         }
         Ok(())
@@ -144,10 +166,15 @@ pub async fn get_automatic_summary_destination<R: Runtime>(
     state: tauri::State<'_, AppState>,
 ) -> Result<DestinationReview, String> {
     let _guard = ROUTE_CHANGE_LOCK.lock().await;
-    let mut review = AutomaticRequest::resolve(state.db_manager.pool())
+    let mut review = AutomaticRequest::resolve_app(&app, state.db_manager.pool())
         .await?
         .review();
-    review.approved = with_preference(&app, |store| Ok(Preference::read(store).allows(&review)))?;
+    let preference = with_preference(&app, |store| Ok(Preference::read(store)))?;
+    review.approved = preference.allows(&review);
+    review.approved_account = preference
+        .approved_account
+        .filter(|_| review.account_hash.is_some())
+        .map(|account| account.label);
     Ok(review)
 }
 
@@ -159,8 +186,9 @@ pub async fn set_automatic_summary_preference<R: Runtime>(
     fingerprint: Option<String>,
 ) -> Result<(), String> {
     let _guard = ROUTE_CHANGE_LOCK.lock().await;
+    let mut approved_account = None;
     let external_fingerprint = if enabled {
-        let review = AutomaticRequest::resolve(state.db_manager.pool())
+        let review = AutomaticRequest::resolve_app(&app, state.db_manager.pool())
             .await?
             .review();
         if fingerprint
@@ -172,6 +200,12 @@ pub async fn set_automatic_summary_preference<R: Runtime>(
         if review.external && fingerprint.is_none() {
             return Err(REVIEW_REQUIRED.into());
         }
+        // The fingerprint binds the account; the label lets Settings name it.
+        approved_account = review
+            .account_hash
+            .clone()
+            .zip(review.account.clone())
+            .map(|(hash, label)| ApprovedAccount { hash, label });
         review.external.then_some(review.fingerprint)
     } else {
         None
@@ -180,6 +214,7 @@ pub async fn set_automatic_summary_preference<R: Runtime>(
         Preference {
             enabled,
             external_fingerprint,
+            approved_account,
         }
         .persist(store)?;
         if !enabled {
@@ -219,6 +254,7 @@ fn finish_local_setup(
     Preference {
         enabled,
         external_fingerprint: None,
+        approved_account: None,
     }
     .persist(store)?;
     if let Err(error) = finish() {
@@ -245,7 +281,7 @@ fn dispatch_check<R: Runtime>(app: AppHandle<R>, review: DestinationReview) -> D
                 return Err(DISABLED.into());
             }
             if !preference.allows(&review) {
-                return Err(REVIEW_REQUIRED.into());
+                return Err(preference.refusal(&review));
             }
             if ROUTE_EPOCH.load(Ordering::SeqCst) != epoch {
                 return Err(DESTINATION_CHANGED.into());
@@ -262,7 +298,7 @@ pub(crate) async fn prepare_import<R: Runtime>(
     use_automatic_preference: bool,
 ) -> Result<AuthorizedRequest, String> {
     let _guard = ROUTE_CHANGE_LOCK.lock().await;
-    let request = AutomaticRequest::resolve(pool).await?;
+    let request = AutomaticRequest::resolve_app(app, pool).await?;
     let review = request.review();
     validate_import_approval(&review, fingerprint, use_automatic_preference)?;
     let check: DispatchCheck = if use_automatic_preference {
@@ -431,7 +467,7 @@ async fn resume_automatic_notes<R: Runtime>(
     let Some(route_guard) = lock_launch_route(is_exiting).await else {
         return;
     };
-    let Ok(request) = AutomaticRequest::resolve(&pool).await else {
+    let Ok(request) = AutomaticRequest::resolve_app(&app, &pool).await else {
         return;
     };
     let review = request.review();
@@ -555,11 +591,18 @@ async fn launch<R: Runtime>(
     if let Some(reason) = skip {
         return record_outcome(&app, &pool, &meeting, origin, reason).await;
     }
+    // Keep on this PC is decided before any provider account is read.
+    match kept_on_this_pc(&pool, &meeting, None).await {
+        Ok(None) => {}
+        Ok(Some(reason)) | Err(reason) => {
+            return record_outcome(&app, &pool, &meeting, origin, &reason).await
+        }
+    }
 
     let authorized = if let Some(authorized) = prepared {
         authorized
     } else {
-        let request = match AutomaticRequest::resolve(&pool).await {
+        let request = match AutomaticRequest::resolve_app(&app, &pool).await {
             Ok(request) => request,
             Err(reason) => return record_outcome(&app, &pool, &meeting, origin, &reason).await,
         };
@@ -568,6 +611,13 @@ async fn launch<R: Runtime>(
     };
     if let Err(reason) = (authorized.check)() {
         return record_outcome(&app, &pool, &meeting, origin, &reason).await;
+    }
+    // The resolved route is authoritative: an external one never serves a kept meeting.
+    match kept_on_this_pc(&pool, &meeting, Some(&authorized.request)).await {
+        Ok(None) => {}
+        Ok(Some(reason)) | Err(reason) => {
+            return record_outcome(&app, &pool, &meeting, origin, &reason).await
+        }
     }
     let request = &authorized.request;
     let fingerprint = request.review().fingerprint;
@@ -750,6 +800,54 @@ async fn record_outcome<R: Runtime>(
         let _ = app.emit(CHANGED_EVENT, meeting);
     }
     Ok(Launch::Handled)
+}
+
+fn sign_in_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claude-code" => "Claude Code",
+        _ => "The provider",
+    }
+}
+
+/// The reason to skip automatic notes for a meeting kept on this PC, or None
+/// when the meeting may use the route. Without a resolved request the saved
+/// route is judged; a resolved request is judged by its own destination.
+async fn kept_on_this_pc(
+    pool: &SqlitePool,
+    meeting: &str,
+    resolved: Option<&AutomaticRequest>,
+) -> Result<Option<String>, String> {
+    use crate::library::local_only;
+    if !local_only::is_kept(pool, meeting).await? {
+        return Ok(None);
+    }
+    let provider = match resolved {
+        Some(request) => {
+            if request.stays_on_this_pc() {
+                return Ok(None);
+            }
+            Some(request.provider.clone())
+        }
+        None => {
+            let saved =
+                crate::database::repositories::setting::SettingsRepository::get_model_config(pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|settings| settings.provider);
+            if let Some(name) = saved.as_deref() {
+                if local_only::saved_route_is_local(pool, name).await {
+                    return Ok(None);
+                }
+            }
+            saved.and_then(|name| super::llm_client::LLMProvider::from_str(&name).ok())
+        }
+    };
+    Ok(Some(match provider {
+        Some(provider) => local_only::automatic_skip_reason(&provider),
+        None => local_only::KEPT_ON_THIS_PC.into(),
+    }))
 }
 
 async fn transcript_unavailable(
@@ -1018,6 +1116,156 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, "failed");
         assert_eq!(row.error.as_deref(), Some(DISABLED));
+    }
+
+    async fn sign_in_app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
+        let db_manager = crate::database::manager::DatabaseManager::new_isolated(
+            root.join("library.sqlite").to_str().unwrap(),
+            root.join("absent.sqlite").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier =
+            format!("net.example.clawscribe.test.{}", uuid::Uuid::new_v4());
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .manage(AppState { db_manager })
+            .build(context)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sign_in_account_and_keep_on_this_pc_are_decided_before_any_provider_request() {
+        use super::super::claude_code_provider::tests::Fixture;
+        use super::super::request_config::{
+            account_changed, account_signed_out, account_unreadable,
+        };
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let app = sign_in_app(root.path()).await;
+        let handle = app.handle().clone();
+        let pool = handle.state::<AppState>().db_manager.pool().clone();
+        let data = handle.path().app_data_dir().unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let meeting = format!("p004-{}", uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 'Synthetic', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+            .bind(&meeting).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (?, ?, 'Synthetic project review.', '00:00', 0, 3)")
+            .bind(format!("{meeting}-a")).bind(&meeting).execute(&pool).await.unwrap();
+        crate::database::repositories::setting::SettingsRepository::save_model_config(
+            &pool,
+            "claude-code",
+            "sonnet",
+            "large-v3",
+            None,
+        )
+        .await
+        .unwrap();
+        let use_program = |fixture: &Fixture| {
+            std::fs::write(
+                data.join("claude-code-config.json"),
+                serde_json::json!({ "programPath": fixture.program }).to_string(),
+            )
+            .unwrap();
+        };
+        let outcome = || async {
+            let row = SummaryProcessesRepository::get_summary_data(&pool, &meeting)
+                .await
+                .unwrap()
+                .unwrap();
+            sqlx::query("DELETE FROM summary_processes WHERE meeting_id = ?")
+                .bind(&meeting)
+                .execute(&pool)
+                .await
+                .unwrap();
+            (row.status, row.error.unwrap_or_default())
+        };
+
+        // The owner approves the account Claude Code reports.
+        let approved = Fixture::new("ok");
+        use_program(&approved);
+        let review = AutomaticRequest::resolve_app(&handle, &pool)
+            .await
+            .unwrap()
+            .review();
+        assert!(review.external);
+        assert_eq!(review.account.as_deref(), Some("private@example.invalid"));
+        with_preference(&handle, |store| {
+            Preference {
+                enabled: true,
+                external_fingerprint: Some(review.fingerprint.clone()),
+                approved_account: Some(ApprovedAccount {
+                    hash: review.account_hash.clone().unwrap(),
+                    label: review.account.clone().unwrap(),
+                }),
+            }
+            .persist(store)
+        })
+        .unwrap();
+
+        // Keep on this PC: skipped with its reason, no request of any kind.
+        crate::library::local_only::keep_for_test(&pool, &meeting).await;
+        let launched = launch(
+            handle.clone(),
+            pool.clone(),
+            meeting.clone(),
+            Start::Recording,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(launched, Launch::Handled));
+        assert_eq!(
+            outcome().await,
+            (
+                "skipped".into(),
+                "Kept on this PC: no notes were requested from Claude Code.".into()
+            )
+        );
+        assert!(!approved.generated());
+        sqlx::query("DELETE FROM meeting_local_only")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Another account, signed out, or no identity: refused before any request.
+        for (mode, expected) in [
+            ("other-account", account_changed("Claude Code")),
+            ("signed-out", account_signed_out("Claude Code")),
+            ("no-identity", account_unreadable("Claude Code")),
+        ] {
+            let fixture = Fixture::new(mode);
+            use_program(&fixture);
+            let launched = launch(
+                handle.clone(),
+                pool.clone(),
+                meeting.clone(),
+                Start::Recording,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(launched, Launch::Handled), "{mode}");
+            assert_eq!(outcome().await, ("skipped".into(), expected), "{mode}");
+            assert!(!fixture.generated(), "{mode}: no generation request");
+        }
+
+        // The approved account: the automatic run sends its request without a click.
+        use_program(&approved);
+        match launch(
+            handle.clone(),
+            pool.clone(),
+            meeting.clone(),
+            Start::Recording,
+        )
+        .await
+        .unwrap()
+        {
+            Launch::Started(worker) => worker.await.unwrap(),
+            _ => panic!("the approved account must start automatic notes"),
+        }
+        assert!(approved.generated());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -1293,6 +1541,9 @@ mod tests {
             unencrypted: false,
             fingerprint: "first".into(),
             approved: false,
+            account: None,
+            approved_account: None,
+            account_hash: None,
         };
         assert!(preference.allows(&review));
         review.external = true;
@@ -1300,6 +1551,7 @@ mod tests {
         let approval = Preference {
             enabled: true,
             external_fingerprint: Some(review.fingerprint.clone()),
+            approved_account: None,
         };
         approval.persist(&memory).unwrap();
         assert!(Preference::migrate(&memory, Some(false))

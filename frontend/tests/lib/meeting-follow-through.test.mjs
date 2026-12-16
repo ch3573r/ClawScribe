@@ -94,11 +94,16 @@ test('bulk export groups selected open actions by meeting and preserves stable i
   ]);
 });
 
-test('the header count describes open actions and flags unreviewed suggestions', () => {
-  const { meetingActionsLabel } = loadTsModule('src/lib/meeting-follow-through.ts');
+test('the header count names open and suggested actions plainly', () => {
+  const { meetingActionsLabel, meetingActionsText } = loadTsModule('src/lib/meeting-follow-through.ts');
+  assert.equal(meetingActionsText(null), 'Actions');
   assert.equal(meetingActionsLabel(null), 'Actions');
-  assert.equal(meetingActionsLabel({ openCount: 0, hasSuggestions: true }), 'Actions (0), new summary suggestions');
-  assert.equal(meetingActionsLabel({ openCount: 3, hasSuggestions: false }), 'Actions (3)');
+  assert.equal(meetingActionsText({ openCount: 2, hasSuggestions: true, suggestedCount: 3 }), 'Actions (2) · 3 suggested');
+  assert.equal(meetingActionsLabel({ openCount: 2, hasSuggestions: true, suggestedCount: 3 }), 'Actions (2), 3 suggested');
+  assert.equal(meetingActionsText({ openCount: 0, hasSuggestions: true, suggestedCount: 1 }), 'Actions (0) · 1 suggested');
+  // Only completed checklist items left in the notes: nothing to review.
+  assert.equal(meetingActionsText({ openCount: 3, hasSuggestions: true, suggestedCount: 0 }), 'Actions (3)');
+  assert.equal(meetingActionsLabel({ openCount: 3, hasSuggestions: false, suggestedCount: 0 }), 'Actions (3)');
 });
 
 const jsx = (type, props) => ({ type, props });
@@ -125,15 +130,17 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
       calls.push([command, JSON.parse(JSON.stringify(args))]);
       return command === 'list_open_reviewed_actions'
         ? { rows: [{ action, meetingId: 'meeting', meetingTitle: 'Review', createdAt: '2026-11-25' }], series: [], hasMore: false }
-        : [];
+        : { ...action, ...args.edit, owner: args.edit.owner?.to ?? action.owner, dueDate: args.edit.dueDate?.to ?? action.dueDate, done: args.edit.done?.to ?? action.done };
     } },
     '@/components/ui/button': primitives('Button'),
     '@/components/ui/checkbox': primitives('Checkbox'),
+    '@/components/ui/date-input': primitives('DateInput'),
     '@/components/ui/input': primitives('Input'),
     '@/components/ui/label': primitives('Label'),
     '@/components/ui/page-section': primitives('PageSection'),
     '@/components/ui/dropdown-menu': primitives('DropdownMenu DropdownMenuContent DropdownMenuItem DropdownMenuTrigger'),
     '@/components/ui/select': primitives('Select SelectContent SelectItem SelectTrigger SelectValue'),
+    '@/components/ui/tooltip': primitives('Tooltip TooltipContent TooltipTrigger'),
     '@/components/MeetingDetails/PlannerExportPreview': primitives('PlannerExportPreview'),
     '@/components/MeetingDetails/ToDoExportPreview': primitives('ToDoExportPreview'),
   });
@@ -154,19 +161,19 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
   render().row.find(node => node.props['aria-label']?.startsWith('Edit owner')).props.onClick();
   const fields = render().row.filter(node => node.type === 'Input');
   fields[0].props.onChange({ target: { value: ' Pat ' } });
-  fields[1].props.onChange({ target: { value: '2026-11-28' } });
+  render().row.find(node => node.type === 'DateInput').props.onChange('2026-11-28');
   await render().row.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-  assert.deepEqual(calls.at(-1), ['edit_reviewed_meeting_actions', {
-    meetingId: 'meeting', edits: [{ id: 'stable', owner: { from: 'Dana', to: 'Pat' }, dueDate: { from: null, to: '2026-11-28' } }],
+  assert.deepEqual(calls.at(-1), ['edit_open_reviewed_action', {
+    meetingId: 'meeting', edit: { id: 'stable', owner: { from: 'Dana', to: 'Pat' }, dueDate: { from: null, to: '2026-11-28' } },
   }]);
   render();
   await tick();
   render().row.find(node => node.props['aria-label']?.startsWith('Done:')).props.onCheckedChange(true);
   await flush();
-  assert.deepEqual(calls.at(-1)[1].edits, [{ id: 'stable', done: { from: false, to: true } }]);
+  assert.deepEqual(calls.at(-1), ['edit_open_reviewed_action', { meetingId: 'meeting', edit: { id: 'stable', done: { from: false, to: true } } }]);
   assert.equal(undo.label, 'Undo');
   await undo.onClick();
-  assert.deepEqual(calls.at(-1)[1].edits, [{ id: 'stable', done: { from: true, to: false } }]);
+  assert.deepEqual(calls.at(-1)[1].edit, { id: 'stable', done: { from: true, to: false } });
 });
 
 function emailReview(close, { recipients = [{ name: 'Dana', email: 'dana@example.com' }, { name: 'Pat', email: 'pat@example.com' }], initialDraft } = {}) {
@@ -249,9 +256,10 @@ test('the mail client receives only the checked attendee and the edited draft on
   } finally { review.hooks.unmount(); }
 });
 
-function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } = {}) {
+function exportPreview(kind, { groups, summary = false, overall = 'succeeded', polishFailure, exportFailure } = {}) {
   const hooks = createHookHarness();
   const calls = [];
+  const notices = [];
   const items = [
     { localId: 'first', title: 'Send the report', owner: 'Dana', dueDate: null, details: 'Draft notes' },
     { localId: 'second', title: 'Check the plan', owner: null, dueDate: null },
@@ -264,11 +272,12 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
   };
   const send = async (...args) => {
     calls.push(['export', ...args]);
+    if (exportFailure) throw exportFailure;
     return { overall, items: [] };
   };
   const component = loadTsModule(`src/components/MeetingDetails/${filename}.tsx`, {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
-    'lucide-react': {}, sonner: { toast: { info() {}, success() {}, error(...args) { calls.push(['error', ...args]); } } },
+    'lucide-react': {}, sonner: { toast: { info(...args) { notices.push(['info', ...args]); }, success() {}, error(...args) { calls.push(['error', ...args]); } } },
     '@/contexts/ConfigContext': { useSummaryConfig: () => ({ modelConfig: { provider: 'openai', model: 'synthetic' } }) },
     '@/lib/exportDestinations': { getExportDestinations: () => ({ plannerAiPolish: true }) },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
@@ -289,8 +298,10 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
         exportSelectedPlannerTasks: send,
         exportSelectedToDoTasks: send,
         listBuckets: async () => [{ id: 'bucket', name: 'Bucket' }],
-        polishPlannerTasks: async (provider, model, actions) => {
+        polishPlannerTasks: async (meetingIds, provider, model, actions) => {
           calls.push(['polish', provider, model, JSON.parse(JSON.stringify(actions))]);
+          assert.ok(Array.isArray(meetingIds) && meetingIds.length > 0 && meetingIds.every(Boolean));
+          if (polishFailure) throw polishFailure;
           return [{ title: 'Send reviewed report', details: 'Check the attachment.' }];
         },
       },
@@ -313,7 +324,7 @@ function exportPreview(kind, { groups, summary = false, overall = 'succeeded' } 
     return typeof node.type === 'function' ? node.type(node.props) : node;
   }));
   const click = label => render().find(node => node.type === 'Button' && node.props.children === label).props.onClick();
-  return { hooks, calls, render, click };
+  return { hooks, calls, notices, render, click };
 }
 
 test('a failed Planner report keeps the preview and its edited task open', async t => {
@@ -397,4 +408,33 @@ test('bulk export only submits the confirmed rows under their own meeting IDs', 
   assert.deepEqual(review.calls.slice(3).map(([command, meetingId, , destination, tasks]) => [
     command, meetingId, destination, ...tasks.map(task => [task.localId, task.bucketId]),
   ]), [['export', 'a', 'plan', ['first', 'bucket']], ['export', 'c', 'plan', ['second', 'bucket']]]);
+});
+
+const KEPT_ON_THIS_PC = 'Keep on this PC is on for this meeting, so nothing was sent. Turn it off on the meeting page to allow this.';
+
+test('a polish or export refused for Keep on this PC shows the core text instead of a generic failure', async t => {
+  const refused = exportPreview('planner', { polishFailure: KEPT_ON_THIS_PC });
+  t.after(() => refused.hooks.unmount());
+  refused.render();
+  await flush();
+  refused.click('Polish selected with AI');
+  await flush();
+  assert.deepEqual(refused.calls.filter(([kind]) => kind === 'error'), [['error', KEPT_ON_THIS_PC]]);
+  assert.deepEqual(refused.notices, []);
+
+  const other = exportPreview('planner', { polishFailure: 'Provider unavailable' });
+  t.after(() => other.hooks.unmount());
+  other.render();
+  await flush();
+  other.click('Polish selected with AI');
+  await flush();
+  assert.deepEqual(other.notices, [['info', 'Could not polish tasks. Your draft is still available.']]);
+
+  const exported = exportPreview('todo', { exportFailure: KEPT_ON_THIS_PC });
+  t.after(() => exported.hooks.unmount());
+  exported.render();
+  await flush();
+  exported.click('Export 2 tasks');
+  await flush();
+  assert.deepEqual(exported.calls.filter(([kind]) => kind === 'error'), [['error', KEPT_ON_THIS_PC]]);
 });

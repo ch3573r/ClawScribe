@@ -244,28 +244,48 @@ export interface AccentColor {
   name: string
   /** HSL components, e.g. "203 100% 26%". */
   primary: string
-  /** Readable text on the accent. */
+  /** Text on filled accent surfaces; at least 4.5:1 on the accent and across its gradient. */
   foreground: string
 }
 
 export const DEFAULT_ACCENT_ID = "claw"
 
+/** Dark text for bright accents (the navy of the default theme). */
+const DARK_ON_ACCENT = "205 50% 8%"
+/** Near-black for mid-tone accents, where the navy stays just under 4.5:1. */
+const DEEP_ON_ACCENT = "222 47% 3%"
+const LIGHT_ON_ACCENT = "0 0% 100%"
+
 // Non-default swatches override the primary color in both themes. The Claw
 // swatch previews the brand accent; selecting it restores the stylesheet tokens.
 export const accentColors: AccentColor[] = [
   { id: "claw", name: "Claw", primary: "186 96% 50%", foreground: "195 70% 8%" },
-  { id: "blue", name: "Blue", primary: "218 92% 56%", foreground: "0 0% 100%" },
-  { id: "teal", name: "Teal", primary: "168 74% 38%", foreground: "0 0% 100%" },
-  { id: "sky", name: "Sky", primary: "204 90% 54%", foreground: "0 0% 100%" },
-  { id: "violet", name: "Violet", primary: "258 78% 64%", foreground: "0 0% 100%" },
-  { id: "magenta", name: "Magenta", primary: "326 80% 56%", foreground: "0 0% 100%" },
-  { id: "emerald", name: "Emerald", primary: "158 68% 40%", foreground: "0 0% 100%" },
+  { id: "blue", name: "Blue", primary: "218 92% 56%", foreground: DEEP_ON_ACCENT },
+  { id: "teal", name: "Teal", primary: "168 74% 38%", foreground: DARK_ON_ACCENT },
+  { id: "sky", name: "Sky", primary: "204 90% 54%", foreground: DARK_ON_ACCENT },
+  { id: "violet", name: "Violet", primary: "258 78% 64%", foreground: DEEP_ON_ACCENT },
+  { id: "magenta", name: "Magenta", primary: "326 80% 56%", foreground: DARK_ON_ACCENT },
+  { id: "emerald", name: "Emerald", primary: "158 68% 40%", foreground: DARK_ON_ACCENT },
   { id: "amber", name: "Amber", primary: "40 95% 52%", foreground: "30 45% 10%" },
-  { id: "red", name: "Red", primary: "353 80% 56%", foreground: "0 0% 100%" },
-  { id: "orange", name: "Orange", primary: "22 92% 54%", foreground: "0 0% 100%" },
-  { id: "indigo", name: "Indigo", primary: "243 74% 64%", foreground: "0 0% 100%" },
+  { id: "red", name: "Red", primary: "353 80% 56%", foreground: DEEP_ON_ACCENT },
+  { id: "orange", name: "Orange", primary: "22 92% 54%", foreground: DARK_ON_ACCENT },
+  { id: "indigo", name: "Indigo", primary: "243 74% 64%", foreground: LIGHT_ON_ACCENT },
   { id: "lime", name: "Lime", primary: "88 60% 42%", foreground: "84 50% 8%" },
 ]
+
+/** Whether an accent carries light text, so its filled surfaces darken instead of lighten. */
+export function hasLightForeground(accent: AccentColor): boolean {
+  return Number.parseFloat(accent.foreground.split(" ")[2] ?? "0") >= 50
+}
+
+/** Filled-surface tokens per accent; the stylesheet defaults suit dark text. */
+const LIGHT_TEXT_FILL: Record<string, string> = {
+  "--primary-fill-shade": "black",
+  "--primary-fill-from": "8%",
+  "--primary-fill-to": "24%",
+  "--primary-hover-filter": "brightness(0.92)",
+}
+const FILL_TOKENS = Object.keys(LIGHT_TEXT_FILL)
 
 export function getStoredAccentId(): string {
   return readStored(ACCENT_STORAGE_KEY) ?? DEFAULT_ACCENT_ID
@@ -276,10 +296,14 @@ export function applyAccent(id: string): void {
   const { style } = document.documentElement
   const accent = accentColors.find((a) => a.id === id)
   if (!accent || id === DEFAULT_ACCENT_ID) {
-    for (const token of ["--primary", "--primary-foreground", "--ring", "--accent", "--accent-foreground"]) {
+    for (const token of ["--primary", "--primary-foreground", "--ring", "--accent", "--accent-foreground", ...FILL_TOKENS]) {
       style.removeProperty(token)
     }
     return
+  }
+  for (const token of FILL_TOKENS) {
+    if (hasLightForeground(accent)) style.setProperty(token, LIGHT_TEXT_FILL[token])
+    else style.removeProperty(token)
   }
   const [hue, saturation] = accent.primary.split(" ")
   style.setProperty("--primary", accent.primary)

@@ -17,6 +17,8 @@ export interface RecordingState {
   is_recording: boolean;
   is_stopping?: boolean;
   last_stop_outcome?: Pick<RecordingStoppedPayload, 'library_save_failed' | 'message'> | null;
+  /** The ID the saved meeting will have, while a recording is active. */
+  recording_id?: string | null;
   is_paused: boolean;
   is_active: boolean;
   recording_duration: number | null;
@@ -37,8 +39,14 @@ export interface RecordingStoppedPayload {
   recording_generation?: string | null;
   recording_mode?: 'live' | 'audio_only';
   audio_save_failed?: boolean;
-  audio_saved?: boolean;
+  /** `null` while the audio is still being saved in the background. */
+  audio_saved?: boolean | null;
+  /** The audio is being saved in the background; `recording-audio-finished` follows. */
+  audio_pending?: boolean;
   capture_incomplete?: boolean;
+  /** Missing audio in ms; `null` for an unknown amount. */
+  capture_lost_ms?: number | null;
+  other_capture_gaps?: boolean;
   recording_files_incomplete?: boolean;
   transcription_incomplete?: boolean;
   message: string;

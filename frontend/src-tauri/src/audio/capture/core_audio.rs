@@ -80,8 +80,9 @@ impl CoreAudioCapture {
             .name()
             .unwrap_or_else(|_| cf::String::from_str("Unknown"));
         info!(
-            "✅ CoreAudio: Default output device: '{}' (UID: {:?})",
-            device_name, output_uid
+            "✅ CoreAudio: Default output device: {} (UID: {:?})",
+            crate::audio::device_log::label("output", &device_name),
+            output_uid
         );
 
         // IMPORTANT: We do NOT create a sub_device dictionary here

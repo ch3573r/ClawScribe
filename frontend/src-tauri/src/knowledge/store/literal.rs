@@ -1,8 +1,5 @@
 //! Small literal-search results from current saved rows. No model or index counts.
-use super::{
-    display, folded_char, literal_fold, materialize, scan_patterns, ReadContext, SelectedRow,
-    TextBlob, READ_BYTES,
-};
+use super::{display, folded_char, materialize, ReadContext, SelectedRow, TextBlob, READ_BYTES};
 use crate::knowledge::{retrieval, types::*};
 use serde::Serialize;
 use sqlx::{Connection, FromRow, SqliteConnection, SqlitePool};
@@ -21,9 +18,187 @@ const CONTEXT_BYTES: usize = 100;
 const APP_LIMIT: usize = 50;
 static SEARCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// German spellings vary between speech engines and keyboards. Literal search
+/// therefore compares two folds of the canonical lowercase text:
+/// - the base fold, where ß is ss and ä, ö, ü are a, o, u, so "grosseren",
+///   "grösseren" and "GRÖSSEREN" find "größeren";
+/// - the spelled fold, where ß is ss and umlauts stay, compared with the query
+///   written with ae/oe/ue as umlauts ("groesseren" finds "größeren") or with
+///   umlauts written as ae/oe/ue ("größeren" finds "groesseren").
+///
+/// A plain base letter in the query never matches a two-letter spelling in the
+/// text, so English words such as "due" or "true" keep their exact meaning.
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    Spelled,
+    Base,
+}
+
+fn push_folded(ch: char, fold: Fold, mut push: impl FnMut(char)) {
+    for lower in folded_char(ch) {
+        match lower {
+            'ß' => {
+                push('s');
+                push('s');
+            }
+            'ä' if fold == Fold::Base => push('a'),
+            'ö' if fold == Fold::Base => push('o'),
+            'ü' if fold == Fold::Base => push('u'),
+            other => push(other),
+        }
+    }
+}
+
+fn fold_text(text: &str, fold: Fold) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_folded(ch, fold, |lower| folded.push(lower));
+    }
+    folded
+}
+
+const fn umlaut(vowel: char) -> Option<char> {
+    match vowel {
+        'a' => Some('ä'),
+        'o' => Some('ö'),
+        'u' => Some('ü'),
+        _ => None,
+    }
+}
+
+const fn base_vowel(umlaut: char) -> Option<char> {
+    match umlaut {
+        'ä' => Some('a'),
+        'ö' => Some('o'),
+        'ü' => Some('u'),
+        _ => None,
+    }
+}
+
+/// One query term and the spellings that may stand for it.
+#[derive(Clone, PartialEq)]
+struct Term {
+    /// The spelled fold of the query, used to choose the index anchor.
+    spelled: String,
+    /// Compared with the base fold of the text.
+    base: String,
+    /// Compared with the spelled fold of the text.
+    variants: Vec<String>,
+}
+
+impl Term {
+    fn new(term: &str) -> Option<Self> {
+        let spelled = fold_text(term, Fold::Spelled);
+        if spelled.is_empty() {
+            return None;
+        }
+        let base = fold_text(term, Fold::Base);
+        let mut digraphs_as_umlauts = String::with_capacity(spelled.len());
+        let mut chars = spelled.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match umlaut(ch) {
+                Some(umlaut) if chars.peek() == Some(&'e') => {
+                    chars.next();
+                    digraphs_as_umlauts.push(umlaut);
+                }
+                _ => digraphs_as_umlauts.push(ch),
+            }
+        }
+        let mut umlauts_as_digraphs = String::with_capacity(spelled.len() + 8);
+        for ch in spelled.chars() {
+            match base_vowel(ch) {
+                Some(vowel) => {
+                    umlauts_as_digraphs.push(vowel);
+                    umlauts_as_digraphs.push('e');
+                }
+                None => umlauts_as_digraphs.push(ch),
+            }
+        }
+        let mut variants = Vec::new();
+        for variant in [digraphs_as_umlauts, umlauts_as_digraphs] {
+            if variant != spelled && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+        Some(Self {
+            spelled,
+            base,
+            variants,
+        })
+    }
+}
+
+/// A text window folded both ways, with original UTF-8 offsets for each
+/// folded byte. Case folds that expand a character keep their source range.
+struct FoldedText {
+    base: (String, Vec<(usize, usize)>),
+    spelled: Option<(String, Vec<(usize, usize)>)>,
+}
+
+impl FoldedText {
+    fn new(text: &str, spelled: bool) -> Self {
+        Self {
+            base: Self::fold(text, Fold::Base),
+            spelled: spelled.then(|| Self::fold(text, Fold::Spelled)),
+        }
+    }
+
+    fn fold(text: &str, fold: Fold) -> (String, Vec<(usize, usize)>) {
+        let mut folded = String::with_capacity(text.len());
+        let mut offsets = Vec::with_capacity(text.len());
+        for (start, ch) in text.char_indices() {
+            push_folded(ch, fold, |lower| {
+                folded.push(lower);
+                offsets.resize(
+                    offsets.len() + lower.len_utf8(),
+                    (start, start + ch.len_utf8()),
+                );
+            });
+        }
+        (folded, offsets)
+    }
+
+    /// Every (folded text, pattern) pair that may contain the term.
+    fn pairs<'a>(
+        &'a self,
+        term: &'a Term,
+    ) -> impl Iterator<Item = (&'a (String, Vec<(usize, usize)>), &'a str)> + 'a {
+        std::iter::once((&self.base, term.base.as_str())).chain(
+            self.spelled
+                .iter()
+                .flat_map(|spelled| term.variants.iter().map(move |v| (spelled, v.as_str()))),
+        )
+    }
+
+    fn first(&self, term: &Term) -> Option<(usize, usize)> {
+        self.pairs(term)
+            .filter_map(|((folded, offsets), pattern)| {
+                folded
+                    .find(pattern)
+                    .map(|index| (offsets[index].0, offsets[index + pattern.len() - 1].1))
+            })
+            .min()
+    }
+
+    fn contains(&self, term: &Term) -> bool {
+        self.pairs(term)
+            .any(|((folded, _), pattern)| folded.contains(pattern))
+    }
+
+    fn all(&self, term: &Term, ranges: &mut Vec<(usize, usize)>) {
+        for ((folded, offsets), pattern) in self.pairs(term) {
+            ranges.extend(
+                folded
+                    .match_indices(pattern)
+                    .map(|(index, _)| (offsets[index].0, offsets[index + pattern.len() - 1].1)),
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LiteralQuery {
-    patterns: Vec<String>,
+    patterns: Vec<Term>,
     archive: bool,
 }
 
@@ -55,9 +230,10 @@ impl LiteralQuery {
             } else {
                 (text, "")
             };
-            let pattern = literal_fold(term.trim());
-            if !pattern.is_empty() && !patterns.contains(&pattern) {
-                patterns.push(pattern);
+            if let Some(pattern) = Term::new(term.trim()) {
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
             }
             text = rest.trim_start();
         }
@@ -72,32 +248,20 @@ impl LiteralQuery {
         self.patterns.is_empty()
     }
 
-    // Store original UTF-8 offsets even for case folds that expand a character.
-    fn folded(text: &str) -> (String, Vec<(usize, usize)>) {
-        let mut folded = String::with_capacity(text.len());
-        let mut offsets = Vec::with_capacity(text.len());
-        for (start, ch) in text.char_indices() {
-            for lower in folded_char(ch) {
-                folded.push(lower);
-                offsets.resize(
-                    offsets.len() + lower.len_utf8(),
-                    (start, start + ch.len_utf8()),
-                );
-            }
-        }
-        (folded, offsets)
+    fn folded(&self, text: &str) -> FoldedText {
+        FoldedText::new(
+            text,
+            self.patterns.iter().any(|term| !term.variants.is_empty()),
+        )
     }
 
     fn record(&self, text: &str, start: usize, found: &mut [Option<(usize, usize)>]) {
-        let (folded, offsets) = Self::folded(text);
+        let folded = self.folded(text);
         for (pattern, position) in self.patterns.iter().zip(found) {
             if position.is_none() {
-                if let Some(index) = folded.find(pattern) {
-                    *position = Some((
-                        start + offsets[index].0,
-                        start + offsets[index + pattern.len() - 1].1,
-                    ));
-                }
+                *position = folded
+                    .first(pattern)
+                    .map(|(first, last)| (start + first, start + last));
             }
         }
     }
@@ -109,7 +273,7 @@ impl LiteralQuery {
     }
 
     pub(super) fn matches(&self, text: &str) -> bool {
-        let folded = literal_fold(text);
+        let folded = self.folded(text);
         self.patterns.iter().all(|pattern| folded.contains(pattern))
     }
 
@@ -135,13 +299,13 @@ impl LiteralQuery {
         blob: &TextBlob<'_>,
         context: &ReadContext,
     ) -> Result<Option<(usize, usize)>, KnowledgeError> {
-        if self.patterns.len() == 1 {
-            return scan_patterns(blob, &self.patterns, context);
-        }
         let mut found = vec![None; self.patterns.len()];
         let mut start = 0;
         while start < blob.len {
             let (_, text) = blob.window(start, READ_BYTES, false, context)?;
+            if text.is_empty() {
+                break;
+            }
             self.record(&text, start, &mut found);
             if let Some(span) = Self::context(&found) {
                 return Ok(Some(span));
@@ -166,14 +330,10 @@ impl LiteralQuery {
         if !self.archive {
             return Vec::new();
         }
-        let (folded, offsets) = Self::folded(text);
+        let folded = self.folded(text);
         let mut ranges = Vec::new();
         for pattern in &self.patterns {
-            ranges.extend(
-                folded
-                    .match_indices(pattern)
-                    .map(|(index, _)| (offsets[index].0, offsets[index + pattern.len() - 1].1)),
-            );
+            folded.all(pattern, &mut ranges);
         }
         ranges.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -237,7 +397,7 @@ impl Budget {
 /// The read-only meeting-list tool pages in meeting order and shares the
 /// desktop matcher, including its Unicode folding and incremental blob reads.
 pub(crate) struct MeetingMatcher {
-    pattern: [String; 1],
+    query: LiteralQuery,
     context: ReadContext,
     rows_left: usize,
 }
@@ -245,7 +405,10 @@ pub(crate) struct MeetingMatcher {
 impl MeetingMatcher {
     pub(crate) fn new(query: &str) -> Self {
         Self {
-            pattern: [literal_fold(query)],
+            query: LiteralQuery {
+                patterns: Term::new(query).into_iter().collect(),
+                archive: false,
+            },
             context: ReadContext {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 background: false,
@@ -272,7 +435,7 @@ impl MeetingMatcher {
             (c"transcripts", c"transcript")
         };
         let blob = TextBlob::open(handle, table, column, rowid)?;
-        Ok(scan_patterns(&blob, &self.pattern, &self.context)?.is_some())
+        Ok(self.query.scan(&blob, &self.context)?.is_some())
     }
 }
 
@@ -340,15 +503,124 @@ struct Candidate {
     generation: Option<i64>,
 }
 
-/// An ASCII substring of the folded query is a necessary condition for a match.
-/// The index expands the two non-ASCII letters whose lowercase contains ASCII
-/// (dotted I and Kelvin sign). Exact Unicode folding and offsets stay canonical.
-fn indexed_anchor(folded: &str) -> Option<String> {
-    folded
-        .split(|ch: char| !ch.is_ascii() || ch == '\0')
-        .filter(|part| part.len() >= 3)
-        .max_by_key(|part| part.len())
-        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+/// Characters whose lowercase form SQLite's trigram tokenizer folds exactly like
+/// the app does, so a phrase of them is a necessary condition for a match.
+/// The index expands the two letters whose lowercase contains ASCII (dotted I
+/// and Kelvin sign). Newer Unicode letters, dotless i, long s and the German
+/// letters handled as spelling units below are left out. The test
+/// `anchor_letters_fold_like_the_bundled_sqlite` checks every case pair.
+fn anchor_char(ch: char) -> bool {
+    match ch {
+        '\0' => false,
+        _ if ch.is_ascii() => true,
+        'ß' | 'ä' | 'ö' | 'ü' | 'ı' | 'ſ' | 'ŉ' | 'ƛ' | 'ϳ' => false,
+        _ => matches!(ch as u32, 0xE0..=0x24F | 0x370..=0x4FF) && ch.is_lowercase(),
+    }
+}
+
+/// Spellings of one part of the query that the text may contain instead.
+/// `None` marks a character that cannot be part of an index anchor.
+fn anchor_units(spelled: &str) -> Vec<Option<Vec<String>>> {
+    let chars: Vec<char> = spelled.chars().collect();
+    let mut units = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(umlaut) = umlaut(ch) {
+            if chars.get(index + 1) == Some(&'e') {
+                // Typed ae/oe/ue: the text may hold the digraph or the umlaut.
+                units.push(Some(vec![
+                    format!("{ch}e"),
+                    format!("{umlaut}e"),
+                    umlaut.to_string(),
+                ]));
+                index += 2;
+            } else {
+                units.push(Some(vec![ch.to_string(), umlaut.to_string()]));
+                index += 1;
+            }
+        } else if let Some(vowel) = base_vowel(ch) {
+            units.push(Some(vec![
+                ch.to_string(),
+                vowel.to_string(),
+                format!("{vowel}e"),
+            ]));
+            index += 1;
+        } else if ch == 's' {
+            // ß folds to ss. Between other letters one s stays s and two may
+            // be ss or ß. At the edge of the term one s may be half of a ß.
+            let run = chars[index..].iter().take_while(|&&c| c == 's').count();
+            let inner = index > 0 && index + run < chars.len();
+            units.push(match run {
+                1 if inner => Some(vec!["s".into()]),
+                1 => Some(vec!["s".into(), "ß".into()]),
+                2 if inner => Some(vec!["ss".into(), "ß".into()]),
+                _ => None,
+            });
+            index += run;
+        } else {
+            units.push(anchor_char(ch).then(|| vec![ch.to_string()]));
+            index += 1;
+        }
+    }
+    units
+}
+
+const MAX_ANCHOR_SPELLINGS: usize = 8;
+
+/// A necessary condition for a term as an FTS5 trigram expression: the
+/// longest stretch of the term whose possible spellings are few, each at least
+/// three characters long. Exact Unicode folding and offsets stay canonical.
+fn indexed_anchor(term: &Term) -> Option<(usize, String)> {
+    let units = anchor_units(&term.spelled);
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    for first in 0..units.len() {
+        let (mut spellings, mut shortest) = (1, 0);
+        for (last, unit) in units.iter().enumerate().skip(first) {
+            let Some(unit) = unit else { break };
+            spellings *= unit.len();
+            if spellings > MAX_ANCHOR_SPELLINGS {
+                break;
+            }
+            shortest += unit.iter().map(|s| s.chars().count()).min().unwrap_or(0);
+            if shortest >= 3
+                && best.is_none_or(|(length, count, _, _)| {
+                    shortest > length || (shortest == length && spellings < count)
+                })
+            {
+                best = Some((shortest, spellings, first, last + 1));
+            }
+        }
+    }
+    let (length, _, first, end) = best?;
+    let mut phrases = vec![String::new()];
+    for unit in units[first..end].iter().flatten() {
+        phrases = phrases
+            .iter()
+            .flat_map(|prefix| unit.iter().map(move |part| format!("{prefix}{part}")))
+            .collect();
+    }
+    let expression = phrases
+        .iter()
+        .map(|phrase| format!("\"{}\"", phrase.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    Some((length, format!("({expression})")))
+}
+
+/// Every term must occur in a matching row, so each anchored term narrows the
+/// candidates. The most selective terms come first.
+fn query_expression(query: &LiteralQuery) -> Option<String> {
+    let mut anchors: Vec<_> = query.patterns.iter().filter_map(indexed_anchor).collect();
+    anchors.sort_by(|a, b| b.0.cmp(&a.0));
+    anchors.dedup_by(|a, b| a.1 == b.1);
+    (!anchors.is_empty()).then(|| {
+        anchors
+            .into_iter()
+            .map(|(_, expression)| expression)
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    })
 }
 
 pub(crate) async fn available_anchor(
@@ -362,11 +634,7 @@ async fn query_anchor(
     conn: &mut SqliteConnection,
     query: &LiteralQuery,
 ) -> Result<Option<String>, KnowledgeError> {
-    let anchor = query
-        .patterns
-        .iter()
-        .filter_map(|part| indexed_anchor(part))
-        .max_by_key(String::len);
+    let anchor = query_expression(query);
     if anchor.is_some() && !sqlx::query_scalar::<_, bool>(
         "SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('knowledge_title_literal','knowledge_transcript_literal')"
     ).fetch_one(conn).await? { return Ok(None); }
@@ -801,5 +1069,182 @@ mod tests {
         let stale = resolve(&pool, &hit.evidence).await.unwrap();
         assert_eq!(stale.status, EvidenceStatus::Stale);
         assert!(stale.navigation.is_none());
+    }
+
+    async fn library() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn archive(pool: &SqlitePool, query: &str) -> LiteralHits {
+        let mut conn = pool.acquire().await.unwrap();
+        search_transcript_terms(&mut conn, query, None, 50)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn german_spellings_find_the_same_passage() {
+        let pool = library().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,created_at,updated_at) VALUES
+                ('umlauts','Review','2024-02-01','2024-02-01'),
+                ('digraphs','Review','2024-02-02','2024-02-02'),
+                ('english','Review','2024-02-03','2024-02-03');
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp) VALUES
+                ('u','umlauts','Wir prüfen die Verfügbarkeit der größeren Anlage.','00:00'),
+                ('d','digraphs','Die groesseren Maschinen laufen.','00:00'),
+                ('e','english','We trust Dumont with the blunt numbers.','00:00');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for query in [
+            "größeren",
+            "grösseren",
+            "groesseren",
+            "GRÖSSEREN",
+            "grosseren",
+        ] {
+            let hits = archive(&pool, query).await;
+            assert!(
+                hits.passages.iter().any(|hit| hit.transcript_id == "u"),
+                "{query} must find größeren"
+            );
+            assert!(!hits.limited, "{query}");
+        }
+        // Umlauts written as digraphs in the text are found by the umlaut spelling.
+        for query in ["größeren", "GRÖSSEREN", "groesseren"] {
+            let hits = archive(&pool, query).await;
+            assert!(
+                hits.passages.iter().any(|hit| hit.transcript_id == "d"),
+                "{query}"
+            );
+        }
+        let hits = archive(&pool, "verfugbarkeit").await;
+        assert_eq!(hits.passages.len(), 1);
+        let hit = &hits.passages[0];
+        let (start, end) = hit.highlights[0];
+        assert_eq!(&hit.text[start..end], "Verfügbarkeit");
+        let hits = archive(&pool, "\"Verfuegbarkeit der groesseren\"").await;
+        assert_eq!(hits.passages.len(), 1);
+        let hit = &hits.passages[0];
+        let (start, end) = hit.highlights[0];
+        assert_eq!(&hit.text[start..end], "Verfügbarkeit der größeren");
+        // A plain letter never stands for a two-letter spelling in the text.
+        for query in ["true", "due", "blue"] {
+            assert!(archive(&pool, query).await.passages.is_empty(), "{query}");
+        }
+        assert!(archive(&pool, "grossere maschine")
+            .await
+            .passages
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_umlaut_name_in_the_oldest_meeting_is_found_past_the_scan_cap() {
+        let pool = library().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id,title,created_at,updated_at) VALUES
+                ('oldest','Kickoff','2023-01-01','2023-01-01'),
+                ('newer','Weekly','2024-01-01','2024-01-01');
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp) VALUES
+                ('name','oldest','Özgür und Jörg haben zugestimmt.','00:00');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<51000)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp)
+                SELECT 'filler-' || i,'newer','Ordinary words without the name','00:01' FROM n;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for query in ["Özgür", "ÖZGÜR", "ozgur", "jörg", "Joerg", "JÖRG"] {
+            let hits = archive(&pool, query).await;
+            assert_eq!(hits.passages.len(), 1, "{query}");
+            assert_eq!(hits.passages[0].meeting_id, "oldest");
+            assert!(
+                !hits.limited,
+                "{query} must not read the newest rows up to the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn anchors_cover_every_spelling_of_a_term() {
+        let anchor = |query: &str| indexed_anchor(&Term::new(query).unwrap()).map(|a| a.1);
+        assert_eq!(
+            anchor("Jörg").as_deref(),
+            Some(r#"("jörg" OR "jorg" OR "joerg")"#)
+        );
+        assert_eq!(
+            anchor("Joerg").as_deref(),
+            Some(r#"("joerg" OR "jöerg" OR "jörg")"#)
+        );
+        assert_eq!(
+            anchor("söder").as_deref(),
+            Some(r#"("söder" OR "soder" OR "soeder" OR "ßöder" OR "ßoder" OR "ßoeder")"#)
+        );
+        // Two characters cannot form a trigram anchor.
+        assert_eq!(anchor("KI"), None);
+        // A leading s may be the second half of ß.
+        assert_eq!(anchor("sen").as_deref(), Some(r#"("sen" OR "ßen")"#));
+        assert!(anchor("Straße").unwrap().contains("\"straße\""));
+        assert!(anchor("Strasse").unwrap().contains("\"straße\""));
+        // A run of three s has no fixed spelling and splits the term.
+        assert_eq!(anchor("abc sss xyz").as_deref(), Some(r#"(" xyz")"#));
+    }
+
+    /// Every letter the anchor uses must match all of its uppercase and other
+    /// forms in the bundled SQLite trigram index, as the app's folding does.
+    #[tokio::test]
+    async fn anchor_letters_fold_like_the_bundled_sqlite() {
+        let pool = library().await;
+        let mut pairs = Vec::new();
+        for code in 0..=0x10FFFFu32 {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            let lower: Vec<char> = folded_char(ch).collect();
+            if lower.len() != 1 {
+                assert_eq!(ch, 'İ', "only dotted I expands, and the index replaces it");
+                continue;
+            }
+            let letter = lower[0];
+            if anchor_char(letter) || matches!(letter, 'ä' | 'ö' | 'ü' | 'ß') {
+                pairs.push((ch, letter));
+            }
+        }
+        let mut tx = pool.begin().await.unwrap();
+        for (ch, _) in &pairs {
+            sqlx::query(
+                "INSERT INTO meetings(id,title,created_at,updated_at) VALUES (?,?,'2024','2024')",
+            )
+            .bind(format!("fold-{}", *ch as u32))
+            .bind(format!("q{ch}q"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let mut missed = Vec::new();
+        for (ch, letter) in &pairs {
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM knowledge_title_literal(?1) hit JOIN meetings m ON m.rowid=hit.rowid WHERE m.id=?2)",
+            )
+            .bind(format!("\"q{}q\"", letter.to_string().replace('"', "\"\"")))
+            .bind(format!("fold-{}", *ch as u32))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            if !found {
+                missed.push(format!("U+{:04X}->U+{:04X}", *ch as u32, *letter as u32));
+            }
+        }
+        tx.rollback().await.unwrap();
+        assert!(pairs.len() > 500);
+        assert!(missed.is_empty(), "{missed:?}");
     }
 }

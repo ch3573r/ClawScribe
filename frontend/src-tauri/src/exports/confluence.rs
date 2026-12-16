@@ -419,6 +419,7 @@ pub async fn confluence_export_page<R: Runtime>(
     title: String,
     body_storage: String,
 ) -> Result<ConfluenceExportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let _guard = super::commands::export_guard()?;
     let space_key = space_key.trim();
     let title = title.trim();

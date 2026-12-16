@@ -23,6 +23,13 @@ pub(super) static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 
 const NO_CONTENT: &str = "No audio could be recovered yet. Keep the recording folder and retry recovery; a transcript is not required.";
 const AUDIO_REQUIRED: &str = "No audio could be recovered yet. Reconnect the recordings folder if needed, then retry. Your draft and original files were kept.";
+const NO_TRANSCRIPT_TO_SAVE: &str =
+    "There is no transcript to save. Keep the recording folder and retry audio recovery.";
+const AUDIO_KEPT_FOR_RETRY: &str =
+    "The audio was not rebuilt. The original recording files were kept for a later retry.";
+const AUDIO_NOT_FOUND: &str = "No recorded audio was found in the recording folder.";
+/// The encoder-free WAV fallback has a 32-bit length: float mono samples.
+const WAV_FALLBACK_LIMIT_BYTES: u64 = u32::MAX as u64 - 36;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,10 +50,19 @@ pub(crate) struct RecoveredMeeting {
     meeting_id: String,
     transcript_count: usize,
     audio_recovery_status: AudioRecoveryStatus,
+    /// The meeting was saved without audio although audio was recorded
+    /// (rebuilding failed, was skipped on request, or the audio is missing).
+    saved_without_audio: bool,
+    /// The capture files are still in the recording folder, untouched; the
+    /// interrupted-recordings scan offers the audio repair again later.
+    audio_kept_for_retry: bool,
 }
 
 /// Open one recovery operation. The task retains ownership through the
 /// database commit and conditional cleanup if its webview goes away.
+///
+/// `transcript_only` saves the transcript without rebuilding the audio, for
+/// when rebuilding failed: the capture files stay untouched in the folder.
 #[tauri::command]
 pub(crate) async fn recover_interrupted_recording<R: Runtime>(
     app: AppHandle<R>,
@@ -54,7 +70,9 @@ pub(crate) async fn recover_interrupted_recording<R: Runtime>(
     folder: Option<String>,
     meeting_title: String,
     cached: Option<CachedTranscript>,
+    transcript_only: Option<bool>,
 ) -> Result<RecoveredMeeting, String> {
+    let transcript_only = transcript_only == Some(true);
     let pool = state.db_manager.pool().clone();
     tauri::async_runtime::spawn(async move {
         let _install = crate::updates::admit_work()?;
@@ -81,6 +99,9 @@ pub(crate) async fn recover_interrupted_recording<R: Runtime>(
             let path = Path::new(&authorised);
             if active_folder.protects(path) {
                 return Err("A recording is running. Try again when it has stopped.".into());
+            }
+            if crate::audio::background_save::protects(path) {
+                return Err(crate::audio::background_save::STILL_SAVING.into());
             }
             let registered = registered_map(rows.clone(), &roots, REGISTERED_BUDGET);
             let marker = meeting_files::read_marker(path);
@@ -126,6 +147,8 @@ pub(crate) async fn recover_interrupted_recording<R: Runtime>(
                     audio_file_path: repaired.audio_path,
                     ..audio_status("none", "")
                 },
+                saved_without_audio: false,
+                audio_kept_for_retry: false,
             });
         }
         let marker = marker
@@ -133,8 +156,15 @@ pub(crate) async fn recover_interrupted_recording<R: Runtime>(
                 !meeting_files::has_invalid_marker_id(marker) && is_recording_marker(marker)
             })
             .ok_or("The recording folder is no longer available.")?;
-        let (recovered, transcribes) =
-            recover_new(&pool, folder, marker, meeting_title, cached).await?;
+        let (recovered, transcribes) = recover_new(
+            &pool,
+            folder,
+            marker,
+            meeting_title,
+            cached,
+            transcript_only,
+        )
+        .await?;
         if transcribes {
             recording_commands::wake_saved_recording_summary(&app, recovered.meeting_id.clone());
         }
@@ -202,6 +232,8 @@ async fn recover_detached(
         meeting_id,
         transcript_count: transcripts.len(),
         audio_recovery_status: audio,
+        saved_without_audio: false,
+        audio_kept_for_retry: false,
     })
 }
 
@@ -211,6 +243,7 @@ async fn recover_new(
     marker: Value,
     title: String,
     cached: Option<CachedTranscript>,
+    transcript_only: bool,
 ) -> Result<(RecoveredMeeting, bool), String> {
     let recording_id = meeting_files::recording_id(&marker)
         .or_else(|| meeting_files::stamped_meeting_id(&marker))
@@ -236,7 +269,7 @@ async fn recover_new(
     let had_audio = cached.as_ref().is_some_and(|cache| cache.had_audio);
     let folder_path = PathBuf::from(&folder);
     let inspect = folder_path.clone();
-    let (transcripts, transcript_count, disk_has_audio, audio_inputs_safe, mut outcome) =
+    let (transcripts, transcript_count, disk_audio, audio_inputs_safe, mut outcome) =
         tokio::task::spawn_blocking(move || {
             let audio_inputs_safe = verify_pending_audio_inputs(&inspect).is_ok();
             let (segments, count, fallback) = if let Some(cache) = cached {
@@ -258,8 +291,13 @@ async fn recover_new(
                     (rows, count as usize, fallback)
                 }
             };
-            let (final_audio, (spool_chunks, _), (checkpoints, _)) = audio_evidence(&inspect);
-            let disk_has_audio = final_audio || spool_chunks > 0 || checkpoints > 0;
+            let (final_audio, (spool_chunks, spool_bytes), (checkpoints, checkpoint_bytes)) =
+                audio_evidence(&inspect);
+            let disk_audio = DiskAudio {
+                any: final_audio || spool_chunks > 0 || checkpoints > 0,
+                capture: spool_chunks > 0 || checkpoints > 0,
+                capture_bytes: spool_bytes.saturating_add(checkpoint_bytes),
+            };
             let mut outcome = match RecordingOutcome::read(&inspect) {
                 Ok(saved) => saved.unwrap_or_default(),
                 Err(_) => RecordingOutcome {
@@ -268,12 +306,24 @@ async fn recover_new(
                 },
             };
             outcome.transcription_incomplete |= fallback;
-            Ok::<_, String>((segments, count, disk_has_audio, audio_inputs_safe, outcome))
+            Ok::<_, String>((segments, count, disk_audio, audio_inputs_safe, outcome))
         })
         .await
         .map_err(|_| "Could not read the interrupted recording")??;
+    let disk_has_audio = disk_audio.any;
 
-    let audio = if !audio_inputs_safe {
+    let audio = if transcript_only {
+        if transcript_count == 0 {
+            return Err(NO_TRANSCRIPT_TO_SAVE.into());
+        }
+        // Not rebuilt again: it just failed, and it can take minutes. The
+        // capture files are left as they are.
+        match (disk_has_audio, had_audio) {
+            (true, _) => audio_status("failed", AUDIO_KEPT_FOR_RETRY),
+            (false, true) => audio_status("failed", AUDIO_NOT_FOUND),
+            (false, false) => audio_status("none", "No audio on disk"),
+        }
+    } else if !audio_inputs_safe {
         audio_status(
             "failed",
             "Could not verify the audio files. Keep the recording folder and retry.",
@@ -285,13 +335,24 @@ async fn recover_new(
     } else {
         audio_status("none", "No audio on disk")
     };
-    let needs_audio = from_cache && (had_audio || disk_has_audio || audio.status == "failed");
-    let recovered_outcome = recovery_outcome(
+    let needs_audio =
+        from_cache && !transcript_only && (had_audio || disk_has_audio || audio.status == "failed");
+    let recovered_outcome = match recovery_outcome(
         &audio,
         transcript_count,
         needs_audio,
         !from_cache && handoff_complete,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) if error == AUDIO_REQUIRED && audio.status == "failed" => {
+            let free = crate::audio::disk_space::free_space_bounded(Path::new(&folder)).await;
+            let cause = audio_failure_cause(disk_audio.capture_bytes, free, &audio.message);
+            return Err(audio_required_message(&cause, transcript_count > 0));
+        }
+        Err(error) => return Err(error),
+    };
+    let saved_without_audio = !has_recovered_audio(&audio) && (had_audio || disk_has_audio);
+    let audio_kept_for_retry = saved_without_audio && disk_audio.capture;
     outcome.audio_save_failed |= recovered_outcome.audio_save_failed;
     outcome.transcription_incomplete |= recovered_outcome.transcription_incomplete;
     outcome.capture_incomplete |= recovered_outcome.capture_incomplete;
@@ -335,9 +396,55 @@ async fn recover_new(
             meeting_id,
             transcript_count,
             audio_recovery_status: audio,
+            saved_without_audio,
+            audio_kept_for_retry,
         },
         live,
     ))
+}
+
+/// What is on disk of a recording's audio.
+struct DiskAudio {
+    /// Capture files or a final audio file.
+    any: bool,
+    /// Capture files (spool chunks or legacy checkpoints).
+    capture: bool,
+    capture_bytes: u64,
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+}
+
+/// The likely cause of a failed audio rebuild, in a sentence for the screen.
+/// `capture_bytes` is the size of the capture files, which is also about the
+/// size of the encoder-free WAV fallback. Observations only: the encoder's own
+/// error is not available here.
+fn audio_failure_cause(capture_bytes: u64, free: Option<u64>, fallback: &str) -> String {
+    if capture_bytes > WAV_FALLBACK_LIMIT_BYTES {
+        return "The audio could not be rebuilt: the compact format could not be written, and this recording is longer than the backup format can hold (about 6 hours).".into();
+    }
+    if let Some(free) = free.filter(|free| *free < capture_bytes) {
+        return format!(
+            "The audio could not be rebuilt and free disk space is low: rebuilding may need up to {}, and {} is free.",
+            gigabytes(capture_bytes),
+            gigabytes(free)
+        );
+    }
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        "No audio could be recovered yet.".into()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn audio_required_message(cause: &str, has_transcript: bool) -> String {
+    if has_transcript {
+        format!("{cause} Your draft and original files were kept. Retry, or save the transcript without audio.")
+    } else {
+        format!("{cause} Your draft and original files were kept. Retry when the problem is fixed.")
+    }
 }
 
 async fn finish_committed_recovery(
@@ -557,14 +664,145 @@ mod tests {
         folder: &Path,
         cached: Option<CachedTranscript>,
     ) -> Result<RecoveredMeeting, String> {
+        run_recovery_with(app, folder, cached, None).await
+    }
+
+    async fn run_recovery_with(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        folder: &Path,
+        cached: Option<CachedTranscript>,
+        transcript_only: Option<bool>,
+    ) -> Result<RecoveredMeeting, String> {
         recover_interrupted_recording(
             app.handle().clone(),
             app.state(),
             Some(folder.to_string_lossy().into_owned()),
             "Recovered".into(),
             cached,
+            transcript_only,
         )
         .await
+    }
+
+    #[test]
+    fn the_failure_cause_names_low_disk_space_and_the_backup_format_limit() {
+        let fallback = "Audio recovery could not finish.";
+        let low = audio_failure_cause(3_000_000_000, Some(1_000_000_000), fallback);
+        assert!(low.contains("free disk space is low"), "{low}");
+        assert!(low.contains("3.0 GB") && low.contains("1.0 GB"), "{low}");
+        let long = audio_failure_cause(WAV_FALLBACK_LIMIT_BYTES + 1, Some(u64::MAX), fallback);
+        assert!(long.contains("about 6 hours"), "{long}");
+        assert_eq!(
+            audio_failure_cause(1_000, Some(1_000_000), fallback),
+            fallback
+        );
+        assert_eq!(audio_failure_cause(1_000, None, fallback), fallback);
+        assert_eq!(
+            audio_failure_cause(1_000, None, " "),
+            "No audio could be recovered yet."
+        );
+        assert!(
+            audio_required_message("Cause.", true).ends_with("save the transcript without audio.")
+        );
+        assert!(!audio_required_message("Cause.", false).contains("without audio"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_audio_rebuild_allows_a_transcript_only_save_and_keeps_the_capture() {
+        let _serial = inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app(root.path()).await;
+        let pool = app
+            .state::<crate::state::AppState>()
+            .db_manager
+            .pool()
+            .clone();
+        let (id, folder) = draft_folder(root.path(), "live");
+        // Capture that cannot be turned into audio: the rebuild fails.
+        let spool = folder.join(".audio-spool");
+        std::fs::create_dir(&spool).unwrap();
+        let chunk = spool.join("00000000000000000000.chunk");
+        std::fs::write(&chunk, b"torn capture").unwrap();
+        let draft = || CachedTranscript {
+            id: id.clone(),
+            had_audio: true,
+            ..cache(1)
+        };
+
+        let error = run_recovery(&app, &folder, Some(draft()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.ends_with("save the transcript without audio."),
+            "{error}"
+        );
+        assert!(!error.contains("Reconnect"), "{error}");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(std::fs::read(&chunk).unwrap(), b"torn capture");
+
+        let saved = run_recovery_with(&app, &folder, Some(draft()), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(saved.meeting_id, id);
+        assert_eq!(saved.transcript_count, 1);
+        assert!(saved.saved_without_audio);
+        assert!(saved.audio_kept_for_retry);
+        assert_eq!(saved.audio_recovery_status.status, "failed");
+        assert_eq!(saved.audio_recovery_status.message, AUDIO_KEPT_FOR_RETRY);
+        assert!(saved.audio_recovery_status.audio_file_path.is_none());
+        let audio_save_failed: bool = sqlx::query_scalar(
+            "SELECT audio_save_failed FROM recording_outcomes WHERE meeting_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(audio_save_failed);
+        // The capture is untouched and no audio file was made.
+        assert_eq!(std::fs::read(&chunk).unwrap(), b"torn capture");
+        assert!(!folder.join("audio-recovered.mp4").exists());
+        assert!(!folder.join("audio-recovered.wav").exists());
+        // The saved meeting is offered again for the audio repair.
+        let registered = [(folder_key(&folder), id.clone())].into_iter().collect();
+        let scan = super::super::scan(&super::super::ScanInput {
+            roots: &[root.path().to_path_buf()],
+            kept: &[],
+            registered: &registered,
+            registered_ids: &[id.clone()].into_iter().collect(),
+            deleted: &Default::default(),
+            active: super::super::ActiveFolder::None,
+            limits: Default::default(),
+        });
+        assert_eq!(scan.recordings.len(), 1);
+        assert_eq!(scan.recordings[0].reasons, vec!["unfinished_audio"]);
+        assert_eq!(
+            scan.recordings[0].registered_meeting_id.as_deref(),
+            Some(id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transcript_only_save_needs_a_transcript() {
+        let _serial = inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app(root.path()).await;
+        let (id, folder) = draft_folder(root.path(), "live");
+        let draft = CachedTranscript {
+            id,
+            had_audio: true,
+            transcripts: Vec::new(),
+            ..cache(1)
+        };
+        let error = run_recovery_with(&app, &folder, Some(draft), Some(true))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, NO_TRANSCRIPT_TO_SAVE);
     }
 
     #[tokio::test]
@@ -819,6 +1057,7 @@ mod tests {
             marker.clone(),
             "Recovered".into(),
             None,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -831,7 +1070,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let (saved, live) = recover_new(&pool, folder, marker, "Recovered".into(), None)
+        let (saved, live) = recover_new(&pool, folder, marker, "Recovered".into(), None, false)
             .await
             .unwrap();
         assert!(live);

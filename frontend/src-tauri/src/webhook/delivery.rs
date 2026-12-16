@@ -63,6 +63,8 @@ pub(super) enum Failure {
     Redirect,
     HttpStatus,
     SettingsChanged,
+    /// The meeting is kept on this PC; nothing was sent.
+    KeptOnThisPc,
 }
 
 impl Failure {
@@ -77,6 +79,7 @@ impl Failure {
             Self::Redirect => "redirect",
             Self::HttpStatus => "http_status",
             Self::SettingsChanged => "settings_changed",
+            Self::KeptOnThisPc => "kept_on_this_pc",
         }
     }
 }

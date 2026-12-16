@@ -6,13 +6,14 @@ use ringbuf::{
     traits::{Consumer, Observer, Producer, Split},
     HeapCons, HeapProd, HeapRb,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::capture::{get_current_backend, AudioCaptureBackend};
 use super::devices::{get_device_and_config, AudioDevice};
+use super::outcome::CaptureLossPlace;
 use super::pipeline::{AudioCapture, CAPTURE_SAMPLE_RATE};
 use super::recording_state::{CaptureProgress, DeviceType, RecordingState, CAPTURE_HANDOFF_MS};
 
@@ -50,10 +51,54 @@ struct CapturePacket {
     missing_frames: usize,
 }
 
+/// A resampled source holds a partial input block between packets. Loopback
+/// sends no packets while nothing plays, so the worker flushes that block
+/// after this much idle time. It is longer than the 150 ms delivery gap that
+/// already restarts the resampler and well inside the mixer's 400 ms grace.
+const IDLE_RESAMPLER_FLUSH: Duration = Duration::from_millis(200);
+
+/// Lost samples counted by the real-time callback and reported by the worker.
+/// Only atomics: the callback never allocates or locks.
+struct LossCounter {
+    samples: AtomicUsize,
+    // First lost position since the last report, in 48 kHz frames.
+    first_at: AtomicU64,
+}
+
+impl Default for LossCounter {
+    fn default() -> Self {
+        Self {
+            samples: AtomicUsize::new(0),
+            first_at: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl LossCounter {
+    fn add(&self, samples: usize, seconds: f64) {
+        if samples > 0 {
+            let at = (seconds.max(0.0) * f64::from(CAPTURE_SAMPLE_RATE)).round() as u64;
+            self.first_at.fetch_min(at, Ordering::Relaxed);
+            self.samples.fetch_add(samples, Ordering::Relaxed);
+        }
+    }
+
+    /// Device samples and the first position. A report that races a new
+    /// loss can lose its position; the caller supplies a fallback.
+    fn take(&self) -> Option<(usize, Option<u64>)> {
+        let at = self.first_at.swap(u64::MAX, Ordering::Relaxed);
+        let samples = self.samples.swap(0, Ordering::Relaxed);
+        (samples > 0).then_some((samples, (at != u64::MAX).then_some(at)))
+    }
+}
+
 #[derive(Default)]
 struct CaptureHandoffStatus {
     copying: AtomicBool,
-    dropped_samples: AtomicUsize,
+    // The handoff ring was full.
+    dropped: LossCounter,
+    // The microphone stopped delivering packets.
+    gaps: LossCounter,
     progress: Arc<CaptureProgress>,
 }
 
@@ -130,9 +175,7 @@ impl<T: Copy> CaptureInput<T> {
                 // Loopback can legitimately stop delivering packets in
                 // silence. An unexplained gap in mic delivery is sample loss.
                 if self.report_source_gaps {
-                    self.status
-                        .dropped_samples
-                        .fetch_add(missing * channels, Ordering::Relaxed);
+                    self.status.gaps.add(missing * channels, last_end);
                 }
             }
         }
@@ -166,9 +209,10 @@ impl<T: Copy> CaptureInput<T> {
         }
         let dropped = frames - accepted;
         self.missing_frames += dropped;
-        self.status
-            .dropped_samples
-            .fetch_add(dropped * channels, Ordering::Relaxed);
+        self.status.dropped.add(
+            dropped * channels,
+            timestamp + accepted as f64 / f64::from(rate),
+        );
         dropped == 0
     }
 }
@@ -223,17 +267,30 @@ impl<T: cpal::SizedSample + Copy + Default + Send + 'static> CaptureOutput<T> {
     ) {
         let mut raw = Vec::new();
         let mut converted = Vec::new();
+        let source = capture.device_type();
+        let progress = self.status.progress.clone();
+        let mut last_packet = std::time::Instant::now();
+        let mut last_position = 0;
         loop {
             let stopped = !state.is_recording() || !self.ready.write_is_held();
             // A Stop can race a callback already copying its final packet.
             let can_exit = stopped && !self.status.copying.load(Ordering::SeqCst);
-            let dropped = self.status.dropped_samples.swap(0, Ordering::Relaxed);
-            if dropped > 0 {
-                state.record_sample_loss(
-                    (dropped * 48_000).div_ceil(usize::from(channels) * sample_rate as usize),
-                );
+            for (counter, place) in [
+                (&self.status.dropped, CaptureLossPlace::CaptureBuffer),
+                (&self.status.gaps, CaptureLossPlace::MicrophoneGap),
+            ] {
+                if let Some((dropped, at)) = counter.take() {
+                    state.record_capture_loss(
+                        place,
+                        &source,
+                        at.unwrap_or(last_position),
+                        (dropped * 48_000).div_ceil(usize::from(channels) * sample_rate as usize)
+                            as u64,
+                    );
+                }
             }
             if let Some(packet) = self.ready.try_pop() {
+                last_position = (packet.timestamp * f64::from(CAPTURE_SAMPLE_RATE)).round() as u64;
                 raw.resize(packet.samples, T::default());
                 let count = self.samples.pop_slice(&mut raw);
                 debug_assert_eq!(count, packet.samples);
@@ -246,14 +303,26 @@ impl<T: cpal::SizedSample + Copy + Default + Send + 'static> CaptureOutput<T> {
                     packet.missing_frames,
                     |chunk| state.send_captured_chunk(&sender, chunk),
                 );
-                self.status
-                    .progress
-                    .pending_packets
-                    .fetch_sub(1, Ordering::AcqRel);
+                // Publish the held block before releasing the packet, so the
+                // mixer never sees this source as idle while it holds audio.
+                progress
+                    .holding
+                    .store(capture.holds_unflushed_audio(), Ordering::Release);
+                progress.pending_packets.fetch_sub(1, Ordering::AcqRel);
+                last_packet = std::time::Instant::now();
             } else if can_exit {
                 capture.finish_capture(|chunk| state.send_captured_chunk(&sender, chunk));
+                progress.holding.store(false, Ordering::Release);
                 return;
             } else {
+                if progress.holding.load(Ordering::Acquire)
+                    && last_packet.elapsed() >= IDLE_RESAMPLER_FLUSH
+                {
+                    // Deliver the held block while the mixer still waits for
+                    // it; the next packet starts a new resampler run.
+                    capture.flush_idle(|chunk| state.send_captured_chunk(&sender, chunk));
+                    progress.holding.store(false, Ordering::Release);
+                }
                 // The real-time thread only writes to the ring; it never wakes
                 // the worker through a lock or performs an OS wait.
                 std::thread::park_timeout(Duration::from_millis(2));
@@ -285,7 +354,9 @@ impl AudioStream {
     ) -> Result<Self> {
         info!(
             "🎵 Stream: Creating audio stream for device: {} with backend: {:?}, device_type: {:?}",
-            device.name, backend_type, device_type
+            crate::audio::device_log::label("audio", &device.name),
+            backend_type,
+            device_type
         );
 
         // For system audio devices, use the selected backend
@@ -332,7 +403,8 @@ impl AudioStream {
 
         info!(
             "🎵 Stream: Using CPAL backend ({}) for device: {}",
-            backend_name, device.name
+            backend_name,
+            crate::audio::device_log::label("audio", &device.name)
         );
         Self::create_cpal_stream(device, state, device_type, recording_sender).await
     }
@@ -344,7 +416,10 @@ impl AudioStream {
         device_type: DeviceType,
         _recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
-        info!("Creating CPAL stream for device: {}", device.name);
+        info!(
+            "Creating CPAL stream for device: {}",
+            crate::audio::device_log::label("audio", &device.name)
+        );
 
         // Get the underlying cpal device and config
         let (cpal_device, config) = get_device_and_config(&device).await?;
@@ -370,7 +445,10 @@ impl AudioStream {
 
         // Start the stream
         stream.play()?;
-        info!("CPAL stream started for device: {}", device.name);
+        info!(
+            "CPAL stream started for device: {}",
+            crate::audio::device_log::label("audio", &device.name)
+        );
 
         Ok(Self {
             device,
@@ -388,7 +466,7 @@ impl AudioStream {
     ) -> Result<Self> {
         info!(
             "🔊 Stream: Creating Core Audio stream for device: {}",
-            device.name
+            crate::audio::device_log::label("audio", &device.name)
         );
 
         // Create Core Audio capture
@@ -437,7 +515,7 @@ impl AudioStream {
 
                 info!(
                     "✅ Stream: Core Audio processing task started for {}",
-                    device_name
+                    crate::audio::device_log::label("audio", &device_name)
                 );
 
                 let mut _sample_count = 0u64;
@@ -465,14 +543,14 @@ impl AudioStream {
 
                 info!(
                     "⚠️ Stream: Core Audio processing task ended for {}",
-                    device_name
+                    crate::audio::device_log::label("audio", &device_name)
                 );
             }
         });
 
         info!(
             "✅ Stream: Core Audio stream fully initialized for device: {}",
-            device.name
+            crate::audio::device_log::label("audio", &device.name)
         );
 
         Ok(Self {
@@ -577,7 +655,10 @@ impl AudioStream {
 
     /// Stop the stream
     pub fn stop(self) -> Result<()> {
-        info!("Stopping audio stream for device: {}", self.device.name);
+        info!(
+            "Stopping audio stream for device: {}",
+            crate::audio::device_log::label("audio", &self.device.name)
+        );
 
         match self.backend {
             StreamBackend::Cpal(stream) => {
@@ -872,6 +953,157 @@ mod tests {
         assert_eq!(output.ready.try_pop().unwrap().missing_frames, 0);
         assert_eq!(output.ready.try_pop().unwrap().missing_frames, 190);
         assert_eq!(output.ready.try_pop().unwrap().missing_frames, 0);
-        assert_eq!(output.status.dropped_samples.load(Ordering::Relaxed), 190);
+        assert_eq!(output.status.gaps.take(), Some((190, Some(480))));
+        assert_eq!(output.status.dropped.take(), None);
+    }
+
+    /// WASAPI loopback stops delivering packets while nothing plays. Drive a
+    /// continuous microphone and a resampled 8-channel 44.1 kHz output through
+    /// the real handoff, DSP worker, resampler and mixer: play, pause 1.2 s,
+    /// play again. A normal pause must lose nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_pause_and_resume_loses_no_audio() {
+        use super::super::device_detection::InputDeviceKind;
+        use super::super::devices::DeviceType as CaptureDeviceType;
+        use super::super::pipeline::AudioPipeline;
+        use super::super::transcription::queue::transcription_queue;
+
+        const MIC_RATE: u32 = 48_000;
+        const SYSTEM_RATE: u32 = 44_100;
+        const SYSTEM_CHANNELS: usize = 8;
+        let state = RecordingState::new();
+        let (sender, receiver) = mpsc::channel(128);
+        let (speech_writer, _speech, _) = transcription_queue().unwrap();
+        let pipeline = AudioPipeline::new(
+            receiver,
+            speech_writer,
+            state.clone(),
+            0,
+            CAPTURE_SAMPLE_RATE,
+            "Fixture mic".into(),
+            InputDeviceKind::Unknown,
+            "Fixture output".into(),
+            InputDeviceKind::Unknown,
+            Ok(None),
+        )
+        .unwrap();
+        state.set_audio_sender(sender.clone());
+        state.start_recording().unwrap();
+        let pipeline_task = tokio::spawn(pipeline.run());
+
+        let mut workers = Vec::new();
+        let mut inputs = Vec::new();
+        for (source, rate, channels) in [
+            (DeviceType::Microphone, MIC_RATE, 1),
+            (DeviceType::System, SYSTEM_RATE, SYSTEM_CHANNELS),
+        ] {
+            let kind = if source == DeviceType::Microphone {
+                CaptureDeviceType::Input
+            } else {
+                CaptureDeviceType::Output
+            };
+            let capture = AudioCapture::new(
+                Arc::new(AudioDevice::new("Fixture".into(), kind)),
+                state.clone(),
+                rate,
+                channels as u16,
+                source.clone(),
+            );
+            let (mut input, output) = capture_handoff::<f32>(handoff_frames(rate), channels);
+            input.report_source_gaps = source == DeviceType::Microphone;
+            state.register_capture_progress(source, &input.status.progress);
+            let (state, sender) = (state.clone(), sender.clone());
+            workers.push(std::thread::spawn(move || {
+                output.run(state, capture, sender, rate, channels as u16, |sample| {
+                    sample
+                })
+            }));
+            inputs.push(input);
+        }
+        let [mic, system] = &mut inputs[..] else {
+            unreachable!()
+        };
+
+        // 10 ms packets. Speech-like tone on the output, quiet room on the mic.
+        let tone = |frame: usize, rate: u32| {
+            0.2 * (std::f32::consts::TAU * 440.0 * frame as f32 / rate as f32).sin()
+        };
+        let mut mic_frame = 0usize;
+        let mut system_frame = 0usize;
+        let mic_packet = 480;
+        let system_packet = 441;
+        let mut feed = |until_s: f64, system_plays: bool| {
+            let mic_until = (until_s * f64::from(MIC_RATE)) as usize;
+            let system_until = (until_s * f64::from(SYSTEM_RATE)) as usize;
+            while mic_frame < mic_until {
+                let samples: Vec<f32> = (mic_frame..mic_frame + mic_packet)
+                    .map(|frame| 0.001 * tone(frame, MIC_RATE))
+                    .collect();
+                assert!(mic.copy_samples(
+                    &samples,
+                    0,
+                    mic_frame as f64 / f64::from(MIC_RATE),
+                    MIC_RATE,
+                    1
+                ));
+                mic_frame += mic_packet;
+                // Keep up with real-time draining; a full queue is a different loss.
+                while mic.status.progress.pending_packets.load(Ordering::Acquire) > 8
+                    || system
+                        .status
+                        .progress
+                        .pending_packets
+                        .load(Ordering::Acquire)
+                        > 8
+                    || sender.capacity() < 32
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !system_plays {
+                    system_frame =
+                        (mic_frame as f64 * f64::from(SYSTEM_RATE) / f64::from(MIC_RATE)) as usize;
+                    continue;
+                }
+                while system_frame < system_until
+                    && system_frame as f64 / f64::from(SYSTEM_RATE)
+                        <= mic_frame as f64 / f64::from(MIC_RATE)
+                {
+                    let samples: Vec<f32> = (system_frame..system_frame + system_packet)
+                        .flat_map(|frame| [tone(frame, SYSTEM_RATE); SYSTEM_CHANNELS])
+                        .collect();
+                    assert!(system.copy_samples(
+                        &samples,
+                        0,
+                        system_frame as f64 / f64::from(SYSTEM_RATE),
+                        SYSTEM_RATE,
+                        SYSTEM_CHANNELS
+                    ));
+                    system_frame += system_packet;
+                }
+            }
+        };
+        feed(0.5, true);
+        feed(1.7, false);
+        // Let the mixer move past the paused output, as it does in real time.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        feed(2.2, true);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        state.stop_recording();
+        drop(inputs);
+        for worker in workers {
+            tokio::task::spawn_blocking(move || worker.join().unwrap())
+                .await
+                .unwrap();
+        }
+        drop(sender);
+        pipeline_task.await.unwrap().unwrap();
+        let details = state.health.lock().unwrap().details.clone();
+        assert_eq!(
+            details.dropped_samples, 0,
+            "loss events: {:?}",
+            details.loss_events
+        );
+        assert!(!state.capture_incomplete());
     }
 }

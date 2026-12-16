@@ -12,6 +12,8 @@ pub(crate) struct Header {
     pub(crate) attendees: Vec<String>,
     pub(crate) tags: Vec<String>,
     pub(crate) bookmarks: Vec<(f64, String)>,
+    /// The language of the labels, from the saved notes.
+    pub(crate) language: super::labels::LabelLanguage,
 }
 
 #[derive(Default)]
@@ -69,6 +71,9 @@ impl Header {
         tx.commit()
             .await
             .map_err(|_| "Could not read meeting details.")?;
+        let language = super::labels::saved_notes_language(pool, meeting_id)
+            .await
+            .unwrap_or_default();
         let attendees = calendar_link
             .as_deref()
             .and_then(|raw| calendar::decode(raw).ok().flatten())
@@ -88,18 +93,32 @@ impl Header {
             attendees,
             tags,
             bookmarks,
+            language,
         })
     }
 
-    fn fields(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+    /// The header fields with their English key, which identifies the
+    /// artifact, and their label in the notes' language.
+    fn labelled_fields(&self) -> impl Iterator<Item = (&'static str, &'static str, String)> + '_ {
+        let labels = self.language;
         [
-            ("Date", self.date.clone()),
-            ("Duration", self.duration.clone().unwrap_or_default()),
-            ("Attendees", self.attendees.join(", ")),
-            ("Project tags", self.tags.join(", ")),
+            ("Date", labels.date(), self.date.clone()),
+            (
+                "Duration",
+                labels.duration(),
+                self.duration.clone().unwrap_or_default(),
+            ),
+            ("Attendees", labels.attendees(), self.attendees.join(", ")),
+            ("Project tags", labels.project_tags(), self.tags.join(", ")),
         ]
         .into_iter()
-        .filter(|(_, value)| !value.trim().is_empty())
+        .filter(|(_, _, value)| !value.trim().is_empty())
+    }
+
+    /// Shown fields as (label, value).
+    fn fields(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        self.labelled_fields()
+            .map(|(_, label, value)| (label, value))
     }
 
     fn bookmark_rows(&self, timestamps: bool) -> impl Iterator<Item = (Option<String>, &str)> {
@@ -110,7 +129,12 @@ impl Header {
     }
 
     fn revision(&self) -> Option<String> {
-        let fields: Vec<_> = self.fields().collect();
+        // Keyed by the English names, so a label language alone never makes a
+        // header look changed to the export history.
+        let fields: Vec<_> = self
+            .labelled_fields()
+            .map(|(key, _, value)| (key, value))
+            .collect();
         (!fields.is_empty()).then(|| {
             let parts: Vec<_> = fields
                 .iter()
@@ -157,7 +181,7 @@ impl Header {
             if !output.is_empty() {
                 output.push('\n');
             }
-            let _ = writeln!(output, "## {BOOKMARK_HEADING}\n");
+            let _ = writeln!(output, "## {}\n", self.language.bookmarks());
             for (time, label) in self.bookmark_rows(timestamps) {
                 let time = time
                     .map(|time| format!("**[{time}]** "))
@@ -183,7 +207,7 @@ impl Header {
             output = format!("<ul>{output}</ul>");
         }
         if !self.bookmarks.is_empty() {
-            let _ = write!(output, "<h2>{BOOKMARK_HEADING}</h2><ul>");
+            let _ = write!(output, "<h2>{}</h2><ul>", self.language.bookmarks());
             for (time, label) in self.bookmark_rows(timestamps) {
                 let time = time
                     .map(|time| format!("<strong>[{time}]</strong> "))
@@ -195,8 +219,6 @@ impl Header {
         output
     }
 }
-
-const BOOKMARK_HEADING: &str = "Notes and bookmarks";
 
 pub(crate) fn markdown_title(title: &str) -> String {
     let title = if title.trim().is_empty() {
@@ -338,5 +360,31 @@ mod tests {
         assert!(!html.contains("Unknown guest"));
         let without = Header::load(&pool, "review-test", false).await.unwrap();
         assert!(!without.markdown(true).contains("Decision"));
+
+        // German notes get German labels; the values and the artifact
+        // identity stay the same.
+        let english_revision = header.revision();
+        let german = Header {
+            language: crate::exports::labels::LabelLanguage::German,
+            ..Header::load(&pool, "review-test", true).await.unwrap()
+        };
+        assert_eq!(
+            german.markdown(true),
+            "- Datum: 2026-11-22\n- Dauer: 00:02:05\n- Teilnehmende: Alex & Dana\n- Projekt-Tags: Review \\*draft\\*\n\n## Notizen und Lesezeichen\n\n- **[00:00:12]** \\<Decision>\n",
+        );
+        assert!(german
+            .xhtml(false)
+            .contains("<li>Teilnehmende: Alex &amp; Dana</li>"));
+        assert_eq!(german.revision(), english_revision);
+        sqlx::query("INSERT OR REPLACE INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES ('review-test', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(serde_json::json!({"markdown": "## Zusammenfassung\n\nDas Team hat den Zeitplan für die Einführung besprochen und die nächsten Schritte festgelegt."}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let loaded = Header::load(&pool, "review-test", false).await.unwrap();
+        assert_eq!(
+            loaded.language,
+            crate::exports::labels::LabelLanguage::German
+        );
     }
 }

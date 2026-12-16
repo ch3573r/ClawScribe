@@ -322,8 +322,9 @@ function bookmarksUi(props = {}, stored = {}) {
     } },
     '@tauri-apps/api/event': { listen: async () => () => {} },
     sonner: { toast: { error: message => toasts.push(message), success() {} } },
-    'lucide-react': names('BookmarkPlus'),
+    'lucide-react': names('BookmarkPlus Ellipsis'),
     '@/components/ui/button': { Button: 'button' }, '@/components/ui/input': { Input: 'input' }, '@/components/ui/switch': { Switch: 'switch' },
+    '@/components/ui/dropdown-menu': names('DropdownMenu DropdownMenuContent DropdownMenuItem DropdownMenuTrigger'),
     '@/components/ui/dialog': names('Dialog DialogContent DialogHeader DialogTitle DialogDescription'),
     '@/components/ui/accordion': names('Accordion AccordionContent AccordionItem AccordionTrigger'),
   });
@@ -365,16 +366,16 @@ test('bookmarks are reported to the page for the timeline', async () => {
   } finally { ui.hooks.unmount(); }
 });
 
-test('saved bookmarks unfold on load and a timestamp is validated and clamped before saving', async () => {
+test('saved bookmarks stay folded on load and a timestamp is validated and clamped before saving', async () => {
   const ui = bookmarksUi({ addOpen: true, initialTime: 32.75, duration: 160 });
   try {
     ui.render(); await flush(); ui.render();
     const accordion = () => ui.render().find(node => node.type === 'Accordion');
     const time = () => ui.render().find(node => node.type === 'input' && node.props.placeholder === 'MM:SS');
     const submit = () => ui.render().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-    assert.equal(accordion().props.value, 'bookmarks');
-    accordion().props.onValueChange('');
     assert.equal(accordion().props.value, '');
+    accordion().props.onValueChange('bookmarks');
+    assert.equal(accordion().props.value, 'bookmarks');
     assert.equal(time().props.value, '32.75');
     time().props.onChange({ target: { value: '02:99' } });
     assert.equal(time().props['aria-invalid'], true);

@@ -105,7 +105,10 @@ pub fn find_builtin_output_device() -> Result<Option<AudioDevice>> {
                         continue; // Skip virtual devices
                     }
 
-                    info!("🔊 Found built-in speaker: '{}'", name);
+                    info!(
+                        "🔊 Found built-in speaker: {}",
+                        crate::audio::device_log::label("output", &name)
+                    );
                     return Ok(Some(AudioDevice::new(name, DeviceType::Output)));
                 }
             }

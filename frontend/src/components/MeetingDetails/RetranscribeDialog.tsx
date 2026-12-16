@@ -397,7 +397,6 @@ export function RetranscribeDialog({
               </Button>
               <Button
                 onClick={handleStartRetranscription}
-                className="bg-primary hover:bg-primary"
                 disabled={!canStart}
               >
                 <RefreshCw className="h-4 w-4 mr-2" />

@@ -359,6 +359,9 @@ pub(crate) async fn draft_task_from_passage<R: Runtime>(
     if model.trim().is_empty() || model_name.trim().is_empty() {
         return Err("Choose a summary model in Settings before drafting tasks.".into());
     }
+    // Keep on this PC: only a destination on this PC may draft from this meeting.
+    let kept = crate::library::local_only::is_kept(state.db_manager.pool(), &meeting_id).await?;
+    let allow_remote = allow_remote && !kept;
     let draft = drafts.begin(request_id)?;
     draft_cancellable(
         state.db_manager.pool(),
@@ -382,6 +385,13 @@ pub(crate) async fn draft_task_from_passage<R: Runtime>(
         },
     )
     .await
+    .map_err(|error| {
+        if kept && error == LOCAL_ONLY_DRAFT_BLOCKED {
+            crate::library::local_only::KEPT_ON_THIS_PC.to_owned()
+        } else {
+            error
+        }
+    })
 }
 
 #[tauri::command]
@@ -410,6 +420,7 @@ async fn add_task(
         title: draft.title,
         owner: draft.owner,
         due_date: nonempty_trimmed(draft.due_date),
+        due_text: None,
         details: nonempty_trimmed(draft.details),
         done: false,
         source_key: Some(source.key.clone()),

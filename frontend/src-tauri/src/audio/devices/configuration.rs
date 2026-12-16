@@ -172,6 +172,10 @@ pub async fn get_device_and_config(
             }
         }
 
-        Err(anyhow!("Device not found: {}", audio_device.name))
+        // The error reaches logs: name the device by kind and hash only.
+        Err(anyhow!(
+            "Device not found: {}",
+            crate::audio::device_log::label("audio", &audio_device.name)
+        ))
     }
 }

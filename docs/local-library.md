@@ -58,10 +58,20 @@ Meeting memory conversation leaves the question and sending under your control.
 In **Meetings → Open actions**, filter unfinished reviewed actions by owner
 text, inclusive due dates, or a reviewed recurring series. Due-date filters
 hide actions without a date. **Review action** opens its saved meeting and
-focuses its **Done** control. Choose **Save actions** to commit an edit or
+focuses its **Done** control; for a suggestion it opens the meeting's
+**Actions** dialog. Choose **Save actions** to commit an edit or
 completion. Open the meeting's **Export** menu to review selected tasks for
 Planner or Microsoft To Do. The action source is available when the reviewed
 action was saved with a citation.
+
+Action items in finished notes that you have not saved or dismissed appear
+in Open actions marked as suggested, with their owner and due date from the
+notes. **Accept** saves one as a reviewed action, the same as saving it in the
+meeting's **Actions** dialog; **Dismiss** hides it for that meeting, also in
+the dialog. A dismissed item comes back only when regenerated notes word its
+task differently. Only accepted actions can be exported. An action exported
+to Planner or Microsoft To Do shows where it went and is changed or completed
+there; the **Exported** filter hides such actions.
 
 During live assistance, choose **Save answer to meeting notes** on a completed
 reply. **Saved live answers** in the saved meeting shows the provider, the
@@ -142,7 +152,13 @@ Put an exact phrase in double quotes, for example `"offene Punkte" Budget`.
 An opening quote without a closing quote is ignored, so the words match as
 separate terms.
 Search ignores letter case, including German umlauts and capital sharp S, and
-treats punctuation such as `%` and `_` literally. Projects, inclusive dates and **Needs attention**
+treats punctuation such as `%` and `_` literally. German spellings match each
+other: ß and ss are the same, and an umlaut matches its base letter, so
+`grösseren`, `GRÖSSEREN` and `grosseren` find "größeren" and `verfugbarkeit`
+finds "Verfügbarkeit". A search written with ae, oe or ue finds the umlaut
+(`groesseren` finds "größeren"), and a search with an umlaut finds text written
+with ae, oe or ue. A plain letter in the search never stands for ae, oe or ue in
+the text, so English words such as "due" keep their exact meaning. Projects, inclusive dates and **Needs attention**
 apply to every source. Archive and Meeting memory date filters use the day shown
 in your local time zone. Older entries that store only a calendar date keep that
 day. Archive results are grouped by meeting. The sidebar shows one preview per
@@ -162,8 +178,10 @@ notes and bookmarks. ClawScribe checks the editor's visible text before
 applying the result limit. It searches saved entries up to 512 KiB each.
 If another search limit leaves some sources unchecked, Archive displays a notice.
 Date and project filters search a smaller set. Literal search uses a local substring index to find candidates,
-then checks the saved text and its exact offset. Short searches and terms without
-an indexable substring use a bounded scan. No download or answer provider is required.
+then checks the saved text and its exact offset. The index covers names with
+umlauts and every spelling above. Searches shorter than three letters, such as
+`KI`, and a few rare characters have no index entry and use a bounded scan of the
+newest entries. No download or answer provider is required.
 Select **Hybrid** beside Archive search to also find passages with similar
 meaning. This option requires a ready local semantic index in **Settings →
 Meeting memory**.
@@ -190,7 +208,7 @@ history. The built-in model and providers with an identifiable HTTP endpoint
 support this review. Providers that manage their own connections, including
 Codex, Claude Code, and Antigravity, hide personal-excerpt choices.
 The local assistant's `search_meetings` tool continues to match only titles and
-current transcripts.
+current transcripts, with the same spelling rules.
 
 ## Transcript review
 
@@ -217,7 +235,10 @@ search. You can draft a question before choosing its sources. Leaving Meetings
 and returning in the same window restores the selected meetings and filters.
 Ranked results show the canonical excerpt, original title/date/speaker,
 and actual keyword or semantic + keyword mode. Keyword search stays usable
-without enabling or downloading an embedding model.
+without enabling or downloading an embedding model. After the update that adds
+the meeting to the keyword index, a library with more than 100,000 transcript
+lines fills that index in the background for a short while after start; until
+then keyword results can miss older lines.
 
 The first question creates a saved library conversation automatically. The
 conversations menu lists them newest first and lets you start, rename or
@@ -562,6 +583,25 @@ partial ZIP when its identity still matches.
 
 ### If the library fails to open
 
+The startup error dialog names the cause:
+
+- **Last opened by a newer version of ClawScribe.** A newer version updated the
+  database. Install that version or a newer one to open it. Older copies are not
+  offered here, because they would be older than your meetings.
+- **Could not update its meeting database to this version.** An update step of
+  this version failed. Before updating, ClawScribe saves a copy of the database
+  in the `backups` folder of the app data folder. If that copy was made at this
+  start, choose **Restore the copy made before this update**. ClawScribe keeps
+  the current database beside it as
+  `meeting_minutes-failed-update-<time>.sqlite`, puts the copy in its place and
+  restarts. Nothing is deleted, and the copy stays in `backups`. Enrolled voices
+  are not part of the copy. If the update fails again, install your previous
+  version of ClawScribe; the restored copy opens there.
+- **Could not open its meeting database.** The file cannot be opened or read.
+
+The newest copy in `backups` is kept regardless of its age. Older copies are
+removed after 14 days.
+
 At the startup error dialog, choose **Open recovery library** to open a separate
 app data folder. ClawScribe restarts and shows the active recovery library.
 Open **Meetings → Backup and restore** to import a ZIP.
@@ -573,6 +613,43 @@ The recovery choice persists between restarts. After repairing the original
 library, choose **Return to original library**, then quit and reopen ClawScribe.
 The recovery workspace stays on disk. If the original library still fails to
 open, **Open recovery library** reopens the previous workspace when available.
+
+## Keep on this PC
+
+Turn on **Keep on this PC** for a saved meeting, or for a recording while it is
+still running, to keep that meeting's transcript, notes, actions, audio, title,
+and attendees on this PC. While it is on, ClawScribe refuses in the app core,
+not only in the window:
+
+- summaries, task drafts, and Planner polish with any provider outside
+  this PC. Built-in AI, Ollama on this PC, and a custom endpoint on this PC
+  stay available.
+- automatic notes with an external provider. The meeting shows "Kept on this
+  PC: no notes were requested from" the provider.
+- exports to OneNote, Planner, To Do, OneDrive, and Confluence, and opening
+  the follow-up mail draft in your mail client. Looking up or confirming an
+  earlier export in the export history is refused as well, because it sends
+  the meeting's title to the service.
+- webhook deliveries. The meeting's webhook history records the refusal.
+- the local assistant. Kept meetings are absent from lists and searches, a
+  request by meeting ID is refused, and list results note that kept meetings
+  were left out.
+
+Questions in Meeting memory, meeting chat, and live answers follow the same
+rule when the provider is outside this PC: a question about one kept meeting or
+a kept recording is refused, and is checked again just before it is sent. A
+question about several meetings leaves the kept ones out, including earlier
+answers about them, and the answer ends with "Meetings kept on this PC were left
+out." With Built-in AI or a provider on this PC, kept meetings stay fully usable.
+Requests for a kept meeting to Ollama or a custom endpoint on this PC are sent
+directly: no proxy, no redirect, and `localhost` always means this PC.
+
+A refused action shows "Keep on this PC is on for this meeting, so nothing was
+sent." The switch is stored by meeting ID, so a running recording keeps it when
+it is saved. Moving the meeting to Trash keeps the switch; deleting it removes
+it. Portable backups carry the switch with the meeting. Checks happen when an
+action starts; a request that is already being sent when you turn the switch on
+is not recalled.
 
 ## Moving meetings to Trash
 
@@ -639,6 +716,18 @@ to require an unlinked path and verified ownership.
 
 Open **Interrupted recordings** in **Settings → General** to recover an earlier
 meeting while recording. The recovery list excludes the current recording.
+
+The check for interrupted recordings looks at the newest recording folders
+first and skips saved meetings that have no unfinished audio. In a very large or
+slow recordings location it can stop before it has checked every folder; it
+then says so, and scanning again checks further. A recordings location that is
+offline, renamed or not accessible is named instead of being skipped silently;
+reconnect it and scan again. Nothing is deleted by the scan.
+
+If the audio of an interrupted recording cannot be rebuilt, for example because
+the disk is nearly full, recovery names the likely cause and can save the
+transcript without audio. The recording files stay in the folder untouched;
+free space and recover again later to add the audio to the same meeting.
 
 If a recovery scan cannot verify a draft's folder or read its recording marker,
 **Interrupted recordings** shows **Folder unverified** and lets you preview the

@@ -164,12 +164,12 @@ fn environment_scrubbing_covers_inherited_and_explicit_mixed_case_variables() {
 }
 
 // These fixtures only execute Node from the installed frontend toolchain, never a real CLI.
-struct Fixture {
-    dir: tempfile::TempDir,
-    program: PathBuf,
+pub(crate) struct Fixture {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) program: PathBuf,
 }
 impl Fixture {
-    fn new(mode: &str) -> Self {
+    pub(crate) fn new(mode: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("claude fake with spaces Grüße ")
             .tempdir()
@@ -209,12 +209,17 @@ impl Fixture {
         };
         Self { dir, program }
     }
-    fn provider(&self) -> ClaudeCodeProvider {
+    pub(crate) fn provider(&self) -> ClaudeCodeProvider {
         ClaudeCodeProvider {
             config: ClaudeCodeConfig {
                 program_path: Some(self.program.to_string_lossy().into()),
             },
+            required_account: None,
         }
+    }
+    /// Whether the fake received a generation request (status probes are not recorded).
+    pub(crate) fn generated(&self) -> bool {
+        self.dir.path().join("observed.json").exists()
     }
     fn observed(&self) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(self.dir.path().join("observed.json")).unwrap())
@@ -269,7 +274,15 @@ async fn fake_generation_preserves_system_file_bytes_and_keeps_both_prompts_off_
     let args = observed["args"].to_string();
     assert!(!args.contains("synthetic private prompt"));
     assert!(!args.contains("first") && !args.contains("quotes") && !args.contains("日本語"));
-    assert_eq!(observed["initialFiles"], json!(["system-prompt.txt"]));
+    // Only the system prompt and the scratch folder's owner file (no content).
+    let mut initial: Vec<&str> = observed["initialFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    initial.sort_unstable();
+    assert_eq!(initial, [".clawscribe-scratch-owner", "system-prompt.txt"]);
     assert_eq!(observed["secretKeys"], json!([]));
     assert!(
         !Path::new(observed["cwd"].as_str().unwrap()).exists(),
@@ -344,6 +357,7 @@ async fn relative_missing_directory_and_unsupported_program_paths_are_status_err
             config: ClaudeCodeConfig {
                 program_path: Some(path.to_str().unwrap().into()),
             },
+            required_account: None,
         };
         assert!(
             matches!(provider.status().await, ClaudeCodeStatus::Error { message } if message == INVALID_PROGRAM)
@@ -389,6 +403,7 @@ async fn unix_nonexecutable_program_override_is_a_status_error() {
         config: ClaudeCodeConfig {
             program_path: Some(program.to_str().unwrap().into()),
         },
+        required_account: None,
     };
     assert!(
         matches!(provider.status().await, ClaudeCodeStatus::Error { message } if message == INVALID_PROGRAM)
@@ -909,4 +924,86 @@ fn a_project_local_shim_is_refused_and_a_global_npm_shim_is_not() {
             .join("x")
             .join("claude.exe")
     ));
+}
+
+#[tokio::test]
+async fn account_identity_is_read_without_generation_and_binds_every_generation() {
+    use super::super::request_config::{
+        account_changed, account_signed_out, account_unreadable, AccountState,
+    };
+    let approved = Fixture::new("ok");
+    let AccountState::Identified(account) = approved.provider().signed_in_account().await else {
+        panic!("the fake reports an account");
+    };
+    assert_eq!(account.label, "private@example.invalid");
+    assert!(
+        !approved.generated(),
+        "reading the account sends no request"
+    );
+    let reply = approved
+        .provider()
+        .requiring_account(&account.hash)
+        .generate(
+            "sonnet",
+            "system",
+            "synthetic transcript",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(reply.as_deref(), Ok("safe answer"));
+    assert!(approved.generated());
+    for (mode, expected) in [
+        ("other-account", account_changed("Claude Code")),
+        ("signed-out", account_signed_out("Claude Code")),
+        ("no-identity", account_unreadable("Claude Code")),
+        ("unknown-auth", account_unreadable("Claude Code")),
+    ] {
+        let fixture = Fixture::new(mode);
+        let error = fixture
+            .provider()
+            .requiring_account(&account.hash)
+            .generate(
+                "sonnet",
+                "system",
+                "synthetic transcript",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, expected, "{mode}");
+        assert!(
+            !fixture.generated(),
+            "{mode}: no generation request may be sent"
+        );
+    }
+}
+
+#[test]
+fn account_identity_uses_only_reported_fields_and_fails_closed() {
+    use super::super::request_config::AccountState;
+    let identity = |value: serde_json::Value| claude_account_identity(&value);
+    let base = serde_json::json!({"loggedIn": true, "email": "User@Example.com", "orgId": "org-1", "orgName": "Example"});
+    let AccountState::Identified(first) = identity(base.clone()) else {
+        panic!()
+    };
+    assert_eq!(first.label, "user@example.com (Example)");
+    let mut other_org = base.clone();
+    other_org["orgId"] = "org-2".into();
+    let AccountState::Identified(second) = identity(other_org) else {
+        panic!()
+    };
+    assert_ne!(first.hash, second.hash);
+    assert_eq!(
+        identity(serde_json::json!({"loggedIn": false, "email": "user@example.com"})),
+        AccountState::SignedOut
+    );
+    assert_eq!(
+        identity(serde_json::json!({"loggedIn": true})),
+        AccountState::Unreadable
+    );
+    assert_eq!(
+        identity(serde_json::json!({"loggedIn": "yes", "email": "user@example.com"})),
+        AccountState::Unreadable
+    );
+    assert!(!format!("{first:?}").contains("example"));
 }

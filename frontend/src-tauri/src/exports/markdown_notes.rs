@@ -30,11 +30,144 @@ pub(crate) fn is_action_heading(title: &str) -> bool {
 
 /// An ISO-8601 date anywhere in a line (used for due-date extraction).
 static ISO_DATE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\b(\d{4}-\d{2}-\d{2})\b").expect("valid date regex"));
+    Lazy::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid date regex"));
 
-/// `@mention` owner hint.
-static MENTION: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"@([A-Za-z0-9._-]{2,})").expect("valid mention regex"));
+/// A German numeric date: `15.01.2027`, `15.1.2027`, `15.01.27`.
+static NUMERIC_DATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:^|[^\p{L}\d.])(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4}|\d{2})(?:$|[^\d])")
+        .expect("valid numeric date regex")
+});
+
+/// A date with a month name, day first: `15. Januar 2027`, `15. Jan. 2027`,
+/// `15 January 2027`.
+static DAY_MONTH_DATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:^|[^\p{L}\d])(\d{1,2})\.?\s*(\p{L}{3,})\.?\s+(\d{4})(?:$|[^\d])")
+        .expect("valid month date regex")
+});
+
+/// A date with a month name, month first: `January 15, 2027`, `Jan 15 2027`.
+static MONTH_DAY_DATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:^|[^\p{L}])(\p{L}{3,})\.?\s+(\d{1,2})(?:st|nd|rd|th)?\.?,?\s+(\d{4})(?:$|[^\d])",
+    )
+    .expect("valid month-first date regex")
+});
+
+/// `@mention` owner hint. Names may hold any letters ("@Björn"); an `@`
+/// inside a word, as in an e-mail address, is not a mention.
+static MENTION: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:^|[^\p{L}\p{N}._-])@([\p{L}\p{N}._-]{2,})").expect("valid mention regex")
+});
+
+fn month_number(name: &str) -> Option<u32> {
+    let name = name.to_lowercase();
+    Some(match name.trim_end_matches('.') {
+        "januar" | "jänner" | "jaenner" | "jan" | "january" => 1,
+        "februar" | "feber" | "feb" | "february" => 2,
+        "märz" | "maerz" | "mär" | "mrz" | "march" | "mar" => 3,
+        "april" | "apr" => 4,
+        "mai" | "may" => 5,
+        "juni" | "jun" | "june" => 6,
+        "juli" | "jul" | "july" => 7,
+        "august" | "aug" => 8,
+        "september" | "sept" | "sep" => 9,
+        "oktober" | "okt" | "october" | "oct" => 10,
+        "november" | "nov" => 11,
+        "dezember" | "dez" | "december" | "dec" => 12,
+        _ => return None,
+    })
+}
+
+fn iso_from_parts(year: &str, month: u32, day: &str) -> Option<String> {
+    let year: i32 = year.parse().ok()?;
+    // A two-digit year is in this century ("15.01.27" is 2027).
+    let year = if year < 100 { 2000 + year } else { year };
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day.parse().ok()?)?;
+    Some(date.format("%Y-%m-%d").to_string())
+}
+
+/// Whether `value` is a real calendar date written as `YYYY-MM-DD`, the only
+/// form sent to Planner and To Do.
+pub(crate) fn is_iso_date(value: &str) -> bool {
+    value.len() == 10
+        && value.as_bytes()[4] == b'-'
+        && value.as_bytes()[7] == b'-'
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+/// The first calendar date in `text`, as `YYYY-MM-DD`. Besides ISO dates it
+/// reads the German numeric forms and dates with an English or German month
+/// name. A date without a year ("15.01.") is not a date here. A two-digit year
+/// ("15.01.27") is read only when `short_year` is set, for a value that is
+/// known to be a due date, so a version number in a task title is not.
+pub(crate) fn find_due_date(text: &str, short_year: bool) -> Option<String> {
+    let iso = ISO_DATE.captures_iter(text).find_map(|c| {
+        let month = c[2].parse().ok()?;
+        iso_from_parts(&c[1], month, &c[3])
+    });
+    iso.or_else(|| {
+        NUMERIC_DATE.captures_iter(text).find_map(|c| {
+            if c[3].len() == 2 && !short_year {
+                return None;
+            }
+            let month = c[2].parse().ok()?;
+            iso_from_parts(&c[3], month, &c[1])
+        })
+    })
+    .or_else(|| {
+        DAY_MONTH_DATE
+            .captures_iter(text)
+            .find_map(|c| iso_from_parts(&c[3], month_number(&c[2])?, &c[1]))
+    })
+    .or_else(|| {
+        MONTH_DAY_DATE
+            .captures_iter(text)
+            .find_map(|c| iso_from_parts(&c[3], month_number(&c[1])?, &c[2]))
+    })
+}
+
+/// Longest due text kept for review.
+pub(crate) const DUE_TEXT_MAX_CHARS: usize = 120;
+
+/// Reads an explicit due value (a table cell or a structured `due_date`). A
+/// date becomes `YYYY-MM-DD`. Anything else that is not a placeholder, such as
+/// "bis Freitag" or "KW 3", is returned as text for review and is never used
+/// as a date.
+pub(crate) fn due_value(cell: &str) -> (Option<String>, Option<String>) {
+    let text = SOURCE_LINK.replace_all(cell, "");
+    let text = text
+        .trim()
+        .trim_matches(|ch| matches!(ch, '*' | '_'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() || is_due_placeholder(&text) {
+        return (None, None);
+    }
+    match find_due_date(&text, true) {
+        Some(date) => (Some(date), None),
+        None => (None, Some(text.chars().take(DUE_TEXT_MAX_CHARS).collect())),
+    }
+}
+
+fn is_due_placeholder(value: &str) -> bool {
+    is_owner_placeholder(value)
+        || matches!(
+            value.trim().trim_end_matches('.').to_lowercase().as_str(),
+            "no date"
+                | "no due date"
+                | "not set"
+                | "tba"
+                | "kein datum"
+                | "kein termin"
+                | "keine"
+                | "keiner"
+                | "ohne"
+                | "k. a"
+                | "k.a"
+                | "ka"
+        )
+}
 
 /// Leading bullet / number marker on a list item.
 static BULLET: Lazy<Regex> =
@@ -198,6 +331,8 @@ pub(crate) struct ActionSuggestion {
     pub action: ExportActionItem,
     pub done: bool,
     pub source_key: Option<String>,
+    /// The due value as written when it is not a calendar date, for review.
+    pub due_text: Option<String>,
 }
 
 static SOURCE_LINK: Lazy<Regex> =
@@ -354,18 +489,19 @@ fn suggestion(
         return None;
     }
     let owner = owner
-        .map(|cell| SOURCE_LINK.replace_all(cell, "").trim().to_owned())
+        .map(owner_cell)
         .filter(|name| !is_owner_placeholder(name));
     let owner = if inline_owner {
         owner
-            .or_else(|| MENTION.captures(&without_sources).map(|c| c[1].to_owned()))
+            .or_else(|| mention(&without_sources))
             .or_else(|| extract_labeled_owner(&without_sources))
     } else {
         owner
     };
-    let due_date = ISO_DATE
-        .captures(due.unwrap_or(&without_sources))
-        .map(|c| c[1].to_owned());
+    let (due_date, due_text) = match due {
+        Some(cell) => due_value(cell),
+        None => (find_due_date(&without_sources, false), None),
+    };
     let done = matches!(text.get(..3), Some("[x]" | "[X]"))
         || status.is_some_and(|value| {
             matches!(
@@ -391,7 +527,35 @@ fn suggestion(
         },
         done,
         source_key: source_key(text),
+        due_text,
     })
+}
+
+/// The `@` that starts a mention, as in "@Jürgen"; not the one of an address.
+static MENTION_AT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(^|[^\p{L}\p{N}._-])@(\p{L})").expect("valid mention regex"));
+
+/// An explicit owner (a table cell or a structured `owner`) without emphasis
+/// markers or the `@` of a mention: "**Björn**" and "@Jürgen" name Björn and
+/// Jürgen.
+fn owner_cell(cell: &str) -> String {
+    let text = SOURCE_LINK.replace_all(cell, "");
+    let text = text
+        .trim()
+        .trim_matches(|ch| matches!(ch, '*' | '_' | '`'))
+        .trim();
+    MENTION_AT
+        .replace_all(text, "${1}${2}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn mention(text: &str) -> Option<String> {
+    let name = MENTION.captures(text)?[1]
+        .trim_end_matches(['.', '-', '_'])
+        .to_owned();
+    (name.chars().count() >= 2).then_some(name)
 }
 
 const TASK_HEADERS: &[&str] = &[
@@ -625,8 +789,11 @@ fn clean_task_text(text: &str, inline_owner: bool, inline_due: bool) -> String {
         let tail = &t[pos..].to_lowercase();
         if tail.contains("timestamp")
             || tail.contains("confidence")
+            || tail.contains("zeitstempel:")
+            || tail.contains("konfidenz:")
             || inline_owner && (tail.contains("owner") || tail.contains('@'))
-            || inline_due && (tail.contains("due") || ISO_DATE.is_match(tail))
+            || inline_due
+                && (tail.contains("due") || tail.contains("fällig:") || ISO_DATE.is_match(tail))
         {
             t.truncate(pos);
         }
@@ -1155,5 +1322,104 @@ Separately, the team also reviewed the budget and noted:
         );
         assert_eq!(placeholders[0].owner, None);
         assert_eq!(placeholders[1].owner.as_deref(), Some("K. A."));
+    }
+
+    #[test]
+    fn german_due_dates_become_iso_and_other_due_text_stays_for_review() {
+        let markdown = "## Aufgaben\n| Aufgabe | Verantwortlich | Fällig |\n| --- | --- | --- |\n\
+            | Angebot senden | Björn | 15.01.2027 |\n\
+            | Vertrag prüfen | Jürgen | 15.1.2027 |\n\
+            | Rechnung stellen | Dana | 15.01.27 |\n\
+            | Termin buchen | Dana | 15. Januar 2027 |\n\
+            | Raum reservieren | Dana | 15. Jan. 2027 |\n\
+            | Bericht schreiben | Dana | bis Freitag |\n\
+            | Plan abstimmen | Dana | KW 3 |\n\
+            | Liste senden | Dana | 30.02.2027 |\n\
+            | Notiz ablegen | Dana | - |\n\
+            | Datei teilen | Dana | offen |";
+        let rows = parse_action_suggestions(markdown);
+        let fields: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.action.owner.as_deref(),
+                    row.action.due_date.as_deref(),
+                    row.due_text.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (Some("Björn"), Some("2027-01-15"), None),
+                (Some("Jürgen"), Some("2027-01-15"), None),
+                (Some("Dana"), Some("2027-01-15"), None),
+                (Some("Dana"), Some("2027-01-15"), None),
+                (Some("Dana"), Some("2027-01-15"), None),
+                (Some("Dana"), None, Some("bis Freitag")),
+                (Some("Dana"), None, Some("KW 3")),
+                (Some("Dana"), None, Some("30.02.2027")),
+                (Some("Dana"), None, None),
+                (Some("Dana"), None, None),
+            ]
+        );
+        assert_eq!(rows[0].action.task, "Angebot senden");
+    }
+
+    #[test]
+    fn inline_dates_and_unicode_mentions_are_read_without_reading_versions_or_mail_addresses() {
+        let actions = parse_action_items(
+            "## Action items\n\
+             - Angebot senden @Björn bis 15.01.2027\n\
+             - Ask @Jürgen. Due: January 15, 2027\n\
+             - Upgrade to v2.1.27 by Friday\n\
+             - Send invoice to billing@contoso.example\n\
+             - Review the plan 15. März 2027",
+        );
+        let fields: Vec<_> = actions
+            .iter()
+            .map(|row| (row.owner.as_deref(), row.due_date.as_deref()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (Some("Björn"), Some("2027-01-15")),
+                (Some("Jürgen"), Some("2027-01-15")),
+                (None, None),
+                (None, None),
+                (None, Some("2027-03-15")),
+            ]
+        );
+        // Unchanged titles keep the identity of earlier reviews.
+        assert_eq!(actions[0].task, "Angebot senden @Björn bis 15.01.2027");
+    }
+
+    #[test]
+    fn owner_cells_drop_emphasis_and_mention_signs_and_keep_umlauts() {
+        let markdown = "## Action items\n\n| Task | Owner | Due |\n| --- | --- | --- |\n| Send budget | **Björn** | 15.01.2027 |\n| Check status | @Jürgen | KW 3 |\n| Plan | @Björn, @Jürgen | |\n| Invoice | billing@contoso.example | |";
+        let rows: Vec<_> = parse_action_suggestions(markdown)
+            .into_iter()
+            .map(|row| (row.action.owner, row.action.due_date, row.due_text))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("Björn".into()), Some("2027-01-15".into()), None),
+                (Some("Jürgen".into()), None, Some("KW 3".into())),
+                (Some("Björn, Jürgen".into()), None, None),
+                (Some("billing@contoso.example".into()), None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn german_fallback_metadata_is_cut_from_the_task_title() {
+        let actions = parse_action_items(
+            "## Aufgaben\n- [ ] Angebot senden (Verantwortlich: Björn; fällig: 2027-01-15; Konfidenz: hoch)\n- [ ] Plan prüfen (Zeitstempel: [S1]; Konfidenz: mittel)",
+        );
+        assert_eq!(actions[0].task, "Angebot senden");
+        assert_eq!(actions[0].owner.as_deref(), Some("Björn"));
+        assert_eq!(actions[0].due_date.as_deref(), Some("2027-01-15"));
+        assert_eq!(actions[1].task, "Plan prüfen");
     }
 }

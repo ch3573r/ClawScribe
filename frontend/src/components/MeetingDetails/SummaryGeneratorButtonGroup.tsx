@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog"
 import { VisuallyHidden } from "@/components/ui/visually-hidden"
 import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { ActionIcon } from './ActionIcon';
 import {
   DropdownMenu,
@@ -23,7 +24,11 @@ interface SummaryGeneratorButtonGroupProps {
   onActionsCloseAutoFocus?: (event: Event) => void;
   languageSlot?: ReactNode;
   actionsSlot?: ReactNode;
+  /** Items placed first in the overflow menu, for controls that leave the toolbar. */
+  menuItems?: ReactNode;
   compact?: boolean;
+  /** Icon-only Regenerate for very narrow panes. */
+  tight?: boolean;
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
@@ -55,7 +60,7 @@ export function SummaryGeneratorButtonGroup({
   generationDisabled = false,
   isCheckingModels = false,
   onOpenModelSettings,
-  languageSlot, actionsSlot, compact = true, onActionsCloseAutoFocus,
+  languageSlot, actionsSlot, menuItems, compact = true, tight = false, onActionsCloseAutoFocus,
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
 
@@ -87,12 +92,17 @@ export function SummaryGeneratorButtonGroup({
     </DropdownMenu>}
     {!compact && <Button variant="ghost" size="sm" className="px-2" onClick={() => setSettingsDialogOpen(true)}>AI model</Button>}
     {isGenerating ? <Button variant="outline" size="sm" onClick={() => { onStopGeneration(); }}><Square className="h-4 w-4" />Stop</Button>
-      : showRegenerate && <Button size="sm" className="px-2 text-xs" disabled={generationDisabled || isCheckingModels} onClick={() => { void onGenerateSummary(customPrompt); }}>
-        {isCheckingModels ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Sparkles className="h-4 w-4" />}
-        {isCheckingModels ? 'Checking models…' : 'Regenerate summary'}
-      </Button>}
+      : showRegenerate && (() => {
+        const label = isCheckingModels ? 'Checking models…' : 'Regenerate summary';
+        const button = <Button size="sm" className="px-2 text-xs" aria-label={tight ? label : undefined} disabled={generationDisabled || isCheckingModels} onClick={() => { void onGenerateSummary(customPrompt); }}>
+          {isCheckingModels ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Sparkles className="h-4 w-4" />}
+          {!tight && label}
+        </Button>;
+        return tight ? <Tooltip><TooltipTrigger asChild>{button}</TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip> : button;
+      })()}
     <DropdownMenu><DropdownMenuTrigger asChild><ActionIcon label="More summary actions" className="h-8 w-8"><MoreHorizontal /></ActionIcon></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-60" onCloseAutoFocus={onActionsCloseAutoFocus}>
+        {menuItems}
         {compact && <DropdownMenuSub>
           <DropdownMenuSubTrigger title={activeTemplate} aria-label={activeTemplate ? `Template: ${activeTemplate}` : "Template"}>
             <FileText className="mr-2 h-4 w-4 shrink-0" aria-hidden="true" />

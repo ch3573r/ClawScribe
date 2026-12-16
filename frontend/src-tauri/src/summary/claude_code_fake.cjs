@@ -6,7 +6,10 @@ const args = process.argv.slice(2);
 if (args[0] === '--version') {
   console.log(mode === 'bad-version' ? 'invalid' : '2.1.0 (Claude Code)');
 } else if (args[0] === 'auth') {
-  console.log(JSON.stringify(mode === 'unknown-auth' ? {} : { loggedIn: mode !== 'signed-out', subscriptionType: 'max', email: 'private@example.invalid' }));
+  const status = { loggedIn: mode !== 'signed-out', subscriptionType: 'max', email: 'private@example.invalid' };
+  if (mode === 'other-account') status.email = 'other@example.invalid';
+  if (mode === 'no-identity') delete status.email;
+  console.log(JSON.stringify(mode === 'unknown-auth' ? {} : status));
   if (mode === 'signed-out') process.exitCode = 1;
 } else {
   const file = path.join(__dirname, 'observed.json');

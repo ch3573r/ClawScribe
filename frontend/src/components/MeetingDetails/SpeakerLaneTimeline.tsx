@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Slider } from "@/components/ui/slider";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { memo, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { Bookmark, Pause, Play, Volume2, VolumeX } from "lucide-react";
+import { Bookmark, ChevronDown, ChevronUp, Pause, Play, Volume2, VolumeX } from "lucide-react";
 import { buildSpeakerCatalog, getSpeakerColor, speakerLabel, type SpeakerDetails } from "@/lib/speaker-labels";
 import { RenameSpeakerPopover, SpeakerDot, type RenameSpeaker } from "./SpeakerLabelPopover";
 import { TranscriptSegmentData } from "@/types";
@@ -13,6 +13,18 @@ import { PlaybackOptions } from "./PlaybackOptions";
 import type { PlayerBindings } from "@/lib/player-bindings";
 import { bookmarkTime, type MeetingBookmark } from "@/lib/library";
 import { usePlaybackTime, type PlaybackClock } from "@/hooks/useAudioPlayer";
+
+const SPEAKER_LANES_KEY = "clawscribe.speakerLanes";
+
+/** Speaker lanes start folded on short windows unless the user chose otherwise. */
+function initialLanesShown(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const stored = window.localStorage.getItem(SPEAKER_LANES_KEY);
+    if (stored === "shown" || stored === "hidden") return stored === "shown";
+  } catch { /* Storage can be unavailable; fall back to the window height. */ }
+  return window.innerHeight >= 800;
+}
 
 interface SpeakerLaneTimelineProps {
   bindings?: PlayerBindings;
@@ -284,6 +296,11 @@ export function SpeakerLaneTimeline({
   // Keep the rename anchor and draft mounted through optimistic label updates.
   const [renameSnapshot, setRenameSnapshot] = useState<TranscriptSegmentData[] | null>(null);
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [lanesShown, setLanesShown] = useState(initialLanesShown);
+  const toggleLanes = () => setLanesShown(shown => {
+    try { window.localStorage.setItem(SPEAKER_LANES_KEY, shown ? "hidden" : "shown"); } catch { /* Kept for this session only. */ }
+    return !shown;
+  });
   const laneSegments = renameSnapshot ?? segments;
   const catalog = useMemo(() => buildSpeakerCatalog(laneSegments), [laneSegments]);
   const { timedSegments, trackBars, visibleLanes, overflowLanes, duration: segmentDuration } = useMemo(
@@ -297,8 +314,10 @@ export function SpeakerLaneTimeline({
   const label = isPlaying ? 'Pause recording playback' : 'Play recording';
   const highlight = (lane: TimelineLane) => onHighlightSpeaker?.(highlightedSpeaker === lane.label ? undefined : lane.label);
   const volumePercent = Math.round(volume * 100);
+  const hasLanes = showSpeakerAttribution && visibleLanes.length > 0;
+  const lanesLabel = lanesShown ? "Hide speakers" : "Show speakers";
   return <section aria-label="Recording playback" className="shrink-0 border-b border-border bg-card">
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-5 py-3">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-5 py-2">
     <Tooltip><TooltipTrigger asChild><Button type="button" variant="outline" size="icon" className="h-9 w-9 shrink-0 rounded-full" aria-label={label} disabled={!onPlayPause} onClick={onPlayPause}>
       {isPlaying ? <Pause /> : <Play />}
     </Button></TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip>
@@ -335,8 +354,13 @@ export function SpeakerLaneTimeline({
         value={[volumePercent]} max={100} step={1} onValueChange={([value]) => onVolumeChange(value / 100)} />}
     </div>}
     <PlaybackOptions bindings={bindings} rate={rate} onRateChange={onRateChange} followPlayback={followPlayback} onFollowChange={onFollowChange} />
+    {hasLanes && <Tooltip><TooltipTrigger asChild>
+      <Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0" aria-label={lanesLabel} aria-expanded={lanesShown} aria-controls="speaker-lanes" onClick={toggleLanes}>
+        {lanesShown ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+      </Button>
+    </TooltipTrigger><TooltipContent>{lanesLabel}</TooltipContent></Tooltip>}
     </div>
-    {showSpeakerAttribution && visibleLanes.length > 0 && <div className="space-y-1 px-5 pb-3">
+    {hasLanes && lanesShown && <div id="speaker-lanes" className="space-y-1 px-5 pb-3">
       {visibleLanes.map(lane => <div key={lane.label === null ? 'unlabeled' : `speaker-${lane.label}`} className="grid grid-cols-[minmax(0,1fr)_1.5rem] items-center gap-1">
         <Button type="button" variant="ghost" aria-label={`Highlight ${lane.speaker} in transcript`} aria-pressed={highlightedSpeaker === lane.label}
           onClick={() => highlight(lane)} disabled={!onHighlightSpeaker}

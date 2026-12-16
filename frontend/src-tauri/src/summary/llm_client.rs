@@ -148,6 +148,8 @@ pub(crate) struct SummaryDispatch<'a> {
     pub ollama_context_tokens: Option<usize>,
     pub endpoint: Option<&'a url::Url>,
     pub check: Option<&'a super::request_config::DispatchCheck>,
+    /// An approved automatic route bound to its account; replaces the saved one.
+    pub claude_code: Option<&'a super::claude_code_provider::ClaudeCodeProvider>,
 }
 
 /// Generates a summary using the specified LLM provider
@@ -213,8 +215,20 @@ pub(crate) async fn generate_summary(
     }
 
     if provider == &LLMProvider::ClaudeCode {
-        let data = app_data_dir.ok_or("App data directory unavailable")?;
         let token = cancellation_token.cloned().unwrap_or_default();
+        if let Some(check) = dispatch.and_then(|route| route.check) {
+            check()?;
+        }
+        if let Some(bound) = dispatch.and_then(|route| route.claude_code) {
+            return bound
+                .generate(model_name, system_prompt, user_prompt, &token)
+                .await;
+        }
+        if dispatch.is_some_and(|route| route.check.is_some()) {
+            // An automatic request never falls back to the unbound saved route.
+            return Err("The authorized summary request has an invalid transport".into());
+        }
+        let data = app_data_dir.ok_or("App data directory unavailable")?;
         return super::claude_code_provider::provider_from_data(data)?
             .generate(model_name, system_prompt, user_prompt, &token)
             .await;
@@ -526,7 +540,7 @@ pub(crate) fn parse_response(
 }
 
 /// Helper function to get provider name for logging
-pub(super) fn provider_name(provider: &LLMProvider) -> &str {
+pub(crate) fn provider_name(provider: &LLMProvider) -> &str {
     match provider {
         LLMProvider::OpenAI => "OpenAI",
         LLMProvider::Claude => "Claude",
@@ -813,6 +827,13 @@ impl ResolvedText {
             .map(Some)
             .ok_or_else(|| LOCAL_ONLY_DRAFT_BLOCKED.into())
     }
+
+    /// Whether the route that will be dialed stays on this PC: the built-in
+    /// model, or Ollama or a custom endpoint whose resolved endpoint is a
+    /// loopback address. Every other route counts as leaving the PC.
+    pub(crate) fn stays_on_this_pc(&self) -> bool {
+        can_be_local(&self.provider) && self.loopback_endpoint().is_ok()
+    }
 }
 
 enum TextDispatch {
@@ -822,6 +843,9 @@ enum TextDispatch {
         futures_util::future::BoxFuture<'static, Result<(), String>>,
     ),
     LocalOnly,
+    /// The configured route when it is on this PC: dialed directly like
+    /// `LocalOnly`, with the normal retries.
+    OnThisPc,
 }
 
 impl TextDispatch {
@@ -840,7 +864,14 @@ pub(crate) async fn dispatch_resolved_text(
     user: String,
     token: &CancellationToken,
 ) -> Result<ConfiguredTextReply, String> {
-    dispatch_text(resolved, system, user, token, TextDispatch::Configured).await
+    // A route on this PC is dialed directly: no proxy, no redirect and
+    // `localhost` pinned to this PC. Meetings kept on this PC rely on it.
+    let dispatch = if resolved.stays_on_this_pc() {
+        TextDispatch::OnThisPc
+    } else {
+        TextDispatch::Configured
+    };
+    dispatch_text(resolved, system, user, token, dispatch).await
 }
 
 pub(crate) async fn dispatch_reviewed_text(
@@ -883,16 +914,20 @@ async fn dispatch_text(
                 }
                 let endpoint = destination.endpoint.as_deref()
                     .map(super::request_config::canonical_endpoint).transpose()?;
-                (endpoint, true, false)
+                // A reviewed route on this PC may carry a meeting kept on this PC,
+                // so it is pinned to this PC like every other local route.
+                (endpoint, true, resolved.stays_on_this_pc())
             }
             // Check the frozen execution destination before any provider can send data.
             TextDispatch::LocalOnly => (resolved.loopback_endpoint()?, true, true),
+            TextDispatch::OnThisPc => (resolved.loopback_endpoint()?, false, true),
         };
         let text = match resolved.execution {
             TextExecution::ClaudeCode(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Antigravity(provider) => provider.generate(&resolved.model, &system, &user, &token).await?,
             TextExecution::Compatible(provider) => {
-                let provider = if local_only { provider.into_loopback()? }
+                let provider = if local_only && single_attempt { provider.into_loopback()? }
+                    else if local_only { provider.into_direct_loopback()? }
                     else if single_attempt { provider.into_reviewed()? } else { provider };
                 tokio::select! {
                     biased;
@@ -902,21 +937,21 @@ async fn dispatch_text(
             }
             TextExecution::Codex(provider) => provider.run_text_prompt_cancellable(&format!("{system}\n\n{user}"), &token).await?,
             TextExecution::Generic { api_key, ollama_endpoint, app_data_dir } => {
-                let client = if single_attempt {
-                    let builder = match (local_only, endpoint.as_ref()) {
-                        (true, Some(url)) => super::request_config::direct_loopback_client(url)?,
-                        _ => super::request_config::direct_client(),
-                    };
-                    builder.http1_only().build().map_err(|_| "Cannot initialize direct connection")?
-                } else {
-                    Client::new()
+                let client = match (local_only, endpoint.as_ref()) {
+                    (true, Some(url)) => super::request_config::direct_loopback_client(url)?
+                        .http1_only().build().map_err(|_| "Cannot initialize direct connection")?,
+                    _ if single_attempt => super::request_config::direct_client()
+                        .http1_only().build().map_err(|_| "Cannot initialize direct connection")?,
+                    _ => Client::new(),
                 };
-                // For local-only Ollama, skip the metadata request that would use a general HTTP client.
+                // A single attempt uses the context resolved with the route and
+                // sends no metadata request of its own.
                 let route = single_attempt.then_some(SummaryDispatch {
                     single_attempt: true,
                     endpoint: endpoint.as_ref(),
                     ollama_context_tokens: Some(resolved.budget.context_tokens),
                     check: None,
+                    claude_code: None,
                 });
                 let operation = generate_summary(
                     &client, &resolved.provider, &resolved.model, &api_key, &system, &user,
@@ -1553,6 +1588,7 @@ mod response_tests {
                 endpoint: None,
                 ollama_context_tokens: Some(128),
                 check,
+                claude_code: None,
             };
             // The tiny frozen context rejects the request locally. A second model
             // probe would connect to the listener and wait for an HTTP response.

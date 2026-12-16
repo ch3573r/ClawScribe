@@ -14,6 +14,7 @@ import { isOllamaNotInstalledError } from '@/lib/utils';
 import { BuiltInModelInfo } from '@/lib/builtin-ai';
 import { getMeetingContext } from '@/lib/meetingContext';
 import { readMeetingSummaryLanguage } from '@/lib/summary-language-preferences';
+import { fixedRefusal } from '@/lib/meeting-local-only';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
@@ -177,9 +178,13 @@ export function useSummaryGeneration({
         setAiSummary(restored);
         setSummaryStatus('completed');
         setSummaryError(null);
-        toast.error('Failed to regenerate summary', {
-          description: `${errorMessage}. Your previous summary has been restored.`,
-        });
+        if (fixedRefusal(errorMessage)) {
+          toast.error(errorMessage, { description: 'Your previous summary has been restored.' });
+        } else {
+          toast.error('Failed to regenerate summary', {
+            description: `${errorMessage}. Your previous summary has been restored.`,
+          });
+        }
         return;
       }
 
@@ -192,8 +197,9 @@ export function useSummaryGeneration({
         errorMessage.includes('"model":"required"') ||
         errorMessage.toLowerCase().includes('model') && errorMessage.toLowerCase().includes('required');
 
-      // Show error toast
-      toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
+      // Show error toast. A fixed refusal (Keep on this PC, sign-in account) is the whole message.
+      if (fixedRefusal(errorMessage)) toast.error(errorMessage);
+      else toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
         description: errorMessage.includes('Connection refused')
           ? 'Could not connect to LLM service. Please ensure Ollama or your configured LLM provider is running.'
           : errorMessage,
@@ -344,7 +350,8 @@ export function useSummaryGeneration({
       setSummaryStatus('error');
       // Note: We don't clear the summary here because the backend has already restored from backup
 
-      toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
+      if (fixedRefusal(errorMessage)) toast.error(errorMessage);
+      else toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
         description: errorMessage,
       });
 

@@ -1,5 +1,6 @@
 //! Durable conversation ownership, request identity and source dependencies.
 use super::{retrieval, types::*};
+use crate::library::local_only;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::collections::BTreeMap;
@@ -207,14 +208,72 @@ pub async fn reserve(
     provider: &str,
     model: &str,
 ) -> Result<Option<AssistantReply>, String> {
-    reserve_cancellable(pool, request, provider, model, &CancellationToken::new()).await
+    // Only the built-in model is known to stay on this PC from its name alone.
+    let stays_on_this_pc = provider == "builtin-ai";
+    reserve_cancellable(
+        pool,
+        request,
+        provider,
+        model,
+        stays_on_this_pc,
+        &CancellationToken::new(),
+    )
+    .await
 }
 
+/// Keep on this PC for a route that leaves this PC: a kept meeting in a
+/// one-meeting scope refuses the request, and a library scope leaves kept
+/// meetings out. Returns the remaining meeting IDs and the number left out.
+fn leave_out_kept(
+    scope: &KnowledgeScope,
+    meeting_ids: &[String],
+    kept: &[String],
+) -> Result<(Vec<String>, usize), String> {
+    let allowed: Vec<String> = meeting_ids
+        .iter()
+        .filter(|id| !kept.contains(id))
+        .cloned()
+        .collect();
+    let left_out = meeting_ids.len() - allowed.len();
+    if left_out > 0 && (matches!(scope, KnowledgeScope::Meeting { .. }) || allowed.is_empty()) {
+        return Err(local_only::KEPT_ON_THIS_PC.into());
+    }
+    Ok((allowed, left_out))
+}
+
+pub(super) const KEPT_REFERENCE: &str = "A selected reference belongs only to meetings kept on this PC, so nothing was sent. Deselect it or turn off Keep on this PC.";
+
+/// Selected references must still belong to a meeting that remains in scope
+/// after kept meetings were left out.
+async fn references_remain(
+    connection: &mut SqliteConnection,
+    frozen: &retrieval::FrozenScope,
+) -> Result<(), String> {
+    super::document_context::validate_selection(
+        connection,
+        &frozen.meeting_ids,
+        &frozen.document_ids,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| KEPT_REFERENCE.into())
+}
+
+/// The Keep on this PC decision saved with a request. The app core takes it
+/// from the resolved route; the request from the window cannot set it.
+fn local_only_marker(stays_on_this_pc: bool, left_out: usize) -> serde_json::Value {
+    serde_json::json!({"route_local": stays_on_this_pc, "left_out": left_out})
+}
+
+/// Reserves a request. A route that leaves this PC never reserves a kept
+/// meeting: see [`leave_out_kept`]. The remaining IDs are the frozen scope,
+/// so every later re-freeze and re-check reads the same list.
 pub(crate) async fn reserve_cancellable(
     pool: &SqlitePool,
     request: &AskRequest,
     provider: &str,
     model: &str,
+    stays_on_this_pc: bool,
     token: &CancellationToken,
 ) -> Result<Option<AssistantReply>, String> {
     validate_request(request)?;
@@ -236,6 +295,19 @@ pub(crate) async fn reserve_cancellable(
     )
     .await
     .map_err(|e| e.to_string())?;
+    // Read before the transaction: test pools hold a single connection. A
+    // switch turned on after this read is caught by `check_in` before dispatch.
+    let kept: Vec<String> = if stays_on_this_pc {
+        Vec::new()
+    } else {
+        let (allowed, _) = local_only::shareable(pool, frozen.meeting_ids.clone()).await?;
+        frozen
+            .meeting_ids
+            .iter()
+            .filter(|id| !allowed.contains(id))
+            .cloned()
+            .collect()
+    };
     let mut tx = pool.begin().await.map_err(failure)?;
     // Obtain writer ownership before checking or creating any request identity.
     sqlx::query("UPDATE knowledge_owners SET id=id WHERE id=?")
@@ -265,7 +337,10 @@ pub(crate) async fn reserve_cancellable(
             "failed" | "interrupted" => {
                 let original:Vec<String>=serde_json::from_str(row.get("frozen_ids_json")).map_err(|_|"Invalid frozen scope")?;
                 if original.iter().any(|id|!frozen.meeting_ids.contains(id)){return Err("Original request scope is no longer available".into());}
-                sqlx::query("UPDATE knowledge_requests SET status='preparing',failure=NULL,restored=0 WHERE id=?").bind(&request.request_id).execute(&mut *tx).await.map_err(failure)?;
+                // The route or the switch may have changed since the first attempt.
+                let (original, left_out) = leave_out_kept(&request.search.scope, &original, &kept)?;
+                sqlx::query("UPDATE knowledge_requests SET status='preparing',failure=NULL,restored=0,frozen_ids_json=?,input_json=json_set(input_json,'$.local_only',json(?)) WHERE id=?")
+                    .bind(json(&original)?).bind(local_only_marker(stays_on_this_pc, left_out).to_string()).bind(&request.request_id).execute(&mut *tx).await.map_err(failure)?;
                 for table in ["knowledge_request_evidence", "knowledge_request_sources"] {
                     sqlx::query(&format!("DELETE FROM {table} WHERE request_id=?"))
                         .bind(&request.request_id)
@@ -274,6 +349,7 @@ pub(crate) async fn reserve_cancellable(
                         .map_err(failure)?;
                 }
                 let original_scope = retrieval::FrozenScope {scope: request.search.scope.clone(), meeting_ids: original.clone(), document_ids: frozen.document_ids.clone()};
+                if left_out > 0 {references_remain(&mut tx, &original_scope).await?;}
                 retrieval::recheck_scope_in_connection(&mut tx, &original_scope).await.map_err(|error|error.to_string())?;
                 reserve_dependencies(&mut tx,&request.request_id,&original_scope).await?;
                 if token.is_cancelled() {return Err("Answer cancelled before reservation".into());}
@@ -296,11 +372,22 @@ pub(crate) async fn reserve_cancellable(
     if !exists {
         return Err("Conversation owner does not exist".into());
     }
+    let (meeting_ids, left_out) =
+        leave_out_kept(&request.search.scope, &frozen.meeting_ids, &kept)?;
+    let frozen = retrieval::FrozenScope {
+        meeting_ids,
+        ..frozen
+    };
+    if left_out > 0 {
+        references_remain(&mut tx, &frozen).await?;
+    }
     retrieval::recheck_scope_in_connection(&mut tx, &frozen)
         .await
         .map_err(|error| error.to_string())?;
+    let mut input = serde_json::to_value(request).map_err(|_| "Invalid request")?;
+    input["local_only"] = local_only_marker(stays_on_this_pc, left_out);
     sqlx::query("INSERT INTO knowledge_requests(id,owner_id,input_fingerprint,input_json,question,scope_json,frozen_ids_json,status,provider,model) VALUES (?,?,?,?,?,?,?,'preparing',?,?)")
-        .bind(&request.request_id).bind(owner).bind(fingerprint).bind(json(request)?).bind(&request.search.query).bind(json(&request.search.scope)?).bind(json(&frozen.meeting_ids)?).bind(provider).bind(model).execute(&mut *tx).await.map_err(failure)?;
+        .bind(&request.request_id).bind(owner).bind(fingerprint).bind(json(&input)?).bind(&request.search.query).bind(json(&request.search.scope)?).bind(json(&frozen.meeting_ids)?).bind(provider).bind(model).execute(&mut *tx).await.map_err(failure)?;
     reserve_dependencies(&mut tx, &request.request_id, &frozen).await?;
     sqlx::query("INSERT INTO knowledge_messages(id,request_id,role,content) VALUES (?,?,'user',?)")
         .bind(uuid::Uuid::new_v4().to_string())
@@ -424,6 +511,13 @@ async fn check_in(
     if !active {
         return Err("Request is no longer active".into());
     }
+    // Keep on this PC may have been turned on after reservation. Fails closed
+    // when the saved route decision is missing or unreadable.
+    let route_local: bool = sqlx::query_scalar("SELECT CASE WHEN json_valid(input_json) THEN coalesce(json_extract(input_json,'$.local_only.route_local'),0)=1 ELSE 0 END FROM knowledge_requests WHERE id=?")
+        .bind(id).fetch_one(&mut *connection).await.map_err(failure)?;
+    if !route_local && local_only::any_kept(&mut *connection, &frozen.meeting_ids).await? {
+        return Err(local_only::KEPT_ON_THIS_PC.into());
+    }
     if !frozen.document_ids.is_empty() {
         let permitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_requests r LEFT JOIN knowledge_document_permissions p ON p.owner_id=r.owner_id WHERE r.id=? AND (r.provider='builtin-ai' OR p.enabled=1))")
             .bind(id).fetch_one(&mut *connection).await.map_err(failure)?;
@@ -468,12 +562,19 @@ pub async fn finish(
         return Err("Answer cancelled".into());
     }
     check_in(&mut tx, id, frozen).await?;
+    let left_out: i64 = sqlx::query_scalar("SELECT CASE WHEN json_valid(input_json) THEN coalesce(json_extract(input_json,'$.local_only.left_out'),0) ELSE 0 END FROM knowledge_requests WHERE id=?")
+        .bind(id).fetch_one(&mut *tx).await.map_err(failure)?;
+    let content = if left_out > 0 {
+        format!("{}\n\n{}", content.trim_end(), local_only::LEFT_OUT)
+    } else {
+        content.to_owned()
+    };
     sqlx::query(
         "INSERT INTO knowledge_messages(id,request_id,role,content) VALUES (?,?,'assistant',?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(id)
-    .bind(content)
+    .bind(&content)
     .execute(&mut *tx)
     .await
     .map_err(failure)?;

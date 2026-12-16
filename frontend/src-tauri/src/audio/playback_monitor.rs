@@ -74,7 +74,10 @@ async fn get_macos_output() -> Result<AudioOutputInfo> {
 
     debug!(
         "Active output device: {} (Bluetooth: {}, Type: {}, Rate: {:?} Hz)",
-        device_name, is_bluetooth, device_type, sample_rate
+        crate::audio::device_log::label("output", &device_name),
+        is_bluetooth,
+        device_type,
+        sample_rate
     );
 
     Ok(AudioOutputInfo {
@@ -179,7 +182,10 @@ mod tests {
         assert!(result.is_ok(), "Should be able to get output device");
 
         if let Ok(info) = result {
-            println!("Output device: {}", info.device_name);
+            println!(
+                "Output device: {}",
+                crate::audio::device_log::label("output", &info.device_name)
+            );
             println!("Is Bluetooth: {}", info.is_bluetooth);
             println!("Sample rate: {:?}", info.sample_rate);
             println!("Type: {}", info.device_type);

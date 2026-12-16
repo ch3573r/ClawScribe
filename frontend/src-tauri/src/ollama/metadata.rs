@@ -13,6 +13,19 @@ static OLLAMA_METADATA_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("Ollama metadata HTTP client configuration")
 });
 
+/// The client for a metadata request. An endpoint on this PC is dialed
+/// directly: no proxy, no redirect and `localhost` pinned to this PC, so a
+/// meeting kept on this PC causes no request that could leave it.
+fn metadata_client(endpoint: &str) -> Result<Client, String> {
+    use crate::summary::request_config::{canonical_endpoint, direct_loopback_client, is_loopback};
+    match canonical_endpoint(endpoint) {
+        Ok(url) if is_loopback(&url) => direct_loopback_client(&url)?
+            .build()
+            .map_err(|_| "Could not initialize the Ollama connection".to_string()),
+        _ => Ok(OLLAMA_METADATA_CLIENT.clone()),
+    }
+}
+
 /// Model metadata containing context size and other details
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelMetadata {
@@ -95,12 +108,8 @@ impl ModelMetadataCache {
 
         // Cache miss or expired - fetch from API
         tracing::info!("Fetching metadata for model: {}", model_name);
-        let metadata = fetch_model_info(
-            &OLLAMA_METADATA_CLIENT,
-            model_name,
-            Some(&normalized_endpoint),
-        )
-        .await?;
+        let client = metadata_client(&normalized_endpoint)?;
+        let metadata = fetch_model_info(&client, model_name, Some(&normalized_endpoint)).await?;
 
         // Store in cache
         {

@@ -102,3 +102,21 @@ export function pickNextUp<T extends { event: { start: string | null; end: strin
     return Number.isFinite(start) && start <= limit && end >= now.getTime();
   }) ?? null;
 }
+
+/**
+ * Keyboard inside a sidebar meeting row, which is one tab stop. The arrow keys
+ * move between the row and its actions (open, rename, move to Trash); F2
+ * renames and Delete asks to move the meeting to Trash.
+ */
+export type RowKeyResult = { focus: number } | { action: "rename" | "trash" } | null;
+
+export function sidebarRowKey(key: string, index: number, count: number): RowKeyResult {
+  if (count <= 0 || index < 0) return null;
+  if (key === "ArrowRight") return { focus: Math.min(index + 1, count - 1) };
+  if (key === "ArrowLeft") return { focus: Math.max(index - 1, 0) };
+  if (key === "Home" || key === "Escape") return index > 0 ? { focus: 0 } : null;
+  if (key === "End") return { focus: count - 1 };
+  if (key === "F2") return { action: "rename" };
+  if (key === "Delete") return { action: "trash" };
+  return null;
+}

@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { useSummaryConfig } from "@/contexts/ConfigContext";
 import { getExportDestinations } from "@/lib/exportDestinations";
 import { actionRowKey, type ActionExportGroup } from "@/lib/meeting-follow-through";
+import { fixedRefusal } from "@/lib/meeting-local-only";
 import { editReviewedActions, savePreviewedSummaryActions, type ReviewedActionEdit, type SavedAction } from "@/services/meetingActionsService";
 import {
   microsoftExportService,
@@ -235,6 +236,7 @@ export function TaskExportPreview({
     void run("polishing", async current => {
       try {
         const polished = await microsoftExportService.polishPlannerTasks(
+          [...new Set(selected.map(({ group }) => group.meetingId))],
           modelConfig.provider, modelConfig.model,
           selected.map(({ row }) => ({ title: row.title, owner: row.item.owner, dueDate: row.item.dueDate })),
         );
@@ -247,8 +249,12 @@ export function TaskExportPreview({
             details: replacement.details?.trim() || row.details,
           });
         });
-      } catch {
-        if (current()) toast.info("Could not polish tasks. Your draft is still available.");
+      } catch (failure) {
+        if (!current()) return;
+        // A Keep on this PC refusal names its reason; show it unchanged.
+        const refusal = fixedRefusal(failure);
+        if (refusal) toast.error(refusal);
+        else toast.info("Could not polish tasks. Your draft is still available.");
       }
     });
   }
@@ -312,7 +318,11 @@ export function TaskExportPreview({
           if (report.overall !== "succeeded") break;
         }
       } catch (failure) {
-        if (current()) toast.error(`${label} export failed`, { description: String(failure) });
+        if (current()) {
+          const refusal = fixedRefusal(failure);
+          if (refusal) toast.error(refusal);
+          else toast.error(`${label} export failed`, { description: String(failure) });
+        }
       }
       if (!current()) return;
       setReviewIds(needsReview);

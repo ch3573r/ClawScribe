@@ -23,6 +23,12 @@ pub enum DeviceEvent {
     },
     /// Device list has changed (new device added or removed)
     DeviceListChanged,
+    /// The system default device changed while the recording follows the
+    /// default. `device_name` is the new default; capture should reopen on it.
+    DefaultDeviceChanged {
+        device_name: String,
+        device_type: DeviceMonitorType,
+    },
 }
 
 /// Type of device being monitored
@@ -39,6 +45,8 @@ struct MonitoredDevice {
     device_type: DeviceMonitorType,
     consecutive_missing: u32,
     is_bluetooth: bool,
+    /// The preference is the system default, so capture follows a change of it.
+    follows_default: bool,
 }
 
 impl MonitoredDevice {
@@ -53,7 +61,19 @@ impl MonitoredDevice {
             device_type,
             consecutive_missing: 0,
             is_bluetooth,
+            follows_default: false,
         }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.device_type {
+            DeviceMonitorType::Microphone => "microphone",
+            DeviceMonitorType::SystemAudio => "output",
+        }
+    }
+
+    fn label(&self) -> String {
+        super::device_log::label(self.kind(), &self.name)
     }
 
     /// Get appropriate disconnect threshold based on device type
@@ -117,6 +137,17 @@ impl AudioDeviceMonitor {
         microphone: Option<Arc<AudioDevice>>,
         system_audio: Option<Arc<AudioDevice>>,
     ) -> Result<()> {
+        self.start_monitoring_following(microphone, system_audio, false)
+    }
+
+    /// Start monitoring. With `follow_default_output` the system source
+    /// follows a change of the system default output device.
+    pub fn start_monitoring_following(
+        &mut self,
+        microphone: Option<Arc<AudioDevice>>,
+        system_audio: Option<Arc<AudioDevice>>,
+        follow_default_output: bool,
+    ) -> Result<()> {
         if self.monitor_handle.is_some() {
             warn!("Device monitor already running");
             return Ok(());
@@ -129,23 +160,25 @@ impl AudioDeviceMonitor {
                 mic.name.clone(),
                 DeviceMonitorType::Microphone,
             ));
+            let monitored = monitored_devices.last().unwrap();
             info!(
-                "🔍 Monitoring microphone: '{}' (Bluetooth: {})",
-                mic.name,
-                monitored_devices.last().unwrap().is_bluetooth
+                "🔍 Monitoring {} (Bluetooth: {})",
+                monitored.label(),
+                monitored.is_bluetooth
             );
         }
 
         if let Some(sys) = system_audio {
-            monitored_devices.push(MonitoredDevice::new(
-                sys.name.clone(),
-                DeviceMonitorType::SystemAudio,
-            ));
+            let mut monitored =
+                MonitoredDevice::new(sys.name.clone(), DeviceMonitorType::SystemAudio);
+            monitored.follows_default = follow_default_output;
             info!(
-                "🔍 Monitoring system audio: '{}' (Bluetooth: {})",
-                sys.name,
-                monitored_devices.last().unwrap().is_bluetooth
+                "🔍 Monitoring {} (Bluetooth: {}, follows the default: {})",
+                monitored.label(),
+                monitored.is_bluetooth,
+                monitored.follows_default
             );
+            monitored_devices.push(monitored);
         }
 
         if monitored_devices.is_empty() {
@@ -206,12 +239,25 @@ impl AudioDeviceMonitor {
             // Enumeration can block inside a driver. Stopping the monitor
             // must not wait for that native call or pin the async executor.
             let runtime = tokio::runtime::Handle::current();
-            let scan = tokio::task::spawn_blocking(move || runtime.block_on(list_audio_devices()));
-            let current_devices = match tokio::select! {
+            let follow_default = monitored_devices
+                .iter()
+                .any(|device| device.follows_default);
+            let scan = tokio::task::spawn_blocking(move || {
+                let devices = runtime.block_on(list_audio_devices());
+                let default_output = follow_default
+                    .then(|| {
+                        super::com_anchor::ensure_device_enumerator();
+                        super::devices::default_output_device().ok()
+                    })
+                    .flatten()
+                    .map(|device| device.name);
+                devices.map(|devices| (devices, default_output))
+            });
+            let (current_devices, default_output) = match tokio::select! {
                 _ = stop_signal.notified() => break,
                 result = scan => result,
             } {
-                Ok(Ok(devices)) => devices,
+                Ok(Ok(scan)) => scan,
                 _ => {
                     error!("Failed to list audio devices");
                     continue;
@@ -229,56 +275,12 @@ impl AudioDeviceMonitor {
             }
             last_device_list = current_devices.clone();
 
-            // Check each monitored device
-            for monitored in &mut monitored_devices {
-                let kind = match monitored.device_type {
-                    DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
-                    DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
-                };
-                let device_found = current_devices
-                    .iter()
-                    .any(|device| device.name == monitored.name && device.device_type == kind);
-
-                if device_found {
-                    // Device is present
-                    if monitored.consecutive_missing > 0 {
-                        // Device has reconnected!
-                        info!(
-                            "✅ Device '{}' reconnected after {} missing checks",
-                            monitored.name, monitored.consecutive_missing
-                        );
-
-                        let _ = event_sender.send(DeviceEvent::DeviceReconnected {
-                            device_name: monitored.name.clone(),
-                            device_type: monitored.device_type,
-                        });
-
-                        monitored.consecutive_missing = 0;
-                    }
-                } else {
-                    // Device is missing
-                    monitored.consecutive_missing += 1;
-
-                    debug!(
-                        "⚠️ Device '{}' missing for {} checks (threshold: {})",
-                        monitored.name,
-                        monitored.consecutive_missing,
-                        monitored.disconnect_threshold()
-                    );
-
-                    // Only emit disconnect event once when threshold is reached
-                    if monitored.consecutive_missing == monitored.disconnect_threshold() {
-                        warn!(
-                            "❌ Device '{}' ({:?}) disconnected!",
-                            monitored.name, monitored.device_type
-                        );
-
-                        let _ = event_sender.send(DeviceEvent::DeviceDisconnected {
-                            device_name: monitored.name.clone(),
-                            device_type: monitored.device_type,
-                        });
-                    }
-                }
+            for event in check_devices(
+                &mut monitored_devices,
+                &current_devices,
+                default_output.as_deref(),
+            ) {
+                let _ = event_sender.send(event);
             }
 
             let next_interval = device_check_interval(&monitored_devices);
@@ -288,6 +290,88 @@ impl AudioDeviceMonitor {
             }
         }
     }
+}
+
+/// One monitoring pass: compare the monitored devices with the current list
+/// and, for a device that follows the default, with the current default.
+fn check_devices(
+    monitored_devices: &mut [MonitoredDevice],
+    current_devices: &[AudioDevice],
+    default_output: Option<&str>,
+) -> Vec<DeviceEvent> {
+    let mut events = Vec::new();
+    for monitored in monitored_devices {
+        let kind = match monitored.device_type {
+            DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
+            DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
+        };
+        let present = |name: &str| {
+            current_devices
+                .iter()
+                .any(|device| device.name == name && device.device_type == kind)
+        };
+
+        if monitored.follows_default && monitored.device_type == DeviceMonitorType::SystemAudio {
+            if let Some(default) =
+                default_output.filter(|default| *default != monitored.name && present(default))
+            {
+                info!(
+                    "The default output changed from {} to {}; recording follows it",
+                    monitored.label(),
+                    super::device_log::label(monitored.kind(), default)
+                );
+                monitored.name = default.to_owned();
+                monitored.consecutive_missing = 0;
+                monitored.is_bluetooth =
+                    MonitoredDevice::new(default.to_owned(), monitored.device_type).is_bluetooth;
+                events.push(DeviceEvent::DefaultDeviceChanged {
+                    device_name: monitored.name.clone(),
+                    device_type: monitored.device_type,
+                });
+                continue;
+            }
+        }
+
+        if present(&monitored.name) {
+            // Device is present
+            if monitored.consecutive_missing > 0 {
+                // Device has reconnected!
+                info!(
+                    "✅ {} reconnected after {} missing checks",
+                    monitored.label(),
+                    monitored.consecutive_missing
+                );
+
+                events.push(DeviceEvent::DeviceReconnected {
+                    device_name: monitored.name.clone(),
+                    device_type: monitored.device_type,
+                });
+
+                monitored.consecutive_missing = 0;
+            }
+        } else {
+            // Device is missing
+            monitored.consecutive_missing += 1;
+
+            debug!(
+                "⚠️ {} missing for {} checks (threshold: {})",
+                monitored.label(),
+                monitored.consecutive_missing,
+                monitored.disconnect_threshold()
+            );
+
+            // Only emit disconnect event once when threshold is reached
+            if monitored.consecutive_missing == monitored.disconnect_threshold() {
+                warn!("❌ {} disconnected!", monitored.label());
+
+                events.push(DeviceEvent::DeviceDisconnected {
+                    device_name: monitored.name.clone(),
+                    device_type: monitored.device_type,
+                });
+            }
+        }
+    }
+    events
 }
 
 impl Default for AudioDeviceMonitor {
@@ -335,6 +419,71 @@ mod tests {
         );
         assert!(!builtin.is_bluetooth);
         assert_eq!(builtin.disconnect_threshold(), 2);
+    }
+
+    fn devices(names: &[(&str, super::super::devices::DeviceType)]) -> Vec<AudioDevice> {
+        names
+            .iter()
+            .map(|(name, kind)| AudioDevice::new((*name).to_owned(), kind.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_followed_default_output_switches_once_to_the_new_default() {
+        use super::super::devices::DeviceType::Output;
+        let mut monitored = [MonitoredDevice::new(
+            "Synthetic speakers".into(),
+            DeviceMonitorType::SystemAudio,
+        )];
+        monitored[0].follows_default = true;
+        let current = devices(&[
+            ("Synthetic speakers", Output),
+            ("Synthetic headset", Output),
+        ]);
+
+        assert!(check_devices(&mut monitored, &current, Some("Synthetic speakers")).is_empty());
+        let events = check_devices(&mut monitored, &current, Some("Synthetic headset"));
+        assert!(matches!(
+            events.as_slice(),
+            [DeviceEvent::DefaultDeviceChanged { device_name, device_type: DeviceMonitorType::SystemAudio }]
+                if device_name == "Synthetic headset"
+        ));
+        // Followed once: the next pass sees the same default and stays quiet.
+        assert!(check_devices(&mut monitored, &current, Some("Synthetic headset")).is_empty());
+
+        // The headset disappears and Windows falls back to the speakers: the
+        // switch replaces a disconnect of the headset.
+        let current = devices(&[("Synthetic speakers", Output)]);
+        let events = check_devices(&mut monitored, &current, Some("Synthetic speakers"));
+        assert!(matches!(
+            events.as_slice(),
+            [DeviceEvent::DefaultDeviceChanged { device_name, .. }] if device_name == "Synthetic speakers"
+        ));
+    }
+
+    #[test]
+    fn a_named_output_or_an_absent_default_is_not_followed() {
+        use super::super::devices::DeviceType::Output;
+        let current = devices(&[
+            ("Synthetic speakers", Output),
+            ("Synthetic headset", Output),
+        ]);
+        let mut named = [MonitoredDevice::new(
+            "Synthetic speakers".into(),
+            DeviceMonitorType::SystemAudio,
+        )];
+        assert!(check_devices(&mut named, &current, Some("Synthetic headset")).is_empty());
+        assert_eq!(named[0].name, "Synthetic speakers");
+
+        let mut following = [MonitoredDevice::new(
+            "Synthetic speakers".into(),
+            DeviceMonitorType::SystemAudio,
+        )];
+        following[0].follows_default = true;
+        // A default that is not in the device list yet is not opened.
+        assert!(check_devices(&mut following, &current, Some("Not listed yet")).is_empty());
+        assert!(check_devices(&mut following, &current, None).is_empty());
+        assert_eq!(following[0].name, "Synthetic speakers");
     }
 
     #[tokio::test]

@@ -210,7 +210,7 @@ function summaryPanel(t, initial = {}) {
     '@/components/LanguagePickerPopover': stubs('LanguagePickerPopover'), '@/hooks/useRecentLanguages': { useRecentLanguages: () => ({ addRecent() {} }) },
     '@/components/ui/input': stubs('Input'), '@/components/ui/button': stubs('Button'), '@/components/ui/textarea': stubs('Textarea'),
     '@/components/ui/tooltip': stubs('Tooltip TooltipTrigger TooltipContent'), '@/components/ui/popover': stubs('Popover PopoverTrigger PopoverContent'),
-    '@/components/ui/dialog': dialogs, '@/components/ui/progress': stubs('Progress'),
+    '@/components/ui/dialog': dialogs, '@/components/ui/progress': stubs('Progress'), '@/components/ui/dropdown-menu': stubs('DropdownMenuItem'),
     '@/lib/summary-language-preferences': { readMeetingSummaryLanguage: async () => ({ language: null, storage: 'metadata' }) },
     '@/lib/summary-find': { collectSummaryRanges: (root, query) => root.ranges.filter(range => range.label.includes(query)) },
     sonner: { toast: { success() {}, error() {} } },
@@ -328,6 +328,8 @@ test('the meeting header overflow is the single recording-folder action', () => 
     './MeetingExportButtons': stubs('MeetingExportButtons'), './ReviewedActions': stubs('ReviewedActions'), './FollowUpEmail': stubs('FollowUpEmail'),
     './SeriesPreparation': stubs('SavedSeriesReview'), '@/components/ui/dropdown-menu': dropdown, '@/components/ui/button': stubs('Button'),
     '@/services/meetingActionsService': { getMeetingActionsOverview: async () => null },
+    '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+    '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
   });
   const { SummaryUpdaterButtonGroup } = loadTsModule('src/components/MeetingDetails/SummaryUpdaterButtonGroup.tsx', {
     'react/jsx-runtime': { jsx, jsxs: jsx }, '@/components/ui/dropdown-menu': dropdown,

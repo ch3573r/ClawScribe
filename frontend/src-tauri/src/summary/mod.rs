@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod automatic;
-mod request_config;
+pub(crate) mod request_config;
 
 /// Custom OpenAI-compatible endpoint configuration
 /// Stored as JSON in the database and used for connecting to any OpenAI-compatible API server
@@ -56,6 +56,7 @@ pub mod antigravity_provider;
 mod chunking;
 pub mod claude_code_provider;
 mod cli_process;
+pub(crate) mod cli_scratch;
 pub mod codex_provider;
 pub mod commands;
 pub mod edit_exit;

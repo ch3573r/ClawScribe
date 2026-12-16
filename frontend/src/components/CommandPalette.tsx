@@ -16,6 +16,7 @@ import { transcriptPassageUrl } from "@/lib/knowledge-navigation";
 import { libraryScope } from "@/lib/knowledge-state";
 import { meetingActionUrl, type OpenActionRow } from "@/lib/meeting-follow-through";
 import { knowledgeService } from "@/services/knowledgeService";
+import { displayMeetingTitle } from "@/lib/meeting-title";
 
 const wholeLibrary = libraryScope([], true, { tags: [], untagged: false, mode: "any" });
 const maxResults = 8;
@@ -109,7 +110,7 @@ export function CommandPalette() {
               onSelect={() => choose(() => {
                 setCurrentMeeting(meeting);
                 router.push(`/meeting-details?${new URLSearchParams({ id: meeting.id })}`);
-              })}><FileText aria-hidden="true" /><span className="truncate">{meeting.title}</span></CommandItem>)}
+              })}><FileText aria-hidden="true" /><span className="truncate">{displayMeetingTitle(meeting.title)}</span></CommandItem>)}
           </CommandGroup>}
           {!!data?.passages.length && <CommandGroup heading="Transcript passages">
             {data.passages.map(passage => <CommandItem key={passage.evidence.chunk_id} value={`passage:${passage.evidence.chunk_id}`}
@@ -129,7 +130,7 @@ export function CommandPalette() {
                 router.push(meetingActionUrl(row.meetingId, row.action.id, false));
               })}>
               <CalendarCheck aria-hidden="true" /><span className="min-w-0"><span className="block truncate">{row.action.title}</span>
-                <span className="block truncate text-xs text-muted-foreground">{row.meetingTitle}</span></span>
+                <span className="block truncate text-xs text-muted-foreground">{row.action.suggested && "Suggested · "}{displayMeetingTitle(row.meetingTitle)}</span></span>
             </CommandItem>)}
           </CommandGroup>}
           {sections.length > 0 && <CommandGroup heading="Settings">

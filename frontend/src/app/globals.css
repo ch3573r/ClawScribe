@@ -143,12 +143,19 @@
     --font-reading: var(--font-app-sans);
     --titlebar-height: 26px;
     /* Primary-action gradient, derived from the chosen accent so it follows the
-       accent picker (bold, but the switches still matter). color-mix needs a
-       modern webview — WebView2 / WKGTK both qualify. */
+       accent picker (bold, but the switches still matter). It runs from the
+       accent away from its text colour: lighter under dark text, darker under
+       light text, so the label keeps 4.5:1 across the whole fill. The accent
+       picker sets these for accents with light text. color-mix needs a modern
+       webview — WebView2 / WKGTK both qualify. */
+    --primary-fill-shade: white;
+    --primary-fill-from: 18%;
+    --primary-fill-to: 0%;
+    --primary-hover-filter: brightness(1.08);
     --accent-gradient: linear-gradient(
       145deg,
-      color-mix(in oklab, hsl(var(--primary)), white 14%),
-      color-mix(in oklab, hsl(var(--primary)), black 16%)
+      color-mix(in oklab, hsl(var(--primary)), var(--primary-fill-shade) var(--primary-fill-from)),
+      color-mix(in oklab, hsl(var(--primary)), var(--primary-fill-shade) var(--primary-fill-to))
     );
 
     /* Light: a crisp cool-white instrument surface, not flat grey. The accent

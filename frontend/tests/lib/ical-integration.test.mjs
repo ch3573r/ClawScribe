@@ -164,6 +164,7 @@ test('Home offers an imported event for the next recording with Microsoft discon
     '@/components/MeetingDetails/SeriesPreparation': { UpcomingSeriesPreparation: 'PreparationBrief' },
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react': {}, sonner: { toast: { error() {} } },
     '@/components/ui/button': { Button: 'button' }, '@/lib/openExternal': {},
+    '@/components/ui/tooltip': { Tooltip: 'tooltip', TooltipTrigger: 'tooltip-trigger', TooltipContent: 'tooltip-content' },
     '@/hooks/useICalendar': { useICalendar: () => ({ events: [event], sources: [calendar] }) },
     '@/hooks/usePendingCalendar': { useNextCalendarChoice: () => ({ link: null }) },
     '@/lib/meetingCalendar': { ...loadTsModule('src/lib/meetingCalendar.ts'), setPendingCalendar: link => selected.push(link) },

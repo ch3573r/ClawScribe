@@ -29,6 +29,8 @@ const primitives = {
   './ReviewedActions': { ReviewedActions: 'reviewed-actions' },
   './SeriesPreparation': { SavedSeriesReview: 'series-review' },
   './FollowUpEmail': { FollowUpEmail: 'follow-up-email' },
+  '@/components/KeepOnThisPc': { KeepOnThisPcSwitch: 'keep-on-this-pc', KeepOnThisPcNote: 'keep-on-this-pc-note' },
+  '@/hooks/useMeetingLocalOnly': { useMeetingLocalOnly: () => ({ state: null, saving: false, saveError: null, setKeep: async () => true, retry() {} }) },
   './SavedLiveAnswers': { SavedLiveAnswers: 'saved-live-answers' },
   './MeetingChat': { MeetingChat: 'meeting-chat' },
   './SummarySources': { SummarySources: 'summary-sources' },
@@ -82,10 +84,10 @@ test('Rename retains title focus after overflow closes and normal dismissal stil
   headerHooks.unmount(); titleHooks.unmount();
 });
 
-test('the saved header shows counted actions, flags suggestions, and restores pill focus', async () => {
+test('the saved header shows counted and suggested actions, and restores pill focus', async () => {
   const hooks = createHookHarness();
   const listeners = new Map();
-  let status = { openCount: 2, hasSuggestions: true };
+  let status = { openCount: 2, hasSuggestions: true, suggestedCount: 3 };
   const { MeetingHeader } = loadTsModule('src/components/MeetingDetails/MeetingHeader.tsx', {
     ...primitives,
     react: hooks.react,
@@ -107,8 +109,9 @@ test('the saved header shows counted actions, flags suggestions, and restores pi
   await flush();
   tree = render();
   const pill = tree.find(node => node.props?.['aria-haspopup'] === 'dialog');
-  assert.equal(text(pill), 'Actions (2)');
-  assert.equal(pill.props['aria-label'], 'Actions (2), new summary suggestions');
+  assert.equal(text(pill), 'Actions (2) · 3 suggested');
+  assert.equal(pill.props['aria-label'], 'Actions (2), 3 suggested');
+  assert.equal(tree.some(node => node.type === 'span' && /rounded-full/.test(node.props.className ?? '')), false, 'the count replaces the unexplained dot');
   let focused = false;
   pill.props.ref.current = { focus() { focused = true; } };
   pill.props.onClick();
@@ -128,10 +131,10 @@ test('the saved header shows counted actions, flags suggestions, and restores pi
   render();
   assert.equal(review().open, true);
   assert.equal(review().targetActionId, 'marked-task');
-  status = { openCount: 3, hasSuggestions: false };
+  status = { openCount: 3, hasSuggestions: false, suggestedCount: 0 };
   listeners.get('reviewed-actions-changed')({ payload: 'another-meeting' });
   await flush();
-  assert.equal(render().find(node => node.props?.['aria-haspopup'] === 'dialog').props['aria-label'], 'Actions (2), new summary suggestions');
+  assert.equal(render().find(node => node.props?.['aria-haspopup'] === 'dialog').props['aria-label'], 'Actions (2), 3 suggested');
   listeners.get('reviewed-actions-changed')({ payload: 'example' });
   await flush();
   assert.equal(render().find(node => node.props?.['aria-haspopup'] === 'dialog').props['aria-label'], 'Actions (3)');

@@ -24,6 +24,12 @@ pub(crate) struct ArchiveRow {
     capture_incomplete: bool,
     recording_files_incomplete: bool,
     recovery_files_elsewhere: bool,
+    // Total lost capture time in ms; absent for recordings saved before it was stored.
+    capture_lost_ms: Option<i64>,
+    // Capture was incomplete for a reason other than counted sample loss.
+    capture_other_gaps: bool,
+    // Someone marked this meeting's capture problems as reviewed.
+    capture_reviewed: bool,
     pending_file_sync: bool,
     // Source of the saved audio when known.
     recording_source: Option<String>,
@@ -50,6 +56,12 @@ async fn archive_rows(pool: &SqlitePool) -> Result<Vec<ArchiveRow>, String> {
                 COALESCE(o.capture_incomplete, 0) AS capture_incomplete,
                 COALESCE(o.recording_files_incomplete, 0) AS recording_files_incomplete,
                 COALESCE(o.recovery_files_elsewhere, 0) AS recovery_files_elsewhere,
+                CASE WHEN json_valid(o.capture_details)
+                     THEN json_extract(o.capture_details, '$.lost_ms') END AS capture_lost_ms,
+                CASE WHEN json_valid(o.capture_details)
+                     THEN COALESCE(json_extract(o.capture_details, '$.other_capture_gaps'), 0)
+                     ELSE 0 END AS capture_other_gaps,
+                o.capture_reviewed_at IS NOT NULL AS capture_reviewed,
                 EXISTS(SELECT 1 FROM transcript_file_sync f WHERE f.meeting_id = m.id) AS pending_file_sync,
                 m.recording_source,
                 m.recording_duration_s AS duration_seconds,
@@ -91,6 +103,54 @@ pub(crate) async fn list_archive_rows(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn archive_rows_carry_capture_loss_amount_other_gaps_and_review() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        for id in ["legacy", "small", "other", "damaged", "clean"] {
+            sqlx::query(
+                "INSERT INTO meetings (id,title,created_at,updated_at)
+                        VALUES (?,'Saved meeting','2024-01-01','2024-01-01')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(
+            r#"INSERT INTO recording_outcomes (meeting_id, capture_incomplete, capture_details, capture_reviewed_at) VALUES
+            ('legacy', 1, '{"dropped_samples":788}', NULL),
+            ('small', 1, '{"dropped_samples":178,"lost_ms":4,"other_capture_gaps":false}', '2026-12-16T10:00:00+00:00'),
+            ('other', 1, '{"dropped_samples":0,"lost_ms":0,"other_capture_gaps":true}', NULL),
+            ('damaged', 1, 'not json', NULL);"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let value = serde_json::to_value(archive_rows(&pool).await.unwrap()).unwrap();
+        let row = |id: &str| {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let fields = |id: &str| {
+            let row = row(id);
+            (
+                row["capture_lost_ms"].clone(),
+                row["capture_other_gaps"].clone(),
+                row["capture_reviewed"].clone(),
+            )
+        };
+        assert_eq!(fields("legacy"), (json!(null), json!(false), json!(false)));
+        assert_eq!(fields("small"), (json!(4), json!(false), json!(true)));
+        assert_eq!(fields("other"), (json!(0), json!(true), json!(false)));
+        assert_eq!(fields("damaged"), (json!(null), json!(false), json!(false)));
+        assert_eq!(fields("clean"), (json!(null), json!(false), json!(false)));
+    }
 
     #[tokio::test]
     async fn archive_series_uses_stable_calendar_identity_without_exposing_the_saved_link() {

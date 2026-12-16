@@ -1059,3 +1059,109 @@ async fn two_source_capture_quality() -> Result<()> {
     }
     Ok(())
 }
+/// 16 kHz mono PCM16 WAV, as written by Windows speech synthesis.
+fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    let mut offset = 12;
+    while offset + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into()?) as usize;
+        if &bytes[offset..offset + 4] == b"data" {
+            let end = (offset + 8 + len).min(bytes.len());
+            return Ok(pcm(&bytes[offset + 8..end], 1.0));
+        }
+        offset += 8 + len + (len & 1);
+    }
+    anyhow::bail!("No PCM data in fixture")
+}
+
+/// Short replies after a question, through the live VAD settings and the
+/// real Parakeet model. Set CLAWSCRIBE_VAD_CLIPS to a folder of 16 kHz mono
+/// WAV clips (`<lang>_question.wav`, `<lang>_<reply>.wav`) and
+/// CLAWSCRIBE_AUDIO_BENCH_MODEL to a Parakeet int8 model folder.
+#[test]
+#[ignore = "requires a local Parakeet model and synthetic speech clips"]
+fn short_reply_transcription_probe() -> Result<()> {
+    let folder = PathBuf::from(
+        std::env::var_os("CLAWSCRIBE_VAD_CLIPS").context("Set CLAWSCRIBE_VAD_CLIPS")?,
+    );
+    let model_dir = PathBuf::from(
+        std::env::var_os("CLAWSCRIBE_AUDIO_BENCH_MODEL")
+            .context("Set CLAWSCRIBE_AUDIO_BENCH_MODEL")?,
+    );
+    let mut model = ParakeetModel::new(&model_dir, Some("int8"), false)?;
+    let mut names: Vec<_> = std::fs::read_dir(&folder)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".wav") && !name.contains("question"))
+        .collect();
+    names.sort();
+    let upsample = |samples: &[f32]| -> Vec<f32> {
+        (0..samples.len() * 3)
+            .map(|index| {
+                let first = samples[index / 3];
+                let next = samples.get(index / 3 + 1).copied().unwrap_or(0.0);
+                first + (next - first) * (index % 3) as f32 / 3.0
+            })
+            .collect()
+    };
+    let mut seed = 7u32;
+    let mut noise = |samples: usize| -> Vec<f32> {
+        (0..samples)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002
+            })
+            .collect()
+    };
+    for name in &names {
+        let reply_16k = read_wav_16k(&folder.join(name))?;
+        let alone = model.transcribe_samples_with_retry(reply_16k.clone(), &|| false)?;
+        let question = upsample(&read_wav_16k(
+            &folder.join(format!("{}_question.wav", &name[..2])),
+        )?);
+        let reply = upsample(&reply_16k);
+        for at_stop in [false, true] {
+            let mut stream = noise(48_000);
+            stream.extend(question.iter());
+            stream.extend(noise(57_600));
+            let reply_start = stream.len() as f64 / 48.0;
+            let reply_noise = noise(reply.len());
+            stream.extend(
+                reply
+                    .iter()
+                    .zip(reply_noise)
+                    .map(|(sample, noise)| sample + noise),
+            );
+            let reply_end = stream.len() as f64 / 48.0;
+            stream.extend(noise(if at_stop { 4_800 } else { 96_000 }));
+            let mut vad = ContinuousVadProcessor::new_with_max_segment_duration(
+                RATE as u32,
+                LIVE_VAD_REDEMPTION_MS,
+                Some(live_max_segment_ms_for_provider("parakeet")),
+            )?;
+            let mut segments = Vec::new();
+            for window in stream.chunks(RATE * 600 / 1_000) {
+                segments.extend(vad.process_audio(window)?);
+            }
+            segments.extend(vad.flush()?);
+            let mut texts = Vec::new();
+            for segment in segments
+                .into_iter()
+                .filter(|segment| segment.samples.len() >= 800)
+                .filter(|segment| {
+                    segment.end_timestamp_ms > reply_start && segment.start_timestamp_ms < reply_end
+                })
+            {
+                let seconds = segment.samples.len() as f64 / 16_000.0;
+                let text = model
+                    .transcribe_samples_with_retry(segment.samples, &|| false)?
+                    .text;
+                texts.push(format!("{seconds:.2}s {:?}", text.trim()));
+            }
+            println!(
+                "{name} at_stop={at_stop} alone={:?} live={texts:?}",
+                alone.text.trim()
+            );
+        }
+    }
+    Ok(())
+}

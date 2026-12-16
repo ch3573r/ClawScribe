@@ -19,7 +19,8 @@ import { usePreferenceConfig, type NotificationSettings } from "@/contexts/Confi
 import { AUTO_UPDATE_CHECK_CHANGED_EVENT, loadAutoUpdateCheckEnabled, setAutoUpdateCheckEnabled } from "@/lib/updatePreferences";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 import { useInterruptedRecordings } from "@/hooks/useInterruptedRecordings";
-import { RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from "@/lib/interruptedRecordings";
+import { describeScanCoverage, requestInterruptedRecordings } from "@/lib/interruptedRecordings";
+import { ScanCoverageText, THOROUGH_SCAN_TEXT } from "./TranscriptRecovery/ScanCoverageText";
 
 type FolderKind = "database" | "models" | "recordings";
 type CloseButton = "tray" | "quit";
@@ -69,8 +70,9 @@ export function PreferenceSettings() {
   const recordingState = useRecordingState();
   const interrupted = useInterruptedRecordings(!recordingState.isStarting && !recordingState.isStopping
     && !recordingState.isProcessing && !recordingState.isSaving);
+  const scanCoverageShown = !interrupted.scanFailed && describeScanCoverage(interrupted.coverage) !== null;
   const reviewInterrupted = (includeKept = false) => {
-    try { sessionStorage.setItem(RECOVERY_OPEN_REQUEST, includeKept ? RECOVERY_OPEN_ALL : "true"); } catch { /* the home page still offers them on start */ }
+    requestInterruptedRecordings(includeKept);
     router.push("/");
   };
 
@@ -303,15 +305,22 @@ export function PreferenceSettings() {
           <LibraryBackup />
         </SettingsRow>
         {locationsUnavailable && <NoteRow tone="muted">The database and model locations could not be read.</NoteRow>}
-        {(interrupted.scanFailed || interrupted.hasUnverifiedFolders || interrupted.waitingForAudio) && (
-          <SettingsRow title="Recovery scan" description={interrupted.scanFailed
-            ? "The recovery scan failed. Your drafts are kept."
-            : interrupted.hasUnverifiedFolders
-              ? "Some recording folders could not be verified. Reconnect the recordings location if needed, then retry."
-              : "Check for audio from recordings whose transcripts you saved."}>
-            <Button type="button" variant="outline" size="sm" disabled={interrupted.loading} onClick={interrupted.refresh}>
-              {interrupted.loading ? 'Checking…' : 'Retry scan'}
-            </Button>
+        {(interrupted.scanFailed || interrupted.hasUnverifiedFolders || interrupted.waitingForAudio || scanCoverageShown || interrupted.thoroughScanning) && (
+          <SettingsRow title="Recovery scan" description={interrupted.thoroughScanning ? THOROUGH_SCAN_TEXT : <>
+            {interrupted.scanFailed
+              ? "The recovery scan failed. Your drafts are kept."
+              : interrupted.hasUnverifiedFolders
+                ? "Some recording folders could not be verified. Reconnect the recordings location if needed, then retry."
+                : scanCoverageShown ? null : "Check for audio from recordings whose transcripts you saved."}
+            {scanCoverageShown && <ScanCoverageText coverage={interrupted.coverage} />}
+          </>}>
+            {scanCoverageShown || interrupted.thoroughScanning
+              ? <Button type="button" variant="outline" size="sm" disabled={interrupted.loading} onClick={interrupted.scanAgain}>
+                {interrupted.thoroughScanning ? "Scanning…" : "Scan again"}
+              </Button>
+              : <Button type="button" variant="outline" size="sm" disabled={interrupted.loading} onClick={interrupted.refresh}>
+                {interrupted.loading ? 'Checking…' : 'Retry scan'}
+              </Button>}
           </SettingsRow>
         )}
         {(interrupted.count > 0 || interrupted.keptCount > 0) && (

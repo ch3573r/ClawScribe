@@ -22,8 +22,10 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import type { TranscriptPreview } from '@/services/indexedDBService';
 import { errorText } from '@/lib/errorText';
-import { describeDuration, describeSize, hasStableRecordingId, type OfflineTranscriptSaveResult, type RecoveryCandidate } from '@/lib/interruptedRecordings';
+import { audioActionError } from '@/lib/audio-saving';
+import { describeDuration, describeScanCoverage, describeSize, hasStableRecordingId, type DiskScan, type OfflineTranscriptSaveResult, type RecoveryCandidate } from '@/lib/interruptedRecordings';
 import { cn } from '@/lib/utils';
+import { ScanCoverageText, THOROUGH_SCAN_TEXT } from './ScanCoverageText';
 
 interface TranscriptRecoveryProps {
   isOpen: boolean;
@@ -33,8 +35,14 @@ interface TranscriptRecoveryProps {
   isScanning: boolean;
   scanFailed: boolean;
   hasUnverifiedFolders: boolean;
+  /** What the last scan did not look at. */
+  scanCoverage?: Pick<DiskScan, 'truncated' | 'incomplete' | 'unreachableRoots'> | null;
+  /** The running scan is the wider one started by Scan again. */
+  isThoroughScan?: boolean;
   onRetryScan: () => void;
-  onRecover: (meetingId: string) => Promise<unknown>;
+  /** Scan again with wider limits (up to 30 seconds). */
+  onScanAgain?: () => void;
+  onRecover: (meetingId: string, options?: { transcriptOnly?: boolean }) => Promise<unknown>;
   onDelete: (meetingId: string) => Promise<void>;
   /** "Keep, do not ask again" for a recording found on disk. */
   onKeep?: (meetingId: string) => Promise<void>;
@@ -50,7 +58,10 @@ export function TranscriptRecovery({
   isScanning,
   scanFailed,
   hasUnverifiedFolders,
+  scanCoverage,
+  isThoroughScan = false,
   onRetryScan,
+  onScanAgain,
   onRecover,
   onDelete,
   onKeep,
@@ -64,6 +75,9 @@ export function TranscriptRecovery({
   const isLoadingPreview = !!selectedMeetingId && preview?.meetingId !== selectedMeetingId;
   const previewTranscripts = preview?.meetingId === selectedMeetingId ? preview.rows : [];
   const [isRecovering, setIsRecovering] = useState(false);
+  // The last failed recovery attempt, shown with the meeting it belongs to.
+  const [failure, setFailure] = useState<{ meetingId: string; message: string } | null>(null);
+  const [savingWithoutAudio, setSavingWithoutAudio] = useState(false);
   const recovering = useRef(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isSavingTranscript, setIsSavingTranscript] = useState(false);
@@ -79,6 +93,7 @@ export function TranscriptRecovery({
     if (!isOpen) {
       setRequestedMeetingId(null);
       setPreview(null);
+      setFailure(null);
     }
   }, [isOpen]);
 
@@ -97,21 +112,26 @@ export function TranscriptRecovery({
     return () => { active = false; };
   }, [isOpen, selectedMeetingId, onLoadPreview]);
 
-  const handleRecover = async () => {
+  const handleRecover = async (transcriptOnly = false) => {
     if (!selectedMeetingId || busy || recovering.current) return;
 
     recovering.current = true;
     setIsRecovering(true);
+    setSavingWithoutAudio(transcriptOnly);
     try {
-      await onRecover(selectedMeetingId);
+      await (transcriptOnly ? onRecover(selectedMeetingId, { transcriptOnly: true }) : onRecover(selectedMeetingId));
+      setFailure(null);
     } catch (error) {
       console.error('Meeting recovery failed:', error);
-      toast.error('Could not recover the meeting. Your recovery data is still available. Try again.', {
-        description: errorText(error),
+      // The core's message names the cause; it stays visible beside Retry.
+      setFailure({
+        meetingId: selectedMeetingId,
+        message: errorText(error, 'Could not recover the meeting. Your recovery data is still available. Try again.'),
       });
     } finally {
       recovering.current = false;
       setIsRecovering(false);
+      setSavingWithoutAudio(false);
     }
   };
 
@@ -158,7 +178,8 @@ export function TranscriptRecovery({
       setPreview(null);
     } catch (error) {
       console.error('Meeting recovery deletion failed:', error);
-      toast.error('Could not delete the meeting. Try again.');
+      // The core's "still being saved" answer is shown as it is.
+      toast.error(audioActionError(error, 'Could not delete the meeting. Try again.'));
     } finally {
       setIsDeleting(false);
     }
@@ -173,6 +194,18 @@ export function TranscriptRecovery({
   const deleteBlocked = !!selectedMeeting?.disk?.registeredMeetingId;
   const folderUnverified = selectedMeeting?.folderUnverified === true;
   const canSaveToLibrary = folderUnverified && hasStableRecordingId(selectedMeeting.meetingId);
+  const selectedFailure = failure && failure.meetingId === selectedMeetingId ? failure.message : null;
+  const hasTranscript = !!selectedMeeting && (selectedMeeting.transcriptCount > 0 ||
+    (preview?.meetingId === selectedMeetingId && preview?.hasTranscript === true));
+  // After a failed attempt, the transcript can be saved on its own. A meeting
+  // already in the library only needs its audio repaired.
+  const offerTranscriptOnly = !!selectedFailure && hasTranscript && !folderUnverified && !deleteBlocked;
+  const coverageShown = !scanFailed && !!describeScanCoverage(scanCoverage);
+  const scanAgainButton = onScanAgain && (
+    <Button variant="outline" size="sm" onClick={onScanAgain} disabled={busy || isScanning}>
+      {isThoroughScan ? 'Scanning…' : 'Scan again'}
+    </Button>
+  );
 
   if (isScanning || recoverableMeetings.length === 0) {
     return (
@@ -181,13 +214,19 @@ export function TranscriptRecovery({
           <DialogHeader>
             <DialogTitle>Interrupted recordings</DialogTitle>
             <DialogDescription role={scanFailed && !isScanning ? 'alert' : 'status'}>
-              {isScanning ? 'Checking for interrupted recordings…' : scanFailed
+              {isScanning ? (isThoroughScan ? THOROUGH_SCAN_TEXT : 'Checking for interrupted recordings…') : scanFailed
                 ? 'The recovery scan failed. Try again. Your drafts are kept.'
                 : 'No interrupted recordings found.'}
             </DialogDescription>
           </DialogHeader>
+          {!isScanning && coverageShown && (
+            <p role="status" className="text-sm text-muted-foreground">
+              <ScanCoverageText coverage={scanCoverage} />
+            </p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={onClose}>Close</Button>
+            {!isScanning && coverageShown && scanAgainButton}
             {scanFailed && !isScanning && <Button onClick={onRetryScan}>Retry scan</Button>}
           </DialogFooter>
         </DialogContent>
@@ -210,6 +249,14 @@ export function TranscriptRecovery({
                 {scanFailed ? 'The recovery scan failed. Your drafts are kept.' : 'Some folders could not be verified. Reconnect the recordings location if needed, then retry.'}
               </p>
               <Button variant="outline" size="sm" onClick={onRetryScan} disabled={busy}>Retry scan</Button>
+            </div>
+          )}
+          {coverageShown && (
+            <div className="flex items-center justify-between gap-3">
+              <p role="status" className="min-w-0 text-sm text-muted-foreground">
+                <ScanCoverageText coverage={scanCoverage} />
+              </p>
+              {scanAgainButton}
             </div>
           )}
         </DialogHeader>
@@ -310,6 +357,9 @@ export function TranscriptRecovery({
                         {selectedMeeting.disk.reason}{diskDetails ? ` (${diskDetails})` : ''}
                         {deleteBlocked ? '. It is saved in your library.' : ''}
                       </p>
+                    )}
+                    {selectedFailure && (
+                      <p role="alert" className="text-sm text-destructive mt-2 break-words">{selectedFailure}</p>
                     )}
                   </div>
 
@@ -425,11 +475,16 @@ export function TranscriptRecovery({
                   </>
                 )}
               </Button>
+              {offerTranscriptOnly && (
+                <Button variant="outline" onClick={() => handleRecover(true)} disabled={busy}>
+                  {savingWithoutAudio ? 'Saving transcript…' : 'Save transcript without audio'}
+                </Button>
+              )}
               <Button
-                onClick={handleRecover}
+                onClick={() => handleRecover()}
                 disabled={!selectedMeetingId || busy}
               >
-                {isRecovering ? (
+                {isRecovering && !savingWithoutAudio ? (
                   <>
                     <CheckCircle2 className="w-4 h-4 mr-2 animate-spin" />
                     Recovering…
@@ -437,7 +492,7 @@ export function TranscriptRecovery({
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4 mr-2" />
-                    Recover
+                    {selectedFailure ? 'Retry' : 'Recover'}
                   </>
                 )}
               </Button>

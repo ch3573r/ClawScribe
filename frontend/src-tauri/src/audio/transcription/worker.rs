@@ -381,9 +381,15 @@ pub fn start_transcription_task<R: Runtime>(
                                 ""
                             };
 
-                            // Transcribe with provider-agnostic approach
-                            match transcribe_chunk_with_provider(&engine_clone, chunk, language, &live_sink.capture)
-                                .await
+                            // Transcribe with provider-agnostic approach. A segment
+                            // that fails or comes back incomplete is tried once
+                            // more from the same audio before it counts as failed.
+                            let (result, _retried) = transcribe_with_one_retry(
+                                || transcribe_chunk_with_provider(&engine_clone, &chunk, language.clone(), &live_sink.capture),
+                                || cancellation.is_cancelled(),
+                            )
+                            .await;
+                            match result
                             {
                                 Ok((
                                     mut transcript,
@@ -671,13 +677,9 @@ impl SegmentFailureNotice {
     }
 }
 
-/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-async fn transcribe_chunk_with_provider(
-    engine: &TranscriptionEngine,
-    chunk: AudioChunk,
-    language: Option<String>,
-    capture: &crate::audio::recording_state::RecordingState,
-) -> std::result::Result<
+/// A live segment's result: text, confidence, partial flag, word timings and
+/// a detected language.
+type SegmentResult = std::result::Result<
     (
         String,
         Option<f32>,
@@ -686,7 +688,57 @@ async fn transcribe_chunk_with_provider(
         Option<&'static str>,
     ),
     TranscriptionError,
-> {
+>;
+
+/// Whether a segment result is worth one more attempt from the same audio.
+/// Too-short audio, a missing model or an unsupported language fail the same
+/// way again; an engine failure or an incomplete result may not.
+fn segment_needs_retry(result: &SegmentResult) -> bool {
+    match result {
+        Ok((_, _, is_partial, _, _)) => *is_partial,
+        Err(TranscriptionError::EngineFailed(_)) => true,
+        Err(_) => false,
+    }
+}
+
+/// Run a segment's transcription and, when it failed or came back incomplete,
+/// once more. Returns the final result and whether a retry ran.
+async fn transcribe_with_one_retry<F, Fut>(
+    mut attempt: F,
+    cancelled: impl Fn() -> bool,
+) -> (SegmentResult, bool)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = SegmentResult>,
+{
+    let first = attempt().await;
+    if !segment_needs_retry(&first) || cancelled() {
+        return (first, false);
+    }
+    let second = attempt().await;
+    // A retry must not erase words the first attempt recognised: when the
+    // retry yields no text, the incomplete first result is kept as it is.
+    let has_text =
+        |result: &SegmentResult| matches!(result, Ok((text, ..)) if !text.trim().is_empty());
+    if has_text(&first) && !has_text(&second) {
+        warn!("A speech segment's retry gave no text; its incomplete first result is kept");
+        return (first, true);
+    }
+    if segment_needs_retry(&second) {
+        warn!("A speech segment failed again on its retry");
+    } else {
+        info!("A speech segment succeeded on its retry");
+    }
+    (second, true)
+}
+
+/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
+async fn transcribe_chunk_with_provider(
+    engine: &TranscriptionEngine,
+    chunk: &AudioChunk,
+    language: Option<String>,
+    capture: &crate::audio::recording_state::RecordingState,
+) -> SegmentResult {
     let chunk_start_time = chunk.timestamp;
     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
     let chunk_end_time = chunk_start_time + chunk_duration;
@@ -695,7 +747,7 @@ async fn transcribe_chunk_with_provider(
     let transcription_data = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
     } else {
-        chunk.data
+        chunk.data.clone()
     };
 
     // Skip VAD processing here since the pipeline already extracted speech using VAD
@@ -998,6 +1050,93 @@ mod metrics_lifecycle_tests {
             .format("%H:%M:%S")
             .to_string();
         assert_eq!(format_timestamp_at(instant), expected);
+    }
+
+    fn complete(text: &str) -> SegmentResult {
+        Ok((text.to_owned(), None, false, None, None))
+    }
+
+    async fn run_attempts(
+        results: Vec<SegmentResult>,
+        cancelled: bool,
+    ) -> (SegmentResult, bool, usize) {
+        let results = StdMutex::new(results.into_iter());
+        let calls = AtomicU64::new(0);
+        let (result, retried) = transcribe_with_one_retry(
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let next = results.lock().unwrap().next().expect("an attempt result");
+                async move { next }
+            },
+            || cancelled,
+        )
+        .await;
+        (result, retried, calls.load(Ordering::SeqCst) as usize)
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_fails_once_is_retried_and_its_text_kept() {
+        let failure = || Err(TranscriptionError::EngineFailed("Synthetic failure".into()));
+        let (result, retried, calls) =
+            run_attempts(vec![failure(), complete("Synthetic words")], false).await;
+        assert!(retried);
+        assert_eq!(calls, 2);
+        let (text, _, partial, _, _) = result.expect("the retry result is used");
+        assert_eq!(text, "Synthetic words");
+        assert!(!partial);
+
+        // An incomplete first result is retried the same way.
+        let incomplete = Ok(("Synth".to_owned(), None, true, None, None));
+        let (result, retried, _) =
+            run_attempts(vec![incomplete, complete("Synthetic words")], false).await;
+        assert!(retried && !segment_needs_retry(&result));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_result_survives_a_retry_without_text() {
+        let incomplete = || -> SegmentResult { Ok(("Synth".to_owned(), None, true, None, None)) };
+        for second in [
+            Err(TranscriptionError::EngineFailed("Synthetic failure".into())),
+            complete("  "),
+        ] {
+            let (result, retried, calls) = run_attempts(vec![incomplete(), second], false).await;
+            assert!(retried);
+            assert_eq!(calls, 2);
+            let (text, _, partial, _, _) = result.expect("the first result is kept");
+            assert_eq!(text, "Synth");
+            assert!(partial, "the segment still counts as incomplete");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_fails_twice_still_counts_as_failed() {
+        let failure = || Err(TranscriptionError::EngineFailed("Synthetic failure".into()));
+        let (result, retried, calls) = run_attempts(vec![failure(), failure()], false).await;
+        assert!(retried);
+        assert_eq!(calls, 2, "only one retry");
+        assert!(matches!(result, Err(TranscriptionError::EngineFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn successes_and_permanent_failures_are_not_retried() {
+        for first in [
+            complete("Synthetic words"),
+            Err(TranscriptionError::ModelNotLoaded),
+            Err(TranscriptionError::AudioTooShort {
+                samples: 1,
+                minimum: 1600,
+            }),
+            Err(TranscriptionError::UnsupportedLanguage("xx".into())),
+        ] {
+            let (_, retried, calls) = run_attempts(vec![first], false).await;
+            assert!(!retried);
+            assert_eq!(calls, 1);
+        }
+        // A stopping session does not spend time on a retry.
+        let failure = Err(TranscriptionError::EngineFailed("Synthetic failure".into()));
+        let (_, retried, calls) = run_attempts(vec![failure], true).await;
+        assert!(!retried);
+        assert_eq!(calls, 1);
     }
 
     #[test]

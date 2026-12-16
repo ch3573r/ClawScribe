@@ -17,7 +17,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
             for device in output_devices {
                 if let Ok(name) = device.name() {
                     // For Windows, we need to mark output devices specifically for loopback
-                    // info!("Found Windows output device: {}", name);
+                    // info!("Found Windows output device: {}", crate::audio::device_log::label("output", &name));
                     devices.push(AudioDevice::new(name.clone(), DeviceType::Output));
                 }
             }
@@ -29,7 +29,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         if let Ok(input_devices) = wasapi_host.input_devices() {
             for device in input_devices {
                 if let Ok(name) = device.name() {
-                    // info!("Found Windows input device: {}", name);
+                    // info!("Found Windows input device: {}", crate::audio::device_log::label("microphone", &name));
                     devices.push(AudioDevice::new(name.clone(), DeviceType::Input));
                 }
             }
@@ -49,7 +49,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         if let Ok(input_devices) = host.input_devices() {
             for device in input_devices {
                 if let Ok(name) = device.name() {
-                    // info!("Found fallback input device: {}", name);
+                    // info!("Found fallback input device: {}", crate::audio::device_log::label("microphone", &name));
                     devices.push(AudioDevice::new(name.clone(), DeviceType::Input));
                 }
             }
@@ -61,7 +61,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         if let Ok(output_devices) = host.output_devices() {
             for device in output_devices {
                 if let Ok(name) = device.name() {
-                    // info!("Found fallback output device: {}", name);
+                    // info!("Found fallback output device: {}", crate::audio::device_log::label("output", &name));
                     devices.push(AudioDevice::new(name.clone(), DeviceType::Output));
                 }
             }
@@ -77,7 +77,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         // Try to add default input device
         if let Some(device) = host.default_input_device() {
             if let Ok(name) = device.name() {
-                // info!("Adding default input device: {}", name);
+                // info!("Adding default input device: {}", crate::audio::device_log::label("microphone", &name));
                 devices.push(AudioDevice::new(name, DeviceType::Input));
             }
         }
@@ -85,7 +85,7 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
         // Try to add default output device
         if let Some(device) = host.default_output_device() {
             if let Ok(name) = device.name() {
-                // info!("Adding default output device: {}", name);
+                // info!("Adding default output device: {}", crate::audio::device_log::label("output", &name));
                 devices.push(AudioDevice::new(name, DeviceType::Output));
             }
         }

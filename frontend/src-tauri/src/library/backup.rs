@@ -44,6 +44,8 @@ const TABLES: &[&str] = &[
     "meeting_bookmarks",
     "meeting_summary_bookmarks",
     "meeting_task_marks",
+    // Keep on this PC travels with its meeting.
+    "meeting_local_only",
     "knowledge_owners",
     "knowledge_requests",
     "knowledge_messages",
@@ -449,6 +451,8 @@ async fn snapshot_tables_impl(
         let filter = match *table {
             // Like pending recording bookmarks, unattached marks aren't saved library data.
             "meeting_task_marks" => " WHERE meeting_id IS NOT NULL".into(),
+            // A running recording's switch is not library data until it is saved.
+            "meeting_local_only" => " WHERE meeting_id IN (SELECT id FROM meetings)".into(),
             "knowledge_documents" => format!(" WHERE id IN ({ownership})"),
             "knowledge_document_blocks" => format!(" WHERE document_id IN ({ownership})"),
             "knowledge_document_attachments" => {
@@ -2100,7 +2104,7 @@ async fn import_manifest_and_repair(
                 }
             }
             query.push(")");
-            if *table == "meeting_summary_bookmarks" {
+            if matches!(*table, "meeting_summary_bookmarks" | "meeting_local_only") {
                 // The meeting insert can already have transferred local consent
                 // from the same interrupted recording.
                 query.push(" ON CONFLICT (meeting_id) DO NOTHING");
@@ -3024,6 +3028,8 @@ mod tests {
             "knowledge_vectors",
             "knowledge_vector_aliases",
             "licensing",
+            // Derived from notes and saved actions, rebuilt when missing.
+            "meeting_action_suggestions",
             "pending_meeting_file_cleanup",
             "recording_calendar_drafts",
             "recording_library_deletions",
@@ -3114,6 +3120,61 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((count, bytes), (129, 129 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_action_suggestion_survives_a_backup_round_trip() {
+        use crate::exports::actions;
+        let source = crate::database::transcript_edits::tests::fixture().await;
+        let notes = serde_json::json!({
+            "markdown": "## Action items\n- Angebot senden @Björn\n- Bericht schreiben"
+        })
+        .to_string();
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES ('review-test', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)")
+            .bind(&notes).execute(&source).await.unwrap();
+        let open = actions::open_suggestions(&notes, None).unwrap();
+        assert_eq!(open.len(), 2);
+        actions::dismiss_suggestion(&source, "review-test", &open[0].row_id())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO meeting_action_suggestions VALUES ('review-test', 1, '[]')")
+            .execute(&source)
+            .await
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("library.zip");
+        let records = tempfile::tempdir_in(temp.path()).unwrap();
+        let (manifest, folders) = snapshot_current(&source, records.path()).await.unwrap();
+        assert!(!manifest.tables.contains_key("meeting_action_suggestions"));
+        write_archive_impl(
+            &archive,
+            manifest,
+            folders,
+            Some(temp.path()),
+            Some(records.path()),
+            false,
+        )
+        .unwrap();
+        let (manifest, stage) = unpack(&archive, temp.path(), &HashSet::new()).unwrap();
+        let target = empty_conversation_destination().await;
+        import_manifest_with_documents(&target, manifest, stage, temp.path())
+            .await
+            .unwrap();
+        let restored: String =
+            sqlx::query_scalar("SELECT reviewed_actions FROM meetings WHERE id = 'review-test'")
+                .fetch_one(&target)
+                .await
+                .unwrap();
+        let left = actions::open_suggestions(&notes, Some(&restored)).unwrap();
+        assert_eq!(
+            left.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            ["Bericht schreiben"]
+        );
+        let cached: i64 = sqlx::query_scalar("SELECT count(*) FROM meeting_action_suggestions")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+        assert_eq!(cached, 0, "the derived cache is rebuilt, not restored");
     }
 
     #[tokio::test]
@@ -5505,6 +5566,41 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_keep_on_this_pc_and_skips_unsaved_recordings() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        crate::library::local_only::keep_for_test(&pool, "review-test").await;
+        // A running recording's switch has no meeting yet and stays out of the archive.
+        crate::library::local_only::keep_for_test(&pool, "recording-in-progress").await;
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("backup.zip");
+        let (manifest, folders) = snapshot(&pool).await.unwrap();
+        assert_eq!(manifest.tables["meeting_local_only"].len(), 1);
+        write_archive(&archive, manifest, folders).unwrap();
+        let (manifest, stage) = unpack(&archive, root.path(), &HashSet::new()).unwrap();
+        sqlx::query("DELETE FROM meetings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!crate::library::local_only::is_kept(&pool, "review-test")
+            .await
+            .unwrap());
+        assert_eq!(
+            import_manifest(&pool, manifest, stage)
+                .await
+                .unwrap()
+                .meetings,
+            1
+        );
+        assert_eq!(
+            crate::library::local_only::ensure_may_leave(&pool, "review-test")
+                .await
+                .unwrap_err(),
+            crate::library::local_only::KEPT_ON_THIS_PC
         );
     }
 

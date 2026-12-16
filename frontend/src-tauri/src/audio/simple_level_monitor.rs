@@ -282,7 +282,7 @@ pub async fn start_monitoring<R: Runtime>(
 ) -> Result<Vec<MonitoredMicrophone>> {
     info!(
         "Starting audio level monitoring for devices: {:?}",
-        device_names
+        crate::audio::device_log::labels("audio", &device_names)
     );
 
     stop_monitoring().await?;
@@ -453,8 +453,9 @@ fn run_monitor_thread<R: Runtime>(
                     }
                     Err(err) => {
                         warn!(
-                            "Failed to create microphone level stream for '{}': {}",
-                            device_name, err
+                            "Failed to create microphone level stream for {}: {}",
+                            crate::audio::device_log::label("microphone", &device_name),
+                            err
                         );
                         failures.push(format!("{}: {}", device_name, err));
                     }
@@ -463,7 +464,7 @@ fn run_monitor_thread<R: Runtime>(
             Err(err) => {
                 warn!(
                     "Microphone device not found for level test: {}",
-                    device_name
+                    crate::audio::device_log::label("microphone", &device_name)
                 );
                 failures.push(format!("{}: {}", device_name, err));
             }
@@ -480,8 +481,8 @@ fn run_monitor_thread<R: Runtime>(
 
     if !failures.is_empty() {
         warn!(
-            "Audio level monitoring started with some device failures: {}",
-            failures.join("; ")
+            "Audio level monitoring started; {} device(s) failed",
+            failures.len()
         );
     }
 

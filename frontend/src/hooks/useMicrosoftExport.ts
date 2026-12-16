@@ -21,6 +21,8 @@ export function useMicrosoftExport() {
     userEmail: null,
   });
   const [signingIn, setSigningIn] = useState(false);
+  // True until the first status check answers, so no sign-in state is guessed.
+  const [statusPending, setStatusPending] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [notebooks, setNotebooks] = useState<NotebookInfo[]>([]);
@@ -63,9 +65,11 @@ export function useMicrosoftExport() {
       const status = await microsoftExportService.connectionStatus();
       if (!mountedRef.current || revision !== statusRevisionRef.current) return;
       setConnection(status);
+      setStatusPending(false);
       if (status.requestingPermissions) setSigningIn(true);
     } catch (e) {
       if (!mountedRef.current || revision !== statusRevisionRef.current) return;
+      setStatusPending(false);
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
@@ -394,6 +398,7 @@ export function useMicrosoftExport() {
 
   return {
     connection,
+    statusPending,
     signingIn,
     error,
     signIn,

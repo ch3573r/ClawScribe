@@ -180,12 +180,85 @@ async fn legacy_active_view(conn: &mut SqliteConnection) -> Result<(), sqlx::Err
     )
     .fetch_one(&mut *conn)
     .await?;
+    let has_local_only: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='meeting_local_only')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    // Keep on this PC: the assistant reads the library only through this view,
+    // so a kept meeting is absent from every tool, like a meeting in Trash.
+    let kept = if has_local_only {
+        " WHERE id NOT IN (SELECT meeting_id FROM main.meeting_local_only)"
+    } else {
+        ""
+    };
     if !has_trash {
-        sqlx::query("CREATE TEMP VIEW active_meetings AS SELECT rowid, * FROM main.meetings")
-            .execute(conn)
-            .await?;
+        sqlx::query(&format!(
+            "CREATE TEMP VIEW active_meetings AS SELECT rowid, * FROM main.meetings{kept}"
+        ))
+        .execute(conn)
+        .await?;
+    } else if has_local_only {
+        sqlx::query(&format!(
+            "CREATE TEMP VIEW active_meetings AS SELECT * FROM main.active_meetings{kept}"
+        ))
+        .execute(conn)
+        .await?;
     }
     Ok(())
+}
+
+/// Meetings kept on this PC. Older libraries have none.
+async fn kept_meetings(
+    conn: &mut SqliteConnection,
+) -> Result<std::collections::HashSet<String>, &'static str> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='meeting_local_only')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| DB_ERROR)?;
+    if !exists {
+        return Ok(Default::default());
+    }
+    sqlx::query_scalar("SELECT meeting_id FROM main.meeting_local_only")
+        .fetch_all(&mut *conn)
+        .await
+        .map(|ids| ids.into_iter().collect())
+        .map_err(|_| DB_ERROR)
+}
+
+/// Second line of defence after the view: drops any kept meeting that a
+/// result still names, and says that kept meetings were left out.
+fn without_kept(mut result: Value, kept: &std::collections::HashSet<String>) -> Value {
+    if kept.is_empty() {
+        return result;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return result;
+    };
+    for key in ["meetings", "passages", "related_passages", "actions"] {
+        if let Some(Value::Array(items)) = object.get_mut(key) {
+            items.retain(|item| {
+                let id = item
+                    .get("meeting_id")
+                    .or_else(|| (key == "meetings").then(|| item.get("id")).flatten())
+                    .and_then(Value::as_str);
+                !id.is_some_and(|id| kept.contains(id))
+            });
+        }
+    }
+    if ["meetings", "passages", "related_passages"]
+        .iter()
+        .any(|key| object.contains_key(*key))
+        || object.get("actions").is_some() && !object.contains_key("meeting_id")
+    {
+        object.insert(
+            "note".into(),
+            Value::from(crate::library::local_only::LEFT_OUT),
+        );
+    }
+    result
 }
 
 pub(super) async fn call(
@@ -195,6 +268,25 @@ pub(super) async fn call(
 ) -> Result<Value, &'static str> {
     let started = Instant::now();
     let mut conn = connect(app_data).await?;
+    let kept = kept_meetings(&mut conn).await?;
+    if args
+        .get("meeting_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| kept.contains(id))
+    {
+        return Err(crate::library::local_only::KEPT_ON_THIS_PC);
+    }
+    let result = call_tool(conn, app_data, started, name, args).await?;
+    Ok(without_kept(result, &kept))
+}
+
+async fn call_tool(
+    mut conn: SqliteConnection,
+    app_data: &Path,
+    started: Instant,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     let page_arg = |key: &str, default: i64, min: i64, max: i64| match args.get(key) {
         None => Ok(default),
         Some(value) => value
@@ -1250,6 +1342,57 @@ mod tests {
             call(root.path(), "get_transcript", args.as_object().unwrap()).await,
             Err(NOT_FOUND)
         );
+    }
+
+    #[tokio::test]
+    async fn local_assistant_never_serves_a_meeting_kept_on_this_pc() {
+        let (root, mut writer) = fixture().await;
+        for migration in [
+            include_str!("../../migrations/20261127000000_meeting_trash.sql"),
+            include_str!("../../migrations/20261216180000_meeting_local_only.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&mut writer).await.unwrap();
+        }
+        sqlx::query("INSERT INTO meeting_local_only (meeting_id) VALUES ('a')")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+
+        let list = run(root.path(), "list_meetings", json!({})).await;
+        let ids: Vec<_> = list["meetings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!("b")]);
+        assert_eq!(list["note"], crate::library::local_only::LEFT_OUT);
+        let matches = run(root.path(), "search_meetings", json!({"query":"Corrected"})).await;
+        assert!(matches["meetings"].as_array().unwrap().is_empty());
+        let passages = run(root.path(), "search_passages", json!({"query":"Corrected"})).await;
+        assert!(passages["passages"].as_array().unwrap().is_empty());
+        for tool in [
+            "get_meeting",
+            "get_transcript",
+            "get_audio",
+            "get_meeting_metadata",
+            "list_reviewed_actions",
+        ] {
+            let args = json!({"meeting_id":"a"});
+            assert_eq!(
+                call(root.path(), tool, args.as_object().unwrap()).await,
+                Err(crate::library::local_only::KEPT_ON_THIS_PC),
+                "{tool}"
+            );
+        }
+        // Clearing the switch serves the meeting again.
+        sqlx::query("DELETE FROM meeting_local_only")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let list = run(root.path(), "list_meetings", json!({})).await;
+        assert_eq!(list["meetings"].as_array().unwrap().len(), 2);
+        assert!(list.get("note").is_none());
     }
 
     #[tokio::test]

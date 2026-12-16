@@ -75,10 +75,13 @@ impl Reviews {
     }
 }
 
+/// Resolves the reviewed excerpts. A route that leaves this PC refuses an
+/// excerpt from a meeting kept on this PC.
 pub(super) async fn resolve(
     pool: &SqlitePool,
     request: &AskRequest,
     refs: &[SavedReference],
+    stays_on_this_pc: bool,
 ) -> Result<Vec<Excerpt>, String> {
     conversations::validate_request(request)?;
     let KnowledgeScope::Library { filter } = &request.search.scope else {
@@ -98,6 +101,13 @@ pub(super) async fn resolve(
         .map_err(|e| e.to_string())?;
     if scope.meeting_ids.len() != filter.meeting_ids.len() {
         return Err(EXPIRED.into());
+    }
+    if !stays_on_this_pc {
+        let sources: Vec<String> = refs.iter().map(|r| r.meeting_id.clone()).collect();
+        let (_, kept) = crate::library::local_only::shareable(pool, sources).await?;
+        if kept > 0 {
+            return Err(crate::library::local_only::KEPT_ON_THIS_PC.into());
+        }
     }
     let mut seen = std::collections::HashSet::new();
     let mut excerpts = Vec::new();
@@ -154,8 +164,9 @@ pub(crate) async fn knowledge_preview_notes(
     references: Vec<SavedReference>,
 ) -> Result<Preview, String> {
     let pool = state.db_manager.pool();
-    let excerpts = resolve(pool, &request, &references).await?;
-    let destination = configured(&app, pool).await?.note_destination()?;
+    let route = configured(&app, pool).await?;
+    let excerpts = resolve(pool, &request, &references, route.stays_on_this_pc()).await?;
+    let destination = route.note_destination()?;
     let token = runtime
         .note_reviews
         .put(identity(&request, &references)?, destination.clone())?;

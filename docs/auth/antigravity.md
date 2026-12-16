@@ -82,8 +82,11 @@ were absent in the probe. An accepted rule name alone does not establish that
 the CLI enforces it. A pending schedule kept one probe alive until the print
 timeout. ClawScribe also enforces a 300-second process
 deadline, limits stdout to 8 MiB and stderr to 256 KiB, and removes the isolated
-directories after the owned child has been stopped and reaped. On Windows the
-process supervisor uses a kill-on-close job for descendants.
+directories after the owned child has been stopped and reaped. Each directory
+carries a marker file naming ClawScribe as its owner; at startup ClawScribe
+removes marked directories left behind by a ClawScribe process that has ended,
+and, if that process ID is in use again, once they are older than one hour.
+On Windows the process supervisor uses a kill-on-close job for descendants.
 
 ### Still unverified
 

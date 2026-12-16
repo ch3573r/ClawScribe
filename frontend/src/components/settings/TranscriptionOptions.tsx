@@ -239,7 +239,7 @@ export function TranscriptionOptions() {
         htmlFor="source-attribution"
         title={<BetaTitle>Label lines as Me or Participants</BetaTitle>}
         description={<>
-          Based on which source was louder. Still mislabels often
+          Based on which source carried the speech for longer. Can still mislabel lines
           {!liveMode && <Note>Available in live transcription mode with audio saving enabled.</Note>}
           {liveMode && !audioSavingEnabled && <Note>Turn on Save audio recordings in Recording first. This depends on saved audio and stays off without it.</Note>}
           {sourceError && <Note>{sourceError}</Note>}

@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { errorText } from '@/lib/errorText';
+import { isStillSavingAudio, STILL_SAVING_AUDIO } from '@/lib/audio-saving';
 
 interface Run {
   run_id: number;
@@ -149,7 +150,9 @@ export function RetranscriptionProvider({ children }: { children: ReactNode }) {
     } catch (caught) {
       if (!hiddenMeetings.current.has(request.meetingId)) {
         const error = errorText(caught, 'Could not start transcription.');
-        toast.error(request.replacesTranscript ? 'Retranscription failed' : 'Transcription failed', { description: error });
+        // Not a failure: Stop is still saving the audio, so say only that.
+        if (isStillSavingAudio(caught)) toast.info(STILL_SAVING_AUDIO);
+        else toast.error(request.replacesTranscript ? 'Retranscription failed' : 'Transcription failed', { description: error });
       }
       throw caught;
     } finally {
