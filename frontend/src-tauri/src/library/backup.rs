@@ -44,6 +44,8 @@ const TABLES: &[&str] = &[
     "meeting_bookmarks",
     "meeting_summary_bookmarks",
     "meeting_task_marks",
+    // Keep on this PC travels with its meeting.
+    "meeting_local_only",
     "knowledge_owners",
     "knowledge_requests",
     "knowledge_messages",
@@ -449,6 +451,8 @@ async fn snapshot_tables_impl(
         let filter = match *table {
             // Like pending recording bookmarks, unattached marks aren't saved library data.
             "meeting_task_marks" => " WHERE meeting_id IS NOT NULL".into(),
+            // A running recording's switch is not library data until it is saved.
+            "meeting_local_only" => " WHERE meeting_id IN (SELECT id FROM meetings)".into(),
             "knowledge_documents" => format!(" WHERE id IN ({ownership})"),
             "knowledge_document_blocks" => format!(" WHERE document_id IN ({ownership})"),
             "knowledge_document_attachments" => {
@@ -2100,7 +2104,7 @@ async fn import_manifest_and_repair(
                 }
             }
             query.push(")");
-            if *table == "meeting_summary_bookmarks" {
+            if matches!(*table, "meeting_summary_bookmarks" | "meeting_local_only") {
                 // The meeting insert can already have transferred local consent
                 // from the same interrupted recording.
                 query.push(" ON CONFLICT (meeting_id) DO NOTHING");
@@ -5505,6 +5509,41 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_keep_on_this_pc_and_skips_unsaved_recordings() {
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        crate::library::local_only::keep_for_test(&pool, "review-test").await;
+        // A running recording's switch has no meeting yet and stays out of the archive.
+        crate::library::local_only::keep_for_test(&pool, "recording-in-progress").await;
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("backup.zip");
+        let (manifest, folders) = snapshot(&pool).await.unwrap();
+        assert_eq!(manifest.tables["meeting_local_only"].len(), 1);
+        write_archive(&archive, manifest, folders).unwrap();
+        let (manifest, stage) = unpack(&archive, root.path(), &HashSet::new()).unwrap();
+        sqlx::query("DELETE FROM meetings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!crate::library::local_only::is_kept(&pool, "review-test")
+            .await
+            .unwrap());
+        assert_eq!(
+            import_manifest(&pool, manifest, stage)
+                .await
+                .unwrap()
+                .meetings,
+            1
+        );
+        assert_eq!(
+            crate::library::local_only::ensure_may_leave(&pool, "review-test")
+                .await
+                .unwrap_err(),
+            crate::library::local_only::KEPT_ON_THIS_PC
         );
     }
 

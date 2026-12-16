@@ -12,13 +12,34 @@ unencrypted HTTP connections. Changes to the selected destination, model, or
 provider require another review. Earlier external approvals must be renewed before
 automatic notes can include the local meeting date and weekday, duration when
 known, and title when permitted. Built-in AI and loopback Ollama keep their local
-preferences. Use Codex, Claude Code, or Antigravity from a saved meeting.
-The current Codex protocol exposes a workspace display name, and Claude Code
-checks sign-in separately from the generation process. ClawScribe needs a
-verifiable account binding at dispatch before either can run automatic notes.
-Antigravity's usage check confirms sign-in without identifying which Google
-account will receive the transcript. Automatic notes require that account
-binding before they can send meeting text to Gemini.
+preferences.
+
+Codex and Claude Code can run automatic notes after you approve the signed-in
+account once. The review shows the account that the provider's own runtime
+reports: for Codex the e-mail address and plan type from `account/read`, for
+Claude Code the e-mail address and organization from `auth status --json`.
+ClawScribe stores a hash of that identity with the approval and a short label
+for Settings. Neither is written to the log, and the account check sends no
+meeting text.
+
+Before every automatic request ClawScribe reads the account again. A different
+account, a change of Codex plan type, a signed-out provider, or an account that
+the runtime does not identify stops the request before any meeting text is
+sent, and the meeting shows why, for example "Automatic notes are paused: Codex
+is now signed in to a different account than the one you approved." Review the
+provider in Settings to approve the new account. Codex re-reads the account in
+the same app-server session that receives the transcript. Claude Code reads it
+with a separate `auth status` process immediately before each generation, so
+a sign-in change in the moment between the two processes is not detected. A
+Codex API-key sign-in reports no account identity, so automatic notes stay off
+for it. Antigravity's usage check confirms sign-in without identifying the
+Google account, so automatic notes stay unavailable for Antigravity. Manual
+generation from a saved meeting is unchanged for all three.
+
+A meeting set to **Keep on this PC** never sends automatic notes to an external
+destination. With Built-in AI or Ollama on this PC its notes are generated as
+usual; otherwise the meeting shows "Kept on this PC: no notes were requested
+from" the provider. See [Keep on this PC](local-library.md#keep-on-this-pc).
 
 During setup, downloading the Built-in AI notes model prepares manual notes.
 Turn on **Generate notes automatically after transcription** to enable background

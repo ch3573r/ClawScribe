@@ -143,7 +143,17 @@ async fn prepare(
     let url = delivery::destination(&credential.url, switches.allow_unencrypted)
         .map_err(|_| Failure::Destination)?;
     let content = match send.meeting {
-        Some(meeting) => meetings::load(pool, meeting, send.generated_markdown, switches).await?,
+        Some(meeting) => {
+            // Keep on this PC: refuse before any meeting content is read. An
+            // unreadable switch also refuses.
+            if crate::library::local_only::ensure_may_leave(pool, &meeting)
+                .await
+                .is_err()
+            {
+                return Err(Failure::KeptOnThisPc);
+            }
+            meetings::load(pool, meeting, send.generated_markdown, switches).await?
+        }
         None => payload::sample(),
     };
     tokio::task::spawn_blocking(move || {
@@ -262,6 +272,7 @@ pub(crate) async fn send_meeting_webhook<R: Runtime>(
     meeting_id: String,
     revision: Option<Uuid>,
 ) -> Result<Delivery, String> {
+    crate::library::local_only::ensure_may_leave(state.db_manager.pool(), &meeting_id).await?;
     let send = DeliveryJob {
         event: Event::SummaryReady,
         meeting: Some(meeting_id),

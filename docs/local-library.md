@@ -604,6 +604,32 @@ library, choose **Return to original library**, then quit and reopen ClawScribe.
 The recovery workspace stays on disk. If the original library still fails to
 open, **Open recovery library** reopens the previous workspace when available.
 
+## Keep on this PC
+
+Turn on **Keep on this PC** for a saved meeting, or for a recording while it is
+still running, to keep that meeting's transcript, notes, actions, audio, title,
+and attendees on this PC. While it is on, ClawScribe refuses in the app core,
+not only in the window:
+
+- summaries, task drafts, and Planner polish with any provider outside
+  this PC. Built-in AI, Ollama on this PC, and a custom endpoint on this PC
+  stay available.
+- automatic notes with an external provider. The meeting shows "Kept on this
+  PC: no notes were requested from" the provider.
+- exports to OneNote, Planner, To Do, OneDrive, and Confluence, and opening
+  the follow-up mail draft in your mail client.
+- webhook deliveries. The meeting's webhook history records the refusal.
+- the local assistant. Kept meetings are absent from lists and searches, a
+  request by meeting ID is refused, and list results note that kept meetings
+  were left out.
+
+A refused action shows "Keep on this PC is on for this meeting, so nothing was
+sent." The switch is stored by meeting ID, so a running recording keeps it when
+it is saved. Moving the meeting to Trash keeps the switch; deleting it removes
+it. Portable backups carry the switch with the meeting. Checks happen when an
+action starts; a request that is already being sent when you turn the switch on
+is not recalled.
+
 ## Moving meetings to Trash
 
 Choose **Move to Trash** in an archive row’s menu, in the bulk actions, or

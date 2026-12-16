@@ -93,6 +93,144 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
     }
 
+    fn account_session(
+        temp: &tempfile::TempDir,
+        scenario: &str,
+        required: Option<&str>,
+    ) -> AppServerSession {
+        let script = temp.path().join("account-server.cjs");
+        fs::write(&script, r#"
+const fs=require('fs'),path=require('path'),readline=require('readline');
+const scenario=process.argv[2];
+const log=path.join(__dirname,'methods.log');
+const send=m=>process.stdout.write(JSON.stringify(m)+'\n');
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const m=JSON.parse(line);
+ fs.appendFileSync(log,m.method+'\n');
+ if(m.method==='initialize') send({id:m.id,result:{}});
+ if(m.method==='account/read') {
+   const accounts={
+     approved:{account:{type:'chatgpt',email:'user@example.com',planType:'plus'},requiresOpenaiAuth:true},
+     other:{account:{type:'chatgpt',email:'other@example.com',planType:'plus'},requiresOpenaiAuth:true},
+     workspace:{account:{type:'chatgpt',email:'user@example.com',planType:'team'},requiresOpenaiAuth:true},
+     signedout:{account:null,requiresOpenaiAuth:true},
+     apikey:{account:{type:'apiKey'},requiresOpenaiAuth:true},
+   };
+   send({id:m.id,result:accounts[scenario]});
+ }
+ if(m.method==='config/read') send({id:m.id,result:{config:{}}});
+ if(m.method==='thread/start') send({id:m.id,result:{thread:{id:'public-thread'}}});
+ if(m.method==='turn/start') {
+   send({id:m.id,result:{text:'One completed answer.'}});
+   send({method:'turn/completed',params:{turn:{status:'completed'}}});
+ }
+});
+"#).unwrap();
+        let mut provider = CodexAppServerProvider::new(
+            CodexProviderConfig {
+                codex_home_path: Some(
+                    temp.path()
+                        .join("isolated-profile")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            script.clone(),
+        )
+        .unwrap();
+        if let Some(hash) = required {
+            provider = provider.requiring_account(hash);
+        }
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .expect("Node is required for protocol tests");
+        let mut command = TokioCommand::new(node);
+        command.arg(script).arg(scenario);
+        AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bound_sessions_send_nothing_unless_the_same_session_reports_the_approved_account() {
+        use super::super::request_config::{
+            account_changed, account_hash, account_signed_out, account_unreadable,
+        };
+        let approved = account_hash(&["codex", "chatgpt", "user@example.com", "plus"]);
+        for (scenario, expected) in [
+            ("approved", None),
+            ("other", Some(account_changed("Codex"))),
+            ("workspace", Some(account_changed("Codex"))),
+            ("signedout", Some(account_signed_out("Codex"))),
+            ("apikey", Some(account_unreadable("Codex"))),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut session = account_session(&temp, scenario, Some(&approved));
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                session.complete_text(
+                    "test-model",
+                    "Synthetic transcript",
+                    &tokio_util::sync::CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            let methods = fs::read_to_string(temp.path().join("methods.log")).unwrap();
+            assert!(methods.contains("account/read"), "{scenario}");
+            match expected {
+                None => {
+                    assert_eq!(result.as_deref(), Ok("One completed answer."));
+                    assert!(methods.contains("turn/start"));
+                }
+                Some(message) => {
+                    assert_eq!(result.unwrap_err(), message, "{scenario}");
+                    assert!(
+                        !methods.contains("thread/start") && !methods.contains("turn/start"),
+                        "{scenario}: nothing may be sent after a refused account"
+                    );
+                }
+            }
+        }
+        // Without a binding (manual generation) the behaviour is unchanged.
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = account_session(&temp, "other", None);
+        assert!(session
+            .complete_text(
+                "test-model",
+                "Synthetic transcript",
+                &tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn account_identity_comes_only_from_account_read() {
+        use super::super::request_config::AccountState;
+        let identity = |value: Value| codex_account_identity(&parse_account_state(&value));
+        let AccountState::Identified(account) = identity(serde_json::json!({
+            "account": {"type": "chatgpt", "email": "User@Example.com", "planType": "plus"},
+            "requiresOpenaiAuth": true
+        })) else {
+            panic!("an e-mail account is identified");
+        };
+        assert_eq!(account.label, "user@example.com (plus)");
+        assert_eq!(
+            identity(serde_json::json!({"account": null, "requiresOpenaiAuth": true})),
+            AccountState::SignedOut
+        );
+        assert_eq!(
+            identity(serde_json::json!({"account": {"type": "apiKey"}})),
+            AccountState::Unreadable
+        );
+        assert_eq!(
+            identity(serde_json::json!({"account": null, "requiresOpenaiAuth": false})),
+            AccountState::Unreadable
+        );
+    }
+
     #[tokio::test]
     async fn saved_text_rejects_non_completed_terminal_status_and_reaps_its_child() {
         for status in ["completed", "failed", "interrupted", ""] {
@@ -1209,6 +1347,9 @@ pub struct CodexAppServerProvider {
     pub config: CodexProviderConfig,
     pub app_server_binary: PathBuf,
     pub codex_home: Option<PathBuf>,
+    /// When set, every session refuses to send anything unless the runtime
+    /// reports the account with this identity hash in that same session.
+    required_account: Option<String>,
 }
 
 pub type CodexProcessingProvider = CodexAppServerProvider;
@@ -1350,7 +1491,32 @@ impl CodexAppServerProvider {
             config,
             app_server_binary,
             codex_home,
+            required_account: None,
         })
+    }
+
+    /// This provider, bound to the approved account for automatic notes.
+    pub(crate) fn requiring_account(mut self, hash: &str) -> Self {
+        self.required_account = Some(hash.to_owned());
+        self
+    }
+
+    /// Reads the signed-in account through `account/read`. Sends no meeting content.
+    pub(crate) async fn signed_in_account(&self) -> super::request_config::AccountState {
+        use super::request_config::AccountState;
+        if validate_codex_runtime_file(&self.app_server_binary).is_err() {
+            return AccountState::Unreadable;
+        }
+        let Ok(mut session) = AppServerSession::start(self).await else {
+            return AccountState::Unreadable;
+        };
+        let account = session.account_read().await;
+        session.cleanup().await;
+        match account {
+            Ok(account) => codex_account_identity(&account),
+            Err(error) if is_auth_failure_message(&error) => AccountState::SignedOut,
+            Err(_) => AccountState::Unreadable,
+        }
     }
 
     pub async fn check_installation(&self) -> Result<CodexInstallationStatus, String> {
@@ -2573,6 +2739,7 @@ fn raw_turn_start_request(id: u64, thread_id: &str, model: &str, prompt: &str) -
 
 #[derive(Debug, Default)]
 struct CodexAccountState {
+    account_type: Option<String>,
     auth_status: Option<String>,
     account_email: Option<String>,
     plan_type: Option<String>,
@@ -2648,6 +2815,7 @@ struct AppServerSession {
     cwd: PathBuf,
     _scratch: Option<tempfile::TempDir>,
     codex_home: Option<PathBuf>,
+    required_account: Option<String>,
     /// Saved answers are bounded in total; summary turns keep only the per-line cap.
     limit_received_bytes: bool,
     received_bytes: usize,
@@ -2767,6 +2935,7 @@ impl AppServerSession {
             cwd,
             _scratch: scratch,
             codex_home: provider.codex_home.clone(),
+            required_account: provider.required_account.clone(),
             limit_received_bytes: false,
             received_bytes: 0,
         };
@@ -2813,6 +2982,19 @@ impl AppServerSession {
 
     async fn require_authenticated(&mut self) -> Result<(), String> {
         let account = self.account_read().await?;
+        if let Some(required) = self.required_account.as_deref() {
+            // The same session that will carry the transcript must report the
+            // approved account; nothing is sent otherwise.
+            use super::request_config::{
+                account_changed, account_signed_out, account_unreadable, AccountState,
+            };
+            return match codex_account_identity(&account) {
+                AccountState::Identified(current) if current.hash == required => Ok(()),
+                AccountState::Identified(_) => Err(account_changed("Codex")),
+                AccountState::SignedOut => Err(account_signed_out("Codex")),
+                AccountState::Unreadable => Err(account_unreadable("Codex")),
+            };
+        }
         if account.is_unauthenticated() {
             return Err(codex_reauth_message(self.codex_home.as_deref()).to_string());
         }
@@ -3191,6 +3373,36 @@ fn build_app_server_turn_text(
     text
 }
 
+/// The identity `account/read` reports: account type, e-mail and plan type.
+/// The plan type is the only reported signal that separates a personal from a
+/// business workspace of the same e-mail, so a change of plan also needs a new
+/// approval. An API-key account reports no identity and is refused.
+fn codex_account_identity(account: &CodexAccountState) -> super::request_config::AccountState {
+    use super::request_config::{account_hash, AccountState, SignedInAccount};
+    if account.is_unauthenticated() {
+        return AccountState::SignedOut;
+    }
+    let Some(email) = account
+        .account_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+    else {
+        return AccountState::Unreadable;
+    };
+    let kind = account.account_type.as_deref().unwrap_or_default();
+    let plan = account.plan_type.as_deref().unwrap_or_default();
+    let email = email.to_lowercase();
+    AccountState::Identified(SignedInAccount {
+        hash: account_hash(&["codex", kind, &email, plan]),
+        label: if plan.is_empty() {
+            email
+        } else {
+            format!("{email} ({plan})")
+        },
+    })
+}
+
 fn parse_account_state(value: &Value) -> CodexAccountState {
     let account_value = value.get("account");
     let account = account_value.unwrap_or(value);
@@ -3216,6 +3428,9 @@ fn parse_account_state(value: &Value) -> CodexAccountState {
             }
         });
     CodexAccountState {
+        account_type: account_value
+            .filter(|account| !account.is_null())
+            .and_then(|account| json_string_at(account, &["type"])),
         auth_status,
         account_email: email,
         plan_type: plan,

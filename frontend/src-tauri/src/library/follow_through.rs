@@ -717,6 +717,8 @@ pub(crate) async fn open_reviewed_follow_up_draft(
     subject: String,
     body: String,
 ) -> Result<(), String> {
+    // The draft goes to the mail client, which can send it: an export.
+    super::local_only::ensure_may_leave(state.db_manager.pool(), &meeting_id).await?;
     let link = calendar::read(state.db_manager.pool(), &meeting_id).await?;
     let uri = compose_uri(
         &draft_recipients(link.as_ref()),

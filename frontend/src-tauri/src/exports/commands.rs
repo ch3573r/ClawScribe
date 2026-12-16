@@ -437,6 +437,7 @@ pub async fn export_to_onenote<R: Runtime>(
     summary_json: String,
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&section_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Notes.Create").await?;
@@ -487,6 +488,7 @@ pub async fn export_to_planner<R: Runtime>(
     plan_id: String,
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Tasks.ReadWrite").await?;
@@ -550,6 +552,7 @@ pub async fn export_meeting_markdown_to_onenote<R: Runtime>(
     markdown: String,
     section_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&section_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Notes.Create").await?;
@@ -626,6 +629,7 @@ pub async fn export_meeting_to_onenote_section<R: Runtime>(
     resume_id: Option<String>,
     replace_existing: Option<bool>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     validate_onenote_notebook_input(&notebook_id, resume_id.as_deref())?;
     let replace_existing = replace_existing.unwrap_or(false);
     let scope = if replace_existing {
@@ -916,6 +920,7 @@ pub async fn export_meeting_markdown_to_planner<R: Runtime>(
     plan_id: String,
     bucket_id: String,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&plan_id, &bucket_id])?;
     let (token, tenant_id, user_id, generation) =
         get_token_and_context(&state, "Tasks.ReadWrite").await?;
@@ -1292,6 +1297,7 @@ pub async fn export_selected_planner_tasks<R: Runtime>(
     tasks: Vec<PlannerTaskInput>,
     preview_candidates: Option<Vec<TaskPreviewCandidate>>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     let tasks: Vec<PlannerTaskInput> = tasks
         .into_iter()
         .filter(|t| !t.title.trim().is_empty() && !t.bucket_id.trim().is_empty())
@@ -1437,6 +1443,7 @@ pub async fn export_selected_todo_tasks<R: Runtime>(
     tasks: Vec<ToDoTaskInput>,
     preview_candidates: Option<Vec<TaskPreviewCandidate>>,
 ) -> Result<ExportReportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &meeting_id).await?;
     super::ledger::require_remote_ids(&[&list_id])?;
     let tasks: Vec<ToDoTaskInput> = tasks
         .into_iter()
@@ -1673,6 +1680,7 @@ pub async fn export_meeting_to_onedrive_files<R: Runtime>(
     include_bookmarks: Option<bool>,
     timestamps: Option<bool>,
 ) -> Result<files::OneDriveExportResponse, String> {
+    crate::library::local_only::ensure_may_leave_app(&app, &request.meeting_id).await?;
     let _guard = export_guard()?;
     let (token, tenant_id, user_id, _) = get_token_and_context(&state, "Files.ReadWrite").await?;
     let app_state = app.state::<crate::state::AppState>();

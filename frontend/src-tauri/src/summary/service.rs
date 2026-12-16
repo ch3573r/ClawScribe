@@ -1,4 +1,4 @@
-use super::request_config::{AuthorizedRequest, Execution};
+use super::request_config::{AuthorizedRequest, Execution, SignInRoute};
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
@@ -288,6 +288,9 @@ async fn finish_generation_error(
 
 pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     use super::automatic::{DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED};
+    if passes_through(error) {
+        return Some(error.to_owned());
+    }
     if [
         DESTINATION_CHANGED,
         DISABLED,
@@ -360,9 +363,15 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     None
 }
 
+/// Refusals that already name their reason and action are shown unchanged.
+fn passes_through(error: &str) -> bool {
+    error.starts_with(super::request_config::ACCOUNT_PAUSED)
+        || error == crate::library::local_only::KEPT_ON_THIS_PC
+}
+
 fn provider_diagnostic(provider: &LLMProvider, error: &str) -> String {
     use super::automatic::{DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED};
-    if [DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED].contains(&error) {
+    if [DESTINATION_CHANGED, DISABLED, REVIEW_REQUIRED].contains(&error) || passes_through(error) {
         return error.to_owned();
     }
     let provider = super::llm_client::provider_name(provider);
@@ -956,6 +965,29 @@ impl SummaryService {
             api_key
         };
 
+        // Keep on this PC: only a destination on this PC may receive this
+        // meeting. Checked before any request, including model metadata probes.
+        let destination_is_local = match execution {
+            Some(Execution::BuiltIn) => true,
+            Some(Execution::Ollama { base, .. }) => super::request_config::is_loopback(base),
+            Some(_) => false,
+            None => crate::library::local_only::route_is_local(
+                &provider,
+                ollama_endpoint.as_deref(),
+                custom_openai_endpoint.as_deref(),
+            ),
+        };
+        if let Err(reason) = crate::library::local_only::ensure_route_allowed(
+            &pool,
+            &meeting_id,
+            destination_is_local,
+        )
+        .await
+        {
+            finish_provider_error(&pool, &meeting_id, cancellation_token, &reason).await;
+            return;
+        }
+
         let context_hint = if let Some(Execution::Ollama { client, .. }) = execution {
             let probe = async {
                 if let Some(check) = check {
@@ -1249,7 +1281,15 @@ impl SummaryService {
                 }
             };
 
-            let codex_provider = provider_from_app(&app);
+            // An automatic request uses only its approved, account-bound route.
+            let codex_provider = match execution {
+                Some(Execution::SignIn {
+                    route: SignInRoute::Codex(bound),
+                    ..
+                }) => Ok(bound.clone()),
+                Some(_) => Err("The authorized summary request has an invalid transport".into()),
+                None => provider_from_app(&app),
+            };
             let generation_model = codex_provider
                 .as_ref()
                 .ok()
@@ -1410,6 +1450,13 @@ impl SummaryService {
                 _ => None,
             },
             check,
+            claude_code: match execution {
+                Execution::SignIn {
+                    route: SignInRoute::ClaudeCode(bound),
+                    ..
+                } => Some(bound),
+                _ => None,
+            },
         });
         let result = generate_meeting_summary(
             &client,

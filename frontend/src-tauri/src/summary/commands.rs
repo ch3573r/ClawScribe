@@ -543,6 +543,7 @@ pub async fn api_process_transcript<R: Runtime>(
     );
 
     let pool = state.db_manager.pool().clone();
+    refuse_kept_meeting(&pool, &m_id, &model).await?;
     let context = meeting_summary_context(
         &app,
         &pool,
@@ -627,6 +628,7 @@ pub async fn api_generate_meeting_summary<R: Runtime>(
     retry_translation: Option<bool>,
 ) -> Result<ProcessTranscriptResponse, String> {
     let pool = state.db_manager.pool().clone();
+    refuse_kept_meeting(&pool, &meeting_id, &model).await?;
     let job = SummaryService::register_job(&meeting_id, &model)?;
     let has_transcript: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM transcripts WHERE meeting_id = ? AND TRIM(transcript) <> '')",
@@ -680,6 +682,18 @@ pub async fn api_generate_meeting_summary<R: Runtime>(
         retry_translation,
         job,
     ))
+}
+
+/// Early answer for the UI. The summary service repeats this check on the
+/// route it actually dispatches.
+pub(crate) async fn refuse_kept_meeting(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    provider: &str,
+) -> Result<(), String> {
+    use crate::library::local_only;
+    let local = local_only::saved_route_is_local(pool, provider).await;
+    local_only::ensure_route_allowed(pool, meeting_id, local).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -775,6 +789,7 @@ pub struct PolishedPlannerTask {
 pub async fn polish_planner_tasks<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
+    meeting_id: String,
     model: String,
     model_name: String,
     tasks: Vec<PlannerTaskDraft>,
@@ -782,6 +797,8 @@ pub async fn polish_planner_tasks<R: Runtime>(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
+    // Keep on this PC: a kept meeting's actions may only reach a local model.
+    let kept = crate::library::local_only::is_kept(state.db_manager.pool(), &meeting_id).await?;
 
     // Build the polish prompt (same instructions for every provider).
     let system = "You turn raw meeting action items into clean Microsoft Planner tasks. \
@@ -804,7 +821,29 @@ Action items:\n",
         user.push('\n');
     }
 
-    let raw = generate_configured_text(&app, &state, &model, &model_name, system, &user).await?;
+    let raw = if kept {
+        crate::summary::llm_client::generate_configured_text_cancellable(
+            &app,
+            &state,
+            &model,
+            &model_name,
+            system,
+            &user,
+            false,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .map(|reply| reply.text)
+        .map_err(|error| {
+            if error == crate::summary::llm_client::LOCAL_ONLY_DRAFT_BLOCKED {
+                crate::library::local_only::KEPT_ON_THIS_PC.to_owned()
+            } else {
+                error
+            }
+        })?
+    } else {
+        generate_configured_text(&app, &state, &model, &model_name, system, &user).await?
+    };
 
     // Tolerantly extract the JSON array (some models wrap it in prose/fences).
     let json_slice = match (raw.find('['), raw.rfind(']')) {

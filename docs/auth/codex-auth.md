@@ -110,6 +110,12 @@ Nemotron, Hosted Whisper, and Azure Speech independently.
 Each meeting must use a fresh thread/turn. The only meeting content sent to
 Codex is the normalized transcript, metadata, and strict output instructions.
 
+Automatic notes bind each app-server session to the account the owner
+approved. After `initialize`, the session sends `account/read`; when the
+reported account type, e-mail address, and plan type do not hash to the
+approved identity, the session stops before `thread/start`. API-key accounts
+report no e-mail address and cannot be approved for automatic notes.
+
 ## Output Contract
 
 Codex app-server output must match the other providers:

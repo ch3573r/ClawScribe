@@ -148,6 +148,8 @@ pub(crate) struct SummaryDispatch<'a> {
     pub ollama_context_tokens: Option<usize>,
     pub endpoint: Option<&'a url::Url>,
     pub check: Option<&'a super::request_config::DispatchCheck>,
+    /// An approved automatic route bound to its account; replaces the saved one.
+    pub claude_code: Option<&'a super::claude_code_provider::ClaudeCodeProvider>,
 }
 
 /// Generates a summary using the specified LLM provider
@@ -213,8 +215,20 @@ pub(crate) async fn generate_summary(
     }
 
     if provider == &LLMProvider::ClaudeCode {
-        let data = app_data_dir.ok_or("App data directory unavailable")?;
         let token = cancellation_token.cloned().unwrap_or_default();
+        if let Some(check) = dispatch.and_then(|route| route.check) {
+            check()?;
+        }
+        if let Some(bound) = dispatch.and_then(|route| route.claude_code) {
+            return bound
+                .generate(model_name, system_prompt, user_prompt, &token)
+                .await;
+        }
+        if dispatch.is_some_and(|route| route.check.is_some()) {
+            // An automatic request never falls back to the unbound saved route.
+            return Err("The authorized summary request has an invalid transport".into());
+        }
+        let data = app_data_dir.ok_or("App data directory unavailable")?;
         return super::claude_code_provider::provider_from_data(data)?
             .generate(model_name, system_prompt, user_prompt, &token)
             .await;
@@ -526,7 +540,7 @@ pub(crate) fn parse_response(
 }
 
 /// Helper function to get provider name for logging
-pub(super) fn provider_name(provider: &LLMProvider) -> &str {
+pub(crate) fn provider_name(provider: &LLMProvider) -> &str {
     match provider {
         LLMProvider::OpenAI => "OpenAI",
         LLMProvider::Claude => "Claude",
@@ -917,6 +931,7 @@ async fn dispatch_text(
                     endpoint: endpoint.as_ref(),
                     ollama_context_tokens: Some(resolved.budget.context_tokens),
                     check: None,
+                    claude_code: None,
                 });
                 let operation = generate_summary(
                     &client, &resolved.provider, &resolved.model, &api_key, &system, &user,
@@ -1553,6 +1568,7 @@ mod response_tests {
                 endpoint: None,
                 ollama_context_tokens: Some(128),
                 check,
+                claude_code: None,
             };
             // The tiny frozen context rejects the request locally. A second model
             // probe would connect to the listener and wait for an HTTP response.

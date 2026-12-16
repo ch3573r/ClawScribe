@@ -37,7 +37,13 @@ missing so a mistaken path can be repaired.
 
 **Check again** runs only `--version` (10-second limit) and `auth status --json`
 (15-second limit). It does not generate text. Status shows the version and a
-recognized plan label, never an email or account identifier. Unknown auth JSON
+recognized plan label, never an email or account identifier. The separate
+account review for automatic notes reads `email`, `orgId`, `orgName`,
+`authMethod`, and `apiProvider` from the same JSON, stores only a hash and a
+display label, and repeats the check before each automatic generation. A
+status without an e-mail address or organization ID is not treated as an
+account. Whether every Claude Code version reports these fields has not been
+verified against a real installation. Unknown auth JSON
 fails closed. The parser currently accepts explicit `loggedIn` or `authenticated`
 booleans at the top level; a false flag wins if they conflict. Optional
 `subscriptionType` or `plan` labels are restricted to known subscription names.

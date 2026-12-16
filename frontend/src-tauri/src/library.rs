@@ -5,6 +5,7 @@ pub(crate) mod backup_schedule;
 pub mod calendar;
 pub mod context;
 pub(crate) mod file_cleanup;
+pub(crate) mod local_only;
 pub mod follow_through;
 mod markdown;
 pub mod pending_recording_notes;

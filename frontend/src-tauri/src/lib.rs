@@ -921,6 +921,8 @@ pub fn run() {
             library::rename_meeting_bookmark,
             library::summary_bookmarks::get_meeting_summary_bookmarks,
             library::summary_bookmarks::set_meeting_summary_bookmarks,
+            library::local_only::get_meeting_local_only,
+            library::local_only::set_meeting_local_only,
             library::export_local_word,
             library::export_local_markdown,
             library::export_local_subtitles,
