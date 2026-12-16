@@ -367,7 +367,7 @@ async fn start_audio_level_monitoring<R: Runtime>(
 ) -> Result<Vec<audio::simple_level_monitor::MonitoredMicrophone>, String> {
     log_info!(
         "Starting audio level monitoring for devices: {:?}",
-        device_names
+        audio::device_log::labels("microphone", &device_names)
     );
 
     audio::simple_level_monitor::start_monitoring(app, device_names)

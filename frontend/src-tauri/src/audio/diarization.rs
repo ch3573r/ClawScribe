@@ -2036,6 +2036,12 @@ pub async fn start_speaker_diarization_command<R: Runtime>(
     )
     .await?;
     let guard = DiarizationRunGuard::acquire(&meeting_id)?;
+    // Corrections of this meeting wait or are refused until the speakers are saved.
+    let transcript = crate::database::transcript_guard::claim(
+        &meeting_id,
+        crate::database::transcript_guard::TranscriptWork::SpeakerDetection,
+    )
+    .await?;
     let _ = crate::summary::summary_engine::force_shutdown_sidecar().await;
     let meeting_id_for_task = meeting_id.clone();
 
@@ -2054,6 +2060,7 @@ pub async fn start_speaker_diarization_command<R: Runtime>(
     match result {
         Ok(complete) => {
             let _ = app.emit("speaker-diarization-complete", complete.clone());
+            drop(transcript);
             drop(guard);
             drop(job);
             if complete.published_retranscription {
@@ -2503,6 +2510,7 @@ async fn save_diarization_labels(
         sqlx::query("INSERT INTO transcript_revisions (id, meeting_id, created_at, transcripts_json, provenance_json) VALUES (?, ?, ?, ?, ?)")
             .bind(Uuid::new_v4().to_string()).bind(meeting_id).bind(Utc::now().to_rfc3339())
             .bind(serde_json::to_string(&previous)?).bind(provenance).execute(&mut *tx).await?;
+        crate::database::transcript_edits::prune_revisions(&mut tx, meeting_id).await?;
         sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
             .bind(&meeting_id)
             .execute(&mut *tx)

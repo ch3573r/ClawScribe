@@ -2001,6 +2001,13 @@ async fn stop_recording_session<R: Runtime>(
             "audio_pending": audio_pending,
             "audio_save_failed": audio_save_failed,
             "capture_incomplete": capture_incomplete,
+            // How much audio is missing, so the notice can tell a few
+            // milliseconds from a real gap. Null for an unknown amount.
+            "capture_lost_ms": outcome.capture_details.as_ref().and_then(|details| details.lost_ms),
+            "other_capture_gaps": outcome
+                .capture_details
+                .as_ref()
+                .is_some_and(|details| details.other_capture_gaps),
             "recording_files_incomplete": outcome.recording_files_incomplete
         }),
     );
@@ -2712,12 +2719,17 @@ pub async fn get_recording_state() -> serde_json::Value {
         .unwrap_or_else(|e| e.into_inner());
     let is_recording = RECORDING.is_recording.load(Ordering::SeqCst);
     let is_stopping = is_stopping();
+    // The ID the saved meeting will have; Keep on this PC is stored under it.
+    let recording_id = active
+        .as_ref()
+        .and_then(|active| active.recording_id.clone());
     if let Some(sink) = active.as_ref().map(|active| &active.sink) {
         let state = &sink.capture;
         serde_json::json!({
             "is_recording": is_recording,
             "is_stopping": is_stopping,
             "session_id": sink.session_id,
+            "recording_id": recording_id,
             "recording_generation": sink.recording_generation,
             "recording_mode": if RECORDING.live_transcription.load(Ordering::SeqCst) { "live" } else { "audio_only" },
             "is_paused": state.is_paused(),
