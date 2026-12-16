@@ -721,6 +721,13 @@ where
     } else {
         info!("A speech segment succeeded on its retry");
     }
+    // A retry must not erase words the first attempt recognised: when the
+    // retry yields no text, the incomplete first result is kept as it is.
+    let has_text =
+        |result: &SegmentResult| matches!(result, Ok((text, ..)) if !text.trim().is_empty());
+    if has_text(&first) && !has_text(&second) {
+        return (first, true);
+    }
     (second, true)
 }
 
@@ -1082,6 +1089,22 @@ mod metrics_lifecycle_tests {
         let (result, retried, _) =
             run_attempts(vec![incomplete, complete("Synthetic words")], false).await;
         assert!(retried && !segment_needs_retry(&result));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_result_survives_a_retry_without_text() {
+        let incomplete = || -> SegmentResult { Ok(("Synth".to_owned(), None, true, None, None)) };
+        for second in [
+            Err(TranscriptionError::EngineFailed("Synthetic failure".into())),
+            complete("  "),
+        ] {
+            let (result, retried, calls) = run_attempts(vec![incomplete(), second], false).await;
+            assert!(retried);
+            assert_eq!(calls, 2);
+            let (text, _, partial, _, _) = result.expect("the first result is kept");
+            assert_eq!(text, "Synth");
+            assert!(partial, "the segment still counts as incomplete");
+        }
     }
 
     #[tokio::test]

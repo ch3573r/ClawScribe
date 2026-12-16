@@ -21,7 +21,11 @@ let stopListening: (() => void) | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 function publish(next: ReadonlySet<string>) {
-  if (next.size === saving.size && [...next].every(id => saving.has(id))) return;
+  if (next.size === saving.size && [...next].every(id => saving.has(id))) {
+    // Unchanged while a save still runs: keep checking, or a missed event would leave it marked forever.
+    schedule();
+    return;
+  }
   saving = next.size ? next : EMPTY;
   subscribers.forEach(notify => notify());
   schedule();

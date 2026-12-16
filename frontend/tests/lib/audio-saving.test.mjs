@@ -135,6 +135,28 @@ test('the saving state replaces the failed state and clears on the finished even
   assert.equal(view.render('meeting-a'), false);
 });
 
+test('while a save runs the store keeps asking, also when the answer has not changed', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const saving = () => Promise.resolve(['meeting-a']);
+  const view = setupStore([saving(), saving(), saving(), Promise.resolve([])]);
+  t.after(view.stop);
+  view.render('meeting-a');
+  await flush();
+  assert.equal(view.render('meeting-a'), true);
+  assert.equal(view.calls.length, 1);
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(view.calls.length, 2);
+  // The second answer equals the first; a missed finished event must still be noticed later.
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(view.calls.length, 3);
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(view.calls.length, 4);
+  assert.equal(view.render('meeting-a'), false);
+});
+
 test('a stop with pending audio marks the meeting, and an older answer cannot bring it back after it finished', async t => {
   const stale = deferred();
   const view = setupStore([Promise.resolve([]), stale.promise, Promise.resolve([])]);
