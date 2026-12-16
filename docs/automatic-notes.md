@@ -72,6 +72,14 @@ When a provider reports a context or output limit, supported paths try once
 with smaller excerpts and a concise final prompt. The saved result shows the
 number of excerpts condensed, reduction passes, and any limit retry.
 
+Providers that return structured notes (OpenAI, compatible endpoints and
+Codex) write the report directly in the notes language. They are asked to write
+the section headings and fillers such as "None noted." in that language too,
+keep the template's section order, and give due dates as `YYYY-MM-DD`. Whether
+a model follows that has not been measured. If such a provider returns no
+report text, ClawScribe builds one from the structured fields with German
+headings when the content is German and English otherwise.
+
 Providers that translate from an English draft preserve each citation's tag
 and order. If translation fails, ClawScribe saves the English notes. Select
 **Retry translation** to reuse the draft with the same notes settings and

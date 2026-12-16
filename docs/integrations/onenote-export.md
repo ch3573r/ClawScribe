@@ -20,6 +20,12 @@ The section name is generated from the meeting title/date and sanitized for
 OneNote constraints. This keeps exports predictable without requiring a section
 picker.
 
+The page header lists the date, duration, reviewed attendees and project tags.
+Its labels follow the language of the saved notes: German notes get German
+labels ("Datum", "Dauer", "Teilnehmende", "Projekt-Tags"), every other
+language English. Dates keep the `YYYY-MM-DD HH:MM` form. The label language
+does not count as a content change for duplicate protection.
+
 ## Why Section Listing Is Avoided
 
 Graph can return:

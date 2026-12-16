@@ -410,6 +410,7 @@ async fn add_task(
         title: draft.title,
         owner: draft.owner,
         due_date: nonempty_trimmed(draft.due_date),
+        due_text: None,
         details: nonempty_trimmed(draft.details),
         done: false,
         source_key: Some(source.key.clone()),

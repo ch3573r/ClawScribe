@@ -20,6 +20,7 @@ pub mod error;
 pub mod exporter;
 pub mod files;
 pub mod interactive_auth;
+pub(crate) mod labels;
 pub mod ledger;
 pub(crate) mod local_open;
 pub mod markdown_notes;

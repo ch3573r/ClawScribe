@@ -82,19 +82,10 @@ pub fn build_task_due_date_patch(action: &ExportActionItem) -> Option<serde_json
 }
 
 fn to_due_date_time(date: &str) -> Option<String> {
+    // Only a real calendar date in YYYY-MM-DD form. Due text that is not a
+    // date ("bis Freitag") never reaches this point as a date.
     let date = date.trim();
-    let bytes = date.as_bytes();
-    let looks_iso = date.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && date.chars().enumerate().all(|(i, c)| {
-            if i == 4 || i == 7 {
-                c == '-'
-            } else {
-                c.is_ascii_digit()
-            }
-        });
-    looks_iso.then(|| format!("{date}T00:00:00.0000000"))
+    crate::exports::markdown_notes::is_iso_date(date).then(|| format!("{date}T00:00:00.0000000"))
 }
 
 pub fn build_task_body(meeting: &MeetingExport, action: &ExportActionItem) -> String {
@@ -198,6 +189,20 @@ mod tests {
             due_date: Some("2026-07-01".into()),
             details: None,
             legacy_action: None,
+        }
+    }
+
+    #[test]
+    fn only_a_real_iso_calendar_date_becomes_a_todo_due_date() {
+        let mut item = action("action-1", "Send the offer");
+        item.due_date = Some("2027-01-15".into());
+        assert_eq!(
+            build_task_due_date_patch(&item).unwrap()["dueDateTime"]["dateTime"],
+            "2027-01-15T00:00:00.0000000"
+        );
+        for text in ["15.01.2027", "bis Freitag", "KW 3", "2027-02-30"] {
+            item.due_date = Some(text.into());
+            assert!(build_task_due_date_patch(&item).is_none(), "{text}");
         }
     }
 

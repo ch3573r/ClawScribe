@@ -1,3 +1,4 @@
+use crate::exports::labels::LabelLanguage;
 use crate::external_url::open_url_in_default_browser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -3672,7 +3673,7 @@ pub fn output_schema_json() -> String {
                     "properties": {
                         "task": { "type": "string" },
                         "owner": { "type": ["string", "null"] },
-                        "due_date": { "type": ["string", "null"] },
+                        "due_date": { "type": ["string", "null"], "description": "Due date in the form YYYY-MM-DD only, for example 2027-01-15. Convert a stated date to this form, using the meeting date for relative dates when it is given. Null when no date was stated or it cannot be resolved to one calendar day; never put other text here." },
                         "source_timestamp": { "type": ["string", "null"], "description": "Source tag of the supporting passage, copied exactly with brackets, such as [S12 00:12:34]. Null when no tag was supplied." },
                         "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
                     },
@@ -3782,26 +3783,41 @@ pub fn render_meeting_notes_markdown(
     {
         return markdown.trim().to_string();
     }
+    // The fixed headings follow the language the model wrote the content in.
+    let labels = LabelLanguage::of_text(&content_sample(output));
     let title = meeting_title
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Meeting Notes");
+        .unwrap_or(labels.pick("Meeting Notes", "Besprechungsnotizen"));
     let mut markdown = format!(
-        "# {title}\n\n## Executive Summary\n\n{}\n",
+        "# {title}\n\n## {}\n\n{}\n",
+        labels.pick("Executive Summary", "Zusammenfassung"),
         output.executive_summary.trim()
     );
 
-    markdown.push_str("\n## Decisions\n\n");
-    push_decisions(&mut markdown, &output.decisions);
-    markdown.push_str("\n## Risks And Blockers\n\n");
-    push_risks(&mut markdown, &output.risks_blockers);
-    markdown.push_str("\n## Open Questions\n\n");
-    push_questions(&mut markdown, &output.open_questions);
-    markdown.push_str("\n## Action Items\n\n");
-    push_actions(&mut markdown, &output.action_items);
-    markdown.push_str("\n## Follow-Up Email Draft\n\n");
+    let heading = |markdown: &mut String, english, german| {
+        markdown.push_str(&format!("\n## {}\n\n", labels.pick(english, german)));
+    };
+    heading(&mut markdown, "Decisions", "Entscheidungen");
+    push_decisions(&mut markdown, &output.decisions, labels);
+    heading(
+        &mut markdown,
+        "Risks And Blockers",
+        "Risiken und Hindernisse",
+    );
+    push_risks(&mut markdown, &output.risks_blockers, labels);
+    heading(&mut markdown, "Open Questions", "Offene Fragen");
+    push_questions(&mut markdown, &output.open_questions, labels);
+    heading(&mut markdown, "Action Items", "Aufgaben");
+    push_actions(&mut markdown, &output.action_items, labels);
+    heading(
+        &mut markdown,
+        "Follow-Up Email Draft",
+        "Entwurf der Folge-E-Mail",
+    );
     markdown.push_str(&format!(
-        "**Subject:** {}\n\n{}",
+        "**{}:** {}\n\n{}",
+        labels.pick("Subject", "Betreff"),
         output.follow_up_email.subject.trim(),
         output.follow_up_email.body_markdown.trim()
     ));
@@ -3809,9 +3825,75 @@ pub fn render_meeting_notes_markdown(
     markdown
 }
 
+/// The model's own prose in the structured output, to tell its language.
+fn content_sample(output: &MeetingNotesOutput) -> String {
+    let mut sample = output.executive_summary.clone();
+    for text in output
+        .decisions
+        .iter()
+        .map(|item| item.decision.as_str())
+        .chain(output.risks_blockers.iter().map(|item| item.risk.as_str()))
+        .chain(
+            output
+                .open_questions
+                .iter()
+                .map(|item| item.question.as_str()),
+        )
+        .chain(output.action_items.iter().map(|item| item.task.as_str()))
+    {
+        sample.push('\n');
+        sample.push_str(text);
+    }
+    sample
+}
+
+fn none_noted(labels: LabelLanguage) -> &'static str {
+    labels.pick("None noted.\n", "Keine festgehalten.\n")
+}
+
 #[cfg(test)]
 mod template_report_tests {
     use super::*;
+
+    #[test]
+    fn fallback_notes_use_german_scaffolding_for_german_content_and_stay_parseable() {
+        let raw = serde_json::json!({
+            "executive_summary": "Das Team hat den Zeitplan für die Einführung besprochen und die nächsten Schritte für das Angebot festgelegt.",
+            "decisions": [], "risks_blockers": [], "open_questions": [],
+            "action_items": [{"task":"Angebot an den Kunden senden","owner":"Björn","due_date":"2027-01-15","source_timestamp":null,"confidence":"high"}],
+            "follow_up_email": {"subject":"Nachbereitung","body_markdown":"Danke für das Gespräch."}
+        });
+        let german: MeetingNotesOutput = serde_json::from_value(raw).unwrap();
+        let markdown = render_meeting_notes_markdown(&None, &german);
+        for expected in [
+            "# Besprechungsnotizen",
+            "## Zusammenfassung",
+            "## Entscheidungen\n\nKeine festgehalten.",
+            "## Aufgaben",
+            "- [ ] Angebot an den Kunden senden (Verantwortlich: Björn; fällig: 2027-01-15; Konfidenz: hoch)",
+            "**Betreff:** Nachbereitung",
+        ] {
+            assert!(markdown.contains(expected), "{expected}\n{markdown}");
+        }
+        assert!(!markdown.contains("None noted"));
+        let parsed = crate::exports::markdown_notes::parse_action_items(&markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].task, "Angebot an den Kunden senden");
+        assert_eq!(parsed[0].owner.as_deref(), Some("Björn"));
+        assert_eq!(parsed[0].due_date.as_deref(), Some("2027-01-15"));
+
+        let english: MeetingNotesOutput = serde_json::from_value(serde_json::json!({
+            "executive_summary": "The team discussed the rollout schedule and agreed on the next steps for the offer.",
+            "decisions": [], "risks_blockers": [], "open_questions": [],
+            "action_items": [], "follow_up_email": {"subject":"","body_markdown":""}
+        }))
+        .unwrap();
+        let markdown = render_meeting_notes_markdown(&None, &english);
+        assert!(markdown.contains("## Action Items\n\nNone noted."));
+        let schema: serde_json::Value = serde_json::from_str(&output_schema_json()).unwrap();
+        let due = &schema["properties"]["action_items"]["items"]["properties"]["due_date"];
+        assert!(due["description"].as_str().unwrap().contains("YYYY-MM-DD"));
+    }
 
     #[test]
     fn template_report_retains_structured_exports_and_legacy_outputs_still_render() {
@@ -3844,9 +3926,12 @@ mod template_report_tests {
     }
 }
 
-fn push_decisions(markdown: &mut String, items: &[DecisionItem]) {
+// The metadata labels stay readable for the action parser in both languages
+// (`exports::markdown_notes`): "owner"/"Verantwortlich", "due"/"fällig",
+// "timestamp"/"Zeitstempel" and "confidence"/"Konfidenz" mark the tail it cuts.
+fn push_decisions(markdown: &mut String, items: &[DecisionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3854,17 +3939,26 @@ fn push_decisions(markdown: &mut String, items: &[DecisionItem]) {
             "- {}{}\n",
             item.decision.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
-                ("confidence", Some(confidence_str(&item.confidence))),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
+                (
+                    labels.pick("confidence", "Konfidenz"),
+                    Some(confidence_str(&item.confidence, labels)),
+                ),
             ])
         ));
     }
 }
 
-fn push_risks(markdown: &mut String, items: &[RiskBlockerItem]) {
+fn push_risks(markdown: &mut String, items: &[RiskBlockerItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3872,18 +3966,27 @@ fn push_risks(markdown: &mut String, items: &[RiskBlockerItem]) {
             "- {}{}\n",
             item.risk.trim(),
             metadata_suffix([
-                ("impact", item.impact.as_deref()),
-                ("mitigation", item.mitigation.as_deref()),
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
+                (labels.pick("impact", "Auswirkung"), item.impact.as_deref()),
+                (
+                    labels.pick("mitigation", "Gegenmaßnahme"),
+                    item.mitigation.as_deref()
+                ),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
             ])
         ));
     }
 }
 
-fn push_questions(markdown: &mut String, items: &[OpenQuestionItem]) {
+fn push_questions(markdown: &mut String, items: &[OpenQuestionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3891,16 +3994,22 @@ fn push_questions(markdown: &mut String, items: &[OpenQuestionItem]) {
             "- {}{}\n",
             item.question.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("timestamp", item.timestamp.as_deref()),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.timestamp.as_deref()
+                ),
             ])
         ));
     }
 }
 
-fn push_actions(markdown: &mut String, items: &[ActionItem]) {
+fn push_actions(markdown: &mut String, items: &[ActionItem], labels: LabelLanguage) {
     if items.is_empty() {
-        markdown.push_str("None noted.\n");
+        markdown.push_str(none_noted(labels));
         return;
     }
     for item in items {
@@ -3908,10 +4017,19 @@ fn push_actions(markdown: &mut String, items: &[ActionItem]) {
             "- [ ] {}{}\n",
             item.task.trim(),
             metadata_suffix([
-                ("owner", item.owner.as_deref()),
-                ("due", item.due_date.as_deref()),
-                ("timestamp", item.source_timestamp.as_deref()),
-                ("confidence", Some(confidence_str(&item.confidence))),
+                (
+                    labels.pick("owner", "Verantwortlich"),
+                    item.owner.as_deref()
+                ),
+                (labels.due(), item.due_date.as_deref()),
+                (
+                    labels.pick("timestamp", "Zeitstempel"),
+                    item.source_timestamp.as_deref()
+                ),
+                (
+                    labels.pick("confidence", "Konfidenz"),
+                    Some(confidence_str(&item.confidence, labels)),
+                ),
             ])
         ));
     }
@@ -3939,11 +4057,11 @@ where
     }
 }
 
-fn confidence_str(confidence: &Confidence) -> &'static str {
+fn confidence_str(confidence: &Confidence, labels: LabelLanguage) -> &'static str {
     match confidence {
-        Confidence::High => "high",
-        Confidence::Medium => "medium",
-        Confidence::Low => "low",
+        Confidence::High => labels.pick("high", "hoch"),
+        Confidence::Medium => labels.pick("medium", "mittel"),
+        Confidence::Low => labels.pick("low", "niedrig"),
     }
 }
 

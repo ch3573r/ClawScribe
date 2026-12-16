@@ -11,7 +11,11 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
+/// How long a request waits for the meeting link to open.
 const WAIT_MS: i64 = 5 * 60_000;
+/// How long before the event start a new call may start recording without a
+/// prompt. It covers joining early and waiting in the lobby.
+const EARLY_JOIN_MS: i64 = 15 * 60_000;
 const EXPIRED: &str = "The invitation to record is no longer active.";
 
 pub(super) struct Invitation {
@@ -21,8 +25,9 @@ pub(super) struct Invitation {
     room: [u8; 32],
     deadline: Instant,
     expires_at: i64,
+    starts_at: i64,
+    ends_at: i64,
     epoch: u64,
-    near_start: bool,
     // None until the pre-launch scan finishes and the launcher succeeds.
     active_before: Option<Vec<String>>,
     open_before: Vec<String>,
@@ -57,13 +62,19 @@ impl Invitation {
             room,
             expires_at: now + wait,
             deadline: Instant::now() + Duration::from_millis(wait as u64),
+            starts_at: start,
+            ends_at: end,
             epoch: recording_epoch(),
-            near_start: start <= now + WAIT_MS,
             active_before: None,
             open_before: Vec::new(),
             timeout: None,
             baseline_serial: 0,
         })
+    }
+
+    /// The event is under way or starts within `EARLY_JOIN_MS`.
+    fn near_start(&self) -> bool {
+        Utc::now().timestamp_millis() >= self.starts_at - EARLY_JOIN_MS
     }
 
     pub(super) fn current(&self) -> bool {
@@ -82,9 +93,13 @@ impl Invitation {
         match call.room_identity {
             Some(room) if room != self.room => Mode::Off,
             None if self.provider != Provider::Teams => Mode::Off,
-            // For Meet, the baseline only includes windows that already showed
-            // this room. Teams retains the check against every open window.
-            Some(_) if self.near_start && !self.open_before.contains(&call.window) => Mode::Auto,
+            // A new window near the event time starts without a prompt: the
+            // invited room, or, in the Teams desktop app that exposes no room,
+            // the one new call (the monitor acts only on a single active call).
+            // The click on Join and record is the consent. For Meet, the
+            // baseline only includes windows that already showed this room.
+            // Teams retains the check against every open window.
+            _ if self.near_start() && !self.open_before.contains(&call.window) => Mode::Auto,
             _ => Mode::Prompt,
         }
     }
@@ -123,6 +138,12 @@ impl Invitation {
         } else {
             scan.open_windows.clone()
         };
+        // The link is open: wait for the call, including a lobby, until the
+        // event ends.
+        let now = Utc::now().timestamp_millis();
+        let remaining = (self.ends_at - now).max(0);
+        self.expires_at = self.ends_at;
+        self.deadline = Instant::now() + Duration::from_millis(remaining as u64);
         Ok(())
     }
 }
@@ -295,7 +316,6 @@ pub async fn join_and_record<R: Runtime>(
 ) -> Result<(), String> {
     let (url, mut join) = prepare_invitation(&url, link, &end)?;
     let id = join.id.clone();
-    let deadline = join.deadline;
     let provider = join.provider;
     let (timeout, removed) = tokio::sync::oneshot::channel();
     join.timeout = Some(timeout);
@@ -326,15 +346,39 @@ pub async fn join_and_record<R: Runtime>(
     let timer_app = app.clone();
     let timer_id = id.clone();
     tauri::async_runtime::spawn(async move {
-        if tokio::time::timeout_at(deadline.into(), removed)
-            .await
-            .is_err()
-            && cancel(&timer_app, &timer_id)
-        {
-            let _ = timer_app.emit(
-                "recording-start-feedback",
-                "The request to record the meeting expired.",
-            );
+        let mut removed = removed;
+        // Opening the link moves the deadline to the event end, so read it
+        // again each time it passes.
+        loop {
+            let Some(deadline) = tracker()
+                .join
+                .as_ref()
+                .filter(|join| join.id == timer_id)
+                .map(|join| join.deadline)
+            else {
+                break;
+            };
+            if tokio::time::timeout_at(deadline.into(), &mut removed)
+                .await
+                .is_ok()
+            {
+                break; // The invitation was admitted, cancelled or replaced.
+            }
+            let extended = tracker()
+                .join
+                .as_ref()
+                .filter(|join| join.id == timer_id)
+                .is_some_and(|join| join.deadline > Instant::now());
+            if extended {
+                continue;
+            }
+            if cancel(&timer_app, &timer_id) {
+                let _ = timer_app.emit(
+                    "recording-start-feedback",
+                    "The request to record the meeting expired.",
+                );
+            }
+            break;
         }
     });
     if !crate::tray::check_can_record(&app).await {
@@ -635,9 +679,14 @@ mod tests {
         let id = joined.id.clone();
         let unknown = call("desktop", None);
         let scan = snapshot(vec![unknown.clone()]);
+        // A desktop window that was already open needs confirmation.
+        let baseline = CallScan {
+            open_windows: vec![unknown.window.clone()],
+            ..snapshot(vec![])
+        };
         tracker.reserve_join(joined).unwrap();
         tracker
-            .launch_join(&id, Some(&snapshot(vec![])), || Ok(()))
+            .launch_join(&id, Some(&baseline), || Ok(()))
             .unwrap();
         let revision = tracker.revision();
         assert_eq!(
@@ -707,7 +756,12 @@ mod tests {
     #[test]
     fn dismissing_a_calendar_prompt_skips_that_call_and_keeps_the_invitation() {
         let mut tracker = Tracker::new(CallSettings::default());
-        arm(&mut tracker, &snapshot(vec![]));
+        // The desktop window was open before the link, so it needs confirmation.
+        let baseline = CallScan {
+            open_windows: vec!["desktop Teams".into()],
+            ..snapshot(vec![])
+        };
+        arm(&mut tracker, &baseline);
         let scan = snapshot(vec![call("desktop Teams", None)]);
         assert_eq!(
             tracker.observe(tracker.revision(), Some(&scan), IDLE),
@@ -762,7 +816,10 @@ mod tests {
     #[test]
     fn a_canceled_desktop_prompt_does_not_suppress_confirmation_for_the_next_join() {
         let mut tracker = Tracker::new(CallSettings::default());
-        let baseline = snapshot(vec![]);
+        let baseline = CallScan {
+            open_windows: vec!["reused desktop window".into()],
+            ..snapshot(vec![])
+        };
         let desktop = snapshot(vec![call("reused desktop window", None)]);
         let first = arm(&mut tracker, &baseline);
         assert_eq!(
@@ -810,5 +867,158 @@ mod tests {
             tracker.observe(tracker.revision(), Some(&active), IDLE),
             Decision::Nothing
         );
+    }
+
+    fn invitation_at(start_in: chrono::Duration, end_in: chrono::Duration) -> Invitation {
+        let now = Utc::now();
+        let link = serde_json::from_value(serde_json::json!({
+            "eventId": "selected", "subject": "Planning", "start": (now + start_in).to_rfc3339(),
+        }))
+        .unwrap();
+        Invitation::new(link, Provider::Teams, [1; 32], &(now + end_in).to_rfc3339()).unwrap()
+    }
+
+    const RECORDING: Context = Context {
+        idle: false,
+        recording: true,
+    };
+
+    #[test]
+    fn an_opened_link_waits_in_the_lobby_until_the_event_ends() {
+        let mut tracker = Tracker::new(CallSettings::default());
+        // Clicked ten minutes early for a one-hour meeting.
+        let join = invitation_at(chrono::Duration::minutes(10), chrono::Duration::minutes(70));
+        let id = join.id.clone();
+        tracker.reserve_join(join).unwrap();
+        let waiting = tracker.join.as_ref().unwrap().deadline;
+        assert!(waiting <= Instant::now() + Duration::from_millis(WAIT_MS as u64));
+        tracker
+            .launch_join(&id, Some(&snapshot(vec![])), || Ok(()))
+            .unwrap();
+        let join = tracker.join.as_ref().unwrap();
+        assert!(join.deadline > Instant::now() + Duration::from_secs(65 * 60));
+        assert!(join.current());
+        // Far past the old five minutes the request is still armed, and the
+        // call that appears after the lobby starts without a prompt.
+        tracker.join.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(60);
+        assert!(tracker.join.as_ref().unwrap().armed());
+        let lobby = snapshot(vec![call("new call window", None)]);
+        assert!(matches!(
+            tracker.observe(tracker.revision(), Some(&lobby), IDLE),
+            Decision::Start { .. }
+        ));
+        // The event end still ends the request.
+        tracker.join.as_mut().unwrap().deadline = Instant::now();
+        assert!(!tracker.join.as_ref().unwrap().current());
+
+        // An event much later than the click asks first, even for a new window.
+        let mut later = Tracker::new(CallSettings::default());
+        let join = invitation_at(chrono::Duration::hours(3), chrono::Duration::hours(4));
+        let id = join.id.clone();
+        later.reserve_join(join).unwrap();
+        later
+            .launch_join(&id, Some(&snapshot(vec![])), || Ok(()))
+            .unwrap();
+        assert_eq!(
+            later.observe(later.revision(), Some(&lobby), IDLE),
+            Decision::Prompt
+        );
+    }
+
+    #[test]
+    fn one_new_desktop_call_starts_without_a_prompt_but_two_new_calls_do_not() {
+        let mut tracker = Tracker::new(CallSettings::default());
+        let existing = call("existing main window", None);
+        let baseline = CallScan {
+            open_windows: vec![existing.window.clone()],
+            ..snapshot(vec![])
+        };
+        arm(&mut tracker, &baseline);
+        let revision = tracker.revision();
+        let first = call("new call window", None);
+        let second = call("second new call window", None);
+        // Two simultaneous new calls: nothing starts on its own.
+        assert_eq!(
+            tracker.observe(
+                revision,
+                Some(&snapshot(vec![first.clone(), second.clone()])),
+                IDLE
+            ),
+            Decision::Nothing
+        );
+        assert!(tracker.prompt().is_none());
+        // A call in a window open before the link asks first.
+        let mut reused = Tracker::new(CallSettings::default());
+        arm(&mut reused, &baseline);
+        assert_eq!(
+            reused.observe(reused.revision(), Some(&snapshot(vec![existing])), IDLE),
+            Decision::Prompt
+        );
+        // Exactly one new call starts without a further prompt.
+        let Decision::Start {
+            call: started,
+            serial,
+        } = tracker.observe(revision, Some(&snapshot(vec![first.clone()])), IDLE)
+        else {
+            panic!("a single new desktop call should start");
+        };
+        assert_eq!(started, first);
+        assert!(tracker.may_begin(&first, serial, revision, true, false));
+    }
+
+    #[test]
+    fn a_joined_recording_stops_when_its_call_ends_with_detection_off() {
+        let mut tracker = Tracker::new(CallSettings::default());
+        assert!(!tracker.settings().auto_stop);
+        let id = arm(&mut tracker, &snapshot(vec![]));
+        let joined = call("new call window", None);
+        let active = snapshot(vec![joined.clone()]);
+        let Decision::Start { call: started, .. } =
+            tracker.observe(tracker.revision(), Some(&active), IDLE)
+        else {
+            panic!("expected the joined call to start");
+        };
+        // Native admission consumes the invitation; the recorder reports.
+        assert!(tracker.clear_join(&id));
+        let admitted = tracker.revision();
+        tracker.started(&started, Some("joined-session".into()), admitted, true);
+        assert!(tracker.watching());
+        assert_eq!(tracker.providers(), [Provider::Teams]);
+        // Other settings changes keep the automatic stop.
+        tracker.apply_settings(CallSettings {
+            providers: vec![Provider::Zoom],
+            ..CallSettings::default()
+        });
+        let revision = tracker.revision();
+        assert_eq!(
+            tracker.observe(revision, Some(&active), RECORDING),
+            Decision::Nothing
+        );
+        let gone = snapshot(vec![]);
+        for _ in 1..super::super::MISSES_TO_END {
+            assert_eq!(
+                tracker.observe(revision, Some(&gone), RECORDING),
+                Decision::Nothing
+            );
+        }
+        let Decision::Stop(owner) = tracker.observe(revision, Some(&gone), RECORDING) else {
+            panic!("the joined recording must stop within three scans");
+        };
+        assert_eq!(owner.session, "joined-session");
+        assert!(owner.joined);
+        assert!(!tracker.watching());
+
+        // An ordinary start with detection off is not stopped.
+        let mut manual = Tracker::new(CallSettings::default());
+        let id = arm(&mut manual, &snapshot(vec![]));
+        let Decision::Start { call: started, .. } =
+            manual.observe(manual.revision(), Some(&active), IDLE)
+        else {
+            panic!("expected a start");
+        };
+        assert!(manual.clear_join(&id));
+        let admitted = manual.revision();
+        manual.started(&started, Some("other".into()), admitted, false);
+        assert!(!manual.watching());
     }
 }

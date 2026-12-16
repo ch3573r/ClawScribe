@@ -27,6 +27,11 @@ pub struct ReviewedAction {
     pub title: String,
     pub owner: Option<String>,
     pub due_date: Option<String>,
+    /// The due value as the summary wrote it when it is not a calendar date
+    /// ("bis Freitag", "KW 3"). Shown for review only and never exported as a
+    /// date. It is dropped once a due date is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_text: Option<String>,
     pub done: bool,
     pub source_key: Option<String>,
     pub legacy_action: Option<LegacyAction>,
@@ -162,6 +167,17 @@ fn validate(actions: &mut Vec<ReviewedAction>) -> Result<(), String> {
             due.len() != 10 || chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").is_err()
         }) {
             return Err("Use a valid due date or leave it blank.".into());
+        }
+        action.due_text = action
+            .due_text
+            .take()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty() && action.due_date.is_none());
+        if action.due_text.as_ref().is_some_and(|text| {
+            text.chars().count() > super::markdown_notes::DUE_TEXT_MAX_CHARS
+                || text.contains(['\r', '\n'])
+        }) {
+            return Err("The due note must fit on one line of up to 120 characters.".into());
         }
         if action
             .details
@@ -569,13 +585,22 @@ pub(super) fn remaining_suggestions(
                 title_hash: hash,
                 id: action.local_action_id,
             };
+            let due_date = action
+                .due_date
+                .filter(|due| super::markdown_notes::is_iso_date(due));
             ReviewedAction {
                 id: uuid::Uuid::new_v4().to_string(),
                 title: action.task.chars().take(255).collect(),
                 owner: action.owner.map(|owner| owner.chars().take(160).collect()),
-                due_date: action
-                    .due_date
-                    .filter(|due| chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").is_ok()),
+                due_text: suggestion
+                    .due_text
+                    .filter(|_| due_date.is_none())
+                    .map(|text| {
+                        text.chars()
+                            .take(super::markdown_notes::DUE_TEXT_MAX_CHARS)
+                            .collect()
+                    }),
+                due_date,
                 done: suggestion.done,
                 source_key: suggestion.source_key,
                 legacy_action: Some(legacy_action),
@@ -640,19 +665,27 @@ pub(super) fn summary_suggestions(
                 .and_then(|row_hash| seen.get_mut(row_hash).and_then(Vec::pop))
         });
         if let Some(index) = shown {
-            let fields = as_row.map(|row| row.action);
             let rendered = &mut suggestions[index];
             rendered.source_key = rendered.source_key.take().or(suggestion.source_key);
-            rendered.action.owner = rendered
-                .action
-                .owner
-                .take()
-                .or_else(|| fields.as_ref().and_then(|fields| fields.owner.clone()));
-            rendered.action.due_date = rendered
-                .action
-                .due_date
-                .take()
-                .or_else(|| fields.and_then(|fields| fields.due_date));
+            rendered.action.owner = rendered.action.owner.take().or_else(|| {
+                as_row
+                    .as_ref()
+                    .and_then(|fields| fields.action.owner.clone())
+            });
+            // A date from either side wins over text that is not a date.
+            rendered.action.due_date = rendered.action.due_date.take().or_else(|| {
+                as_row
+                    .as_ref()
+                    .and_then(|fields| fields.action.due_date.clone())
+            });
+            rendered.due_text = if rendered.action.due_date.is_some() {
+                None
+            } else {
+                rendered
+                    .due_text
+                    .take()
+                    .or_else(|| as_row.and_then(|fields| fields.due_text))
+            };
         } else if row_hash.as_ref().is_some_and(|row_hash| {
             seen.contains_key(row_hash) || previously_rendered.contains(row_hash)
         }) {
@@ -1150,6 +1183,7 @@ mod tests {
             title: "Send review".into(),
             owner: None,
             due_date: None,
+            due_text: None,
             done: false,
             source_key: None,
             legacy_action: None,
@@ -1237,6 +1271,57 @@ mod tests {
     }
 
     #[test]
+    fn due_text_that_is_not_a_date_reaches_the_review_and_never_becomes_a_date() {
+        let markdown = "## Aufgaben\n| Aufgabe | Verantwortlich | Fällig |\n| --- | --- | --- |\n| Angebot senden | Björn | 15.01.2027 |\n| Bericht schreiben | Dana | bis Freitag |";
+        // A structured item supplies an ISO date for the row whose cell was text.
+        let summary = serde_json::json!({"structured_meeting_output": {"action_items": [
+            {"task": "Bericht schreiben", "owner": "Dana", "due_date": "2027-01-22"},
+            {"task": "Plan abstimmen", "owner": null, "due_date": "KW 3"}
+        ]}});
+        let rows = remaining_suggestions(summary_suggestions(markdown, None), &[], &[], None);
+        assert_eq!(rows[0].owner.as_deref(), Some("Björn"));
+        assert_eq!(rows[0].due_date.as_deref(), Some("2027-01-15"));
+        assert_eq!(rows[0].due_text, None);
+        assert_eq!(rows[1].due_date, None);
+        assert_eq!(rows[1].due_text.as_deref(), Some("bis Freitag"));
+        let json = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(json["dueText"], "bis Freitag");
+        assert!(serde_json::to_value(&rows[0])
+            .unwrap()
+            .get("dueText")
+            .is_none());
+
+        let merged = remaining_suggestions(
+            summary_suggestions(markdown, Some(&summary)),
+            &[],
+            &[],
+            Some(&summary),
+        );
+        assert_eq!(merged[1].due_date.as_deref(), Some("2027-01-22"));
+        assert_eq!(merged[1].due_text, None);
+        assert_eq!(merged[2].title, "Plan abstimmen");
+        assert_eq!(merged[2].due_date, None);
+        assert_eq!(merged[2].due_text.as_deref(), Some("KW 3"));
+
+        // Saving keeps the text while there is no date and drops it with one.
+        let mut saved = vec![rows[1].clone()];
+        validate(&mut saved).unwrap();
+        assert_eq!(saved[0].due_text.as_deref(), Some("bis Freitag"));
+        saved[0].due_date = Some("2027-01-22".into());
+        validate(&mut saved).unwrap();
+        assert_eq!(saved[0].due_text, None);
+        saved[0].due_date = None;
+        saved[0].due_text = Some("x".repeat(121));
+        assert!(validate(&mut saved).is_err());
+        // Old saved actions without the field still load.
+        let old = format!(
+            r#"[{{"id":"{}","title":"Send","owner":null,"dueDate":null,"done":false,"sourceKey":null,"legacyAction":null}}]"#,
+            uuid::Uuid::new_v4()
+        );
+        assert_eq!(decode(&old).unwrap()[0].due_text, None);
+    }
+
+    #[test]
     fn reordered_actions_keep_their_review_and_new_suggestions_can_be_added() {
         let mut reviewed = remaining_suggestions(
             summary_suggestions("## Action items\n- Send report\n- Review plan", None),
@@ -1287,6 +1372,7 @@ mod tests {
             title: "Send Maße".into(),
             owner: None,
             due_date: None,
+            due_text: None,
             done: false,
             source_key: Some(source.key.clone()),
             legacy_action: None,
@@ -1411,6 +1497,7 @@ mod tests {
             title: "Send Maße".into(),
             owner: None,
             due_date: None,
+            due_text: None,
             done: false,
             source_key: Some(source.key.clone()),
             legacy_action: None,

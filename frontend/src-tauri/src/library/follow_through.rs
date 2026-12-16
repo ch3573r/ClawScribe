@@ -1,6 +1,9 @@
 //! Local follow-through over stable, user-reviewed meeting records.
 use super::calendar::{self, CalendarLink};
-use crate::{exports::actions, state::AppState};
+use crate::{
+    exports::{actions, labels::LabelLanguage},
+    state::AppState,
+};
 use chrono::{Days, Local, NaiveDate};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,9 @@ pub(crate) struct OpenAction {
     title: String,
     owner: Option<String>,
     due_date: Option<String>,
+    /// The due value as written when it is not a date, for review only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_text: Option<String>,
     source_key: Option<String>,
     done: bool,
 }
@@ -30,6 +36,7 @@ impl From<actions::ReviewedAction> for OpenAction {
             title: action.title,
             owner: action.owner,
             due_date: action.due_date,
+            due_text: action.due_text,
             source_key: action.source_key,
             done: action.done,
         }
@@ -539,14 +546,43 @@ pub(crate) async fn get_reviewed_follow_up_draft(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<FollowUpDraft, String> {
-    let mut conn = state
-        .db_manager
-        .pool()
-        .acquire()
+    follow_up_draft(state.db_manager.pool(), &meeting_id).await
+}
+
+/// The language of the fixed words in a follow-up draft: the series' chosen
+/// summary language, else the language of the saved notes, else that of the
+/// action titles.
+async fn draft_language(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    link: Option<&CalendarLink>,
+    actions: &[OpenAction],
+) -> LabelLanguage {
+    if let Some(link) = link {
+        if let Ok(Some(code)) = summary_language(pool, link).await {
+            return LabelLanguage::from_code(Some(&code));
+        }
+    }
+    if let Some(language) = crate::exports::labels::saved_notes_language(pool, meeting_id).await {
+        return language;
+    }
+    let titles = actions
+        .iter()
+        .map(|action| action.title.as_str())
+        .collect::<Vec<_>>()
+        .join(". ");
+    tauri::async_runtime::spawn_blocking(move || LabelLanguage::of_text(&titles))
         .await
-        .map_err(|_| READ_ERROR)?;
-    let meeting = meeting_row(&mut conn, &meeting_id).await?;
-    let recipients = draft_recipients(meeting.calendar().as_ref());
+        .unwrap_or_default()
+}
+
+async fn follow_up_draft(pool: &SqlitePool, meeting_id: &str) -> Result<FollowUpDraft, String> {
+    let meeting = {
+        let mut conn = pool.acquire().await.map_err(|_| READ_ERROR)?;
+        meeting_row(&mut conn, meeting_id).await?
+    };
+    let calendar = meeting.calendar();
+    let recipients = draft_recipients(calendar.as_ref());
     let title: String = meeting
         .title
         .split_whitespace()
@@ -555,18 +591,21 @@ pub(crate) async fn get_reviewed_follow_up_draft(
         .chars()
         .take(190)
         .collect();
+    let actions: Vec<_> = open_actions(meeting.reviewed_actions.as_deref())?.collect();
+    let language = draft_language(pool, meeting_id, calendar.as_ref(), &actions).await;
     let mut body = String::new();
-    for action in open_actions(meeting.reviewed_actions.as_deref())? {
+    for action in actions {
+        let due = match (action.due_date, action.due_text) {
+            (Some(date), _) => format!(" ({} {date})", language.due()),
+            (None, Some(text)) => format!(" ({}: {text})", language.due()),
+            (None, None) => String::new(),
+        };
         let line = format!(
-            "- {}{}{}\n",
+            "- {}{}{due}\n",
             action.title,
             action
                 .owner
                 .map(|owner| format!(" — {owner}"))
-                .unwrap_or_default(),
-            action
-                .due_date
-                .map(|date| format!(" (due {date})"))
                 .unwrap_or_default(),
         );
         if body.len() + line.len() > 3_000 {
@@ -576,7 +615,7 @@ pub(crate) async fn get_reviewed_follow_up_draft(
     }
     Ok(FollowUpDraft {
         recipients,
-        subject: format!("Follow-up: {title}"),
+        subject: format!("{}: {title}", language.follow_up_subject()),
         body,
     })
 }
@@ -1103,5 +1142,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url, "mailto:present%2Bproject@example.com?subject=Review%20%26%20decide&body=Line%20one%0D%0ABcc%3A%20harmless");
+    }
+
+    #[tokio::test]
+    async fn the_follow_up_draft_uses_the_language_of_the_saved_notes() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        let actions = json!([
+            {"id": uuid::Uuid::from_u128(1).to_string(), "title": "Angebot senden", "owner": "Björn",
+             "dueDate": "2027-01-15", "done": false, "sourceKey": null, "legacyAction": null},
+            {"id": uuid::Uuid::from_u128(2).to_string(), "title": "Bericht schreiben", "owner": null,
+             "dueDate": null, "dueText": "bis Freitag", "done": false, "sourceKey": null, "legacyAction": null}
+        ]);
+        for (id, notes) in [
+            ("german", "## Zusammenfassung\n\nDas Team hat den Zeitplan für die Einführung besprochen und die nächsten Schritte festgelegt."),
+            ("english", "## Summary\n\nThe team discussed the rollout schedule and agreed on the next steps."),
+        ] {
+            sqlx::query("INSERT INTO meetings(id,title,created_at,updated_at,reviewed_actions) VALUES (?1,'Planung',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?2)")
+                .bind(id).bind(actions.to_string()).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result) VALUES (?1, 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?2)")
+                .bind(id).bind(json!({"markdown": notes}).to_string()).execute(&pool).await.unwrap();
+        }
+        let german = follow_up_draft(&pool, "german").await.unwrap();
+        assert_eq!(german.subject, "Nachbereitung: Planung");
+        assert_eq!(
+            german.body,
+            "- Angebot senden — Björn (fällig 2027-01-15)\n- Bericht schreiben (fällig: bis Freitag)\n"
+        );
+        let english = follow_up_draft(&pool, "english").await.unwrap();
+        assert_eq!(english.subject, "Follow-up: Planung");
+        assert_eq!(
+            english.body,
+            "- Angebot senden — Björn (due 2027-01-15)\n- Bericht schreiben (due: bis Freitag)\n"
+        );
     }
 }

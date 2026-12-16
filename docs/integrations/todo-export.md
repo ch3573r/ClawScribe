@@ -39,6 +39,9 @@ Each selected action item becomes a To Do task:
 - `title`: reviewed task title
 - `body`: reviewed notes plus meeting/source context
 - `dueDateTime`: set only when the action item has a plain `YYYY-MM-DD` due date
+  that is a real calendar day. Due text that is not a date ("bis Freitag",
+  "KW 3") is kept for review only and never sent as a date. The accepted date
+  forms are listed in `planner-export.md`.
 
 Owner names from the summary remain a note hint. To Do export does not map
 owners to Azure AD users or assign tasks to other people.

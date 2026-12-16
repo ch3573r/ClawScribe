@@ -1958,7 +1958,7 @@ pub(crate) fn structured_provider_prompt(
     language: &str,
 ) -> String {
     let language = language_name_from_code(language).unwrap_or("English");
-    format!("{custom}\n\nPopulate notes_markdown with the complete meeting report in {language}, using the exact section layout and instructions below. Include supplied source links with supported claims. Also populate all structured decision, risk, question, action and email fields for exports. Do not omit structured fields just because they are in the report.\n\n{}\n\n{}", template.to_markdown_structure(), template.to_section_instructions())
+    format!("{custom}\n\nPopulate notes_markdown with the complete meeting report in {language}, using the exact section layout and instructions below. Write the section headings and filler text such as \"None noted.\" in {language} too, keeping the sections in the given order. Write due dates as YYYY-MM-DD. Include supplied source links with supported claims. Also populate all structured decision, risk, question, action and email fields for exports. Do not omit structured fields just because they are in the report.\n\n{}\n\n{}", template.to_markdown_structure(), template.to_section_instructions())
 }
 
 #[cfg(test)]

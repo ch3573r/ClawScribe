@@ -320,6 +320,7 @@ mod tests {
             attendees: vec!["Alex & Dana".into()],
             tags: vec!["Roadmap".into()],
             bookmarks: vec![(42.0, "<Decision>".into())],
+            language: Default::default(),
         };
         meeting.metadata = header.onenote(true);
         let pages = build_pages(&meeting, DEFAULT_PAGE_BUDGET_BYTES);
