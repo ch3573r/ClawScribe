@@ -1924,11 +1924,23 @@ async fn stop_recording_session<R: Runtime>(
     let drain_timed_out = drain.drain_timed_out;
 
     let library_save_failed = meeting_id.is_none();
+    // The same rule as the meeting page: under a second of counted loss is
+    // noted there quietly; an unknown amount or an interruption needs a look.
+    const CAPTURE_ATTENTION_MS: u64 = 1_000;
+    let capture_needs_attention = capture_incomplete
+        && outcome.capture_details.as_ref().is_none_or(|details| {
+            details.other_capture_gaps
+                || details
+                    .lost_ms
+                    .is_none_or(|lost| lost >= CAPTURE_ATTENTION_MS)
+        });
     let message = if library_save_failed {
         "Recording stopped. Open Interrupted recordings to recover the meeting."
     } else if audio_save_failed {
         "Recording stopped; audio recovery is needed"
-    } else if capture_incomplete {
+    } else if capture_needs_attention && audio_pending {
+        "Recording stopped; some audio is missing. The audio is still being saved."
+    } else if capture_needs_attention {
         "Recording stopped; available audio was saved with capture gaps"
     } else if transcription_incomplete && (audio_saved || audio_pending) {
         "Recording stopped; some queued audio still needs retranscription"
