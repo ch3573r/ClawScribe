@@ -640,6 +640,18 @@ to require an unlinked path and verified ownership.
 Open **Interrupted recordings** in **Settings → General** to recover an earlier
 meeting while recording. The recovery list excludes the current recording.
 
+The check for interrupted recordings looks at the newest recording folders
+first and skips saved meetings that have no unfinished audio. In a very large or
+slow recordings location it can stop before it has checked every folder; it
+then says so, and scanning again checks further. A recordings location that is
+offline, renamed or not accessible is named instead of being skipped silently;
+reconnect it and scan again. Nothing is deleted by the scan.
+
+If the audio of an interrupted recording cannot be rebuilt, for example because
+the disk is nearly full, recovery names the likely cause and can save the
+transcript without audio. The recording files stay in the folder untouched;
+free space and recover again later to add the audio to the same meeting.
+
 If a recovery scan cannot verify a draft's folder or read its recording marker,
 **Interrupted recordings** shows **Folder unverified** and lets you preview the
 cached transcript. Reconnect the location or let OneDrive finish downloading,

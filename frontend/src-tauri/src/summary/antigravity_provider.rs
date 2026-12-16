@@ -284,9 +284,7 @@ async fn run_isolated(
     token: CancellationToken,
     timeout: Duration,
 ) -> Result<ProcessOutput, String> {
-    let scratch = tempfile::Builder::new()
-        .prefix("clawscribe-antigravity-")
-        .tempdir()
+    let scratch = super::cli_scratch::create(super::cli_scratch::ANTIGRAVITY_PREFIX)
         .map_err(|_| "Could not prepare an isolated Antigravity session")?;
     cli_process::run(
         MESSAGES,

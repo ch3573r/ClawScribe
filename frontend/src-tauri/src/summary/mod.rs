@@ -56,6 +56,7 @@ pub mod antigravity_provider;
 mod chunking;
 pub mod claude_code_provider;
 mod cli_process;
+pub(crate) mod cli_scratch;
 pub mod codex_provider;
 pub mod commands;
 pub mod edit_exit;

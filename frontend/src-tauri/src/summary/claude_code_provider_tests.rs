@@ -269,7 +269,15 @@ async fn fake_generation_preserves_system_file_bytes_and_keeps_both_prompts_off_
     let args = observed["args"].to_string();
     assert!(!args.contains("synthetic private prompt"));
     assert!(!args.contains("first") && !args.contains("quotes") && !args.contains("日本語"));
-    assert_eq!(observed["initialFiles"], json!(["system-prompt.txt"]));
+    // Only the system prompt and the scratch folder's owner file (no content).
+    let mut initial: Vec<&str> = observed["initialFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    initial.sort_unstable();
+    assert_eq!(initial, [".clawscribe-scratch-owner", "system-prompt.txt"]);
     assert_eq!(observed["secretKeys"], json!([]));
     assert!(
         !Path::new(observed["cwd"].as_str().unwrap()).exists(),

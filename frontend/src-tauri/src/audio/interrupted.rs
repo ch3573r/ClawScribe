@@ -54,8 +54,11 @@ const FINAL_AUDIO_NAMES: &[&str] = &[
 /// Bounds of one scan.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// Folders looked at in total, across all roots and both levels.
+    /// Folders read in full (marker, audio files, outcome), across all roots
+    /// and both levels. Folders skipped by a cheap check do not count.
     pub max_examined: usize,
+    /// Folders looked at in any way, cheap checks included.
+    pub max_visited: usize,
     pub max_candidates: usize,
     pub time_limit: Duration,
 }
@@ -64,8 +67,22 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_examined: 2_000,
+            max_visited: 50_000,
             max_candidates: 100,
             time_limit: Duration::from_secs(4),
+        }
+    }
+}
+
+impl Limits {
+    /// For a scan the user asked for again after an incomplete one: still
+    /// bounded, but wide enough for a large or slow recordings folder.
+    pub(crate) fn thorough() -> Self {
+        Self {
+            max_examined: 20_000,
+            max_visited: 200_000,
+            max_candidates: 500,
+            time_limit: Duration::from_secs(30),
         }
     }
 }
@@ -137,12 +154,67 @@ pub struct InterruptedRecording {
     pub kept: bool,
 }
 
+/// Why a scan stopped before it had looked at every folder.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    /// The time limit was reached.
+    TimeLimit,
+    /// The number of folders a scan may look at was reached.
+    FolderLimit,
+    /// So many interrupted recordings were found that the scan stopped listing more.
+    CandidateLimit,
+    /// A folder holds more entries than one scan lists; some were never seen.
+    ListingLimit,
+}
+
+/// What an incomplete scan left out.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanIncomplete {
+    pub reason: IncompleteReason,
+    /// Folders that were listed but not looked at. At least this many: a
+    /// folder that was never listed (a root not reached, entries beyond a
+    /// listing limit) is not counted here.
+    pub folders_not_checked: u64,
+    /// Recording roots that were not reached at all.
+    pub roots_not_checked: u32,
+}
+
+/// Why a recording root could not be read.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RootProblem {
+    /// Not found: renamed, deleted, or its drive or network share is offline.
+    Missing,
+    /// Access was denied.
+    NoAccess,
+    /// It, or a folder above it, is a link, a junction or not a folder.
+    NotAPlainFolder,
+    /// Any other error, for example a network share that does not answer.
+    Unavailable,
+}
+
+/// A recording root the scan could not read. Interrupted recordings inside it
+/// are not listed until it is reachable and the scan runs again.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreachableRoot {
+    pub folder: String,
+    pub problem: RootProblem,
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InterruptedScan {
     pub recordings: Vec<InterruptedRecording>,
-    /// The scan stopped at a bound; there may be more.
+    /// The scan stopped early; there may be more. Same as `incomplete.is_some()`.
     pub truncated: bool,
+    /// Why the scan stopped early and what it left out.
+    pub incomplete: Option<ScanIncomplete>,
+    /// Recording roots that could not be read. A built-in default folder that
+    /// simply does not exist is not reported.
+    pub unreachable_roots: Vec<UnreachableRoot>,
     /// A recording is running without a known folder or cache identity.
     pub recording_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -538,13 +610,225 @@ pub(crate) struct ScanInput<'a> {
 
 /// Looks through the recording roots: each root's folders, and one level below a
 /// folder that is not itself a recording (a container). Links are never followed.
+///
+/// Folders are visited newest first (by modification time), and folders not
+/// saved in the library before saved ones: an interrupted recording is usually
+/// among the newest unsaved folders, so a bound that stops the scan is reached
+/// after it, not before. A saved folder is read only when it still holds
+/// capture files, the only way it can qualify.
 pub(crate) fn scan(input: &ScanInput<'_>) -> InterruptedScan {
-    scan_with_pending_audio(input, &HashSet::new())
+    scan_with_pending_audio(input, &HashSet::new(), &HashSet::new())
 }
 
+/// Directory entries, newest first, at most [`MAX_DIR_ENTRIES`]. The flag says
+/// that more entries exist than were listed.
+fn list_newest_first(directory: &Path) -> std::io::Result<(Vec<PathBuf>, bool)> {
+    let mut entries: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    let mut capped = false;
+    for entry in std::fs::read_dir(directory)? {
+        if entries.len() >= MAX_DIR_ENTRIES {
+            capped = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        // The listing's own metadata; it does not follow links.
+        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+        entries.push((modified, entry.path()));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((entries.into_iter().map(|(_, path)| path).collect(), capped))
+}
+
+fn root_problem(error: &std::io::Error) -> RootProblem {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => RootProblem::Missing,
+        std::io::ErrorKind::PermissionDenied => RootProblem::NoAccess,
+        std::io::ErrorKind::InvalidInput => RootProblem::NotAPlainFolder,
+        _ => RootProblem::Unavailable,
+    }
+}
+
+/// The state of one scan while it walks the roots.
+struct Walk<'a, 'b> {
+    input: &'a ScanInput<'b>,
+    pending_audio_ids: &'a HashSet<String>,
+    active_key: Option<String>,
+    started: Instant,
+    visited: usize,
+    examined: usize,
+    seen_folders: HashSet<String>,
+    result: InterruptedScan,
+}
+
+enum Visit {
+    Done,
+    /// A saved folder, looked at after the unsaved ones of its root.
+    Saved(PathBuf),
+    /// A folder that is not a recording: look one level below.
+    Container(PathBuf),
+}
+
+impl Walk<'_, '_> {
+    fn stop_reason(&self) -> Option<IncompleteReason> {
+        let limits = &self.input.limits;
+        if self.result.recordings.len() >= limits.max_candidates {
+            Some(IncompleteReason::CandidateLimit)
+        } else if self.started.elapsed() >= limits.time_limit {
+            Some(IncompleteReason::TimeLimit)
+        } else if self.examined >= limits.max_examined || self.visited >= limits.max_visited {
+            Some(IncompleteReason::FolderLimit)
+        } else {
+            None
+        }
+    }
+
+    /// The cheap checks of one folder: what it is, without reading it.
+    fn visit(&mut self, path: &Path) -> Visit {
+        self.visited += 1;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return Visit::Done;
+        };
+        if meeting_files::is_cleanup_path(path)
+            || !metadata.is_dir()
+            || meeting_files::is_link(path, &metadata)
+        {
+            return Visit::Done;
+        }
+        let key = folder_key(path);
+        if self.seen_folders.contains(&key) || self.active_key.as_deref() == Some(key.as_str()) {
+            return Visit::Done;
+        }
+        if self.input.registered.contains_key(&key) {
+            self.seen_folders.insert(key);
+            return Visit::Saved(path.to_path_buf());
+        }
+        if std::fs::symlink_metadata(path.join("metadata.json")).is_err() {
+            return Visit::Container(path.to_path_buf());
+        }
+        self.seen_folders.insert(key);
+        self.examine(path);
+        Visit::Done
+    }
+
+    /// A saved folder qualifies only with capture files left in it.
+    fn visit_saved(&mut self, path: &Path) {
+        self.visited += 1;
+        let has_capture_dir = [".audio-spool", ".checkpoints"]
+            .iter()
+            .any(|name| std::fs::symlink_metadata(path.join(name)).is_ok_and(|meta| meta.is_dir()));
+        if has_capture_dir {
+            self.examine(path);
+        }
+    }
+
+    /// The full read of one folder.
+    fn examine(&mut self, path: &Path) {
+        self.examined += 1;
+        let input = self.input;
+        let key = folder_key(path);
+        let registered = input.registered.get(&key).map(String::as_str);
+        let Some(mut found) = classify_folder_with_deletions(
+            path,
+            registered,
+            input.registered_ids,
+            self.pending_audio_ids,
+            input.deleted,
+        ) else {
+            return;
+        };
+        found.kept = input
+            .kept
+            .iter()
+            .any(|known| crate::local_path::comparable_text(known) == key);
+        // The folder as the shell and the app's other commands will see it, inside a root.
+        let Ok(canonical) = meeting_files::resolve_recording_folder(path, input.roots) else {
+            return;
+        };
+        if self.active_key.as_deref() == Some(folder_key(&canonical).as_str()) {
+            return;
+        }
+        found.folder = meeting_files::plain_path(&canonical)
+            .to_string_lossy()
+            .into_owned();
+        self.result.recordings.push(found);
+    }
+
+    fn stop(&mut self, reason: IncompleteReason, folders_not_checked: usize, roots_left: usize) {
+        self.result.incomplete = Some(ScanIncomplete {
+            reason,
+            folders_not_checked: folders_not_checked as u64,
+            roots_not_checked: roots_left as u32,
+        });
+    }
+
+    /// One root: unsaved folders newest first (with one level below a
+    /// container), then the saved ones. Returns false when a bound stopped it.
+    fn walk_root(&mut self, entries: Vec<PathBuf>, roots_left: usize) -> bool {
+        let mut saved: Vec<PathBuf> = Vec::new();
+        for (index, path) in entries.iter().enumerate() {
+            if let Some(reason) = self.stop_reason() {
+                self.stop(reason, entries.len() - index + saved.len(), roots_left);
+                return false;
+            }
+            match self.visit(path) {
+                Visit::Done => {}
+                Visit::Saved(path) => saved.push(path),
+                Visit::Container(container) => {
+                    let Ok((children, capped)) = list_newest_first(&container) else {
+                        continue;
+                    };
+                    if capped {
+                        self.note_listing_limit();
+                    }
+                    let mut saved_children = Vec::new();
+                    for (child_index, child) in children.iter().enumerate() {
+                        if let Some(reason) = self.stop_reason() {
+                            let left = children.len() - child_index
+                                + (entries.len() - index - 1)
+                                + saved.len()
+                                + saved_children.len();
+                            self.stop(reason, left, roots_left);
+                            return false;
+                        }
+                        // No container below a container.
+                        match self.visit(child) {
+                            Visit::Saved(path) => saved_children.push(path),
+                            Visit::Done | Visit::Container(_) => {}
+                        }
+                    }
+                    saved.extend(saved_children);
+                }
+            }
+        }
+        for (index, path) in saved.iter().enumerate() {
+            if let Some(reason) = self.stop_reason() {
+                self.stop(reason, saved.len() - index, roots_left);
+                return false;
+            }
+            self.visit_saved(path);
+        }
+        true
+    }
+
+    fn note_listing_limit(&mut self) {
+        if self.result.incomplete.is_none() {
+            self.result.incomplete = Some(ScanIncomplete {
+                reason: IncompleteReason::ListingLimit,
+                folders_not_checked: 0,
+                roots_not_checked: 0,
+            });
+        }
+    }
+}
+
+/// `quiet_when_missing`: folder keys of built-in roots that are not reported
+/// when they simply do not exist (a default folder never created).
 fn scan_with_pending_audio(
     input: &ScanInput<'_>,
     pending_audio_ids: &HashSet<String>,
+    quiet_when_missing: &HashSet<String>,
 ) -> InterruptedScan {
     let mut result = InterruptedScan::default();
     let active = input.active.canonical();
@@ -552,107 +836,58 @@ fn scan_with_pending_audio(
         result.recording_active = true;
         return result;
     }
-    let started = Instant::now();
-    let mut examined = 0usize;
-    let mut seen_roots: Vec<String> = Vec::new();
-    let mut seen_folders: Vec<String> = Vec::new();
-
-    let active_key = match &active {
-        ActiveFolder::Folder(path) => Some(folder_key(path)),
-        _ => None,
-    };
-
-    'roots: for root in input.roots {
-        let root_key = folder_key(root);
-        if seen_roots.contains(&root_key) {
-            continue;
-        }
-        seen_roots.push(root_key);
-        if meeting_files::is_cleanup_path(root) || meeting_files::directory_chain(root).is_err() {
-            continue;
-        }
-        let Ok(top) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for first in top.take(MAX_DIR_ENTRIES).flatten() {
-            let mut level: Vec<PathBuf> = vec![first.path()];
-            // Second level: only below a folder that is not a recording itself.
-            let mut index = 0;
-            while index < level.len() {
-                let path = level[index].clone();
-                index += 1;
-                if started.elapsed() >= input.limits.time_limit
-                    || examined >= input.limits.max_examined
-                {
-                    result.truncated = true;
-                    break 'roots;
-                }
-                examined += 1;
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meeting_files::is_cleanup_path(&path)
-                    || !metadata.is_dir()
-                    || meeting_files::is_link(&path, &metadata)
-                {
-                    continue;
-                }
-                let key = folder_key(&path);
-                if seen_folders.contains(&key) {
-                    continue;
-                }
-                if std::fs::symlink_metadata(path.join("metadata.json")).is_err() {
-                    // A container: look one level below, once.
-                    if level.len() == 1 && index == 1 {
-                        if let Ok(children) = std::fs::read_dir(&path) {
-                            level.extend(
-                                children
-                                    .take(MAX_DIR_ENTRIES)
-                                    .flatten()
-                                    .map(|child| child.path()),
-                            );
-                        }
-                    }
-                    continue;
-                }
-                seen_folders.push(key.clone());
-                if active_key.as_deref() == Some(key.as_str()) {
-                    continue;
-                }
-                let registered = input.registered.get(&key).map(String::as_str);
-                let Some(mut found) = classify_folder_with_deletions(
-                    &path,
-                    registered,
-                    input.registered_ids,
-                    pending_audio_ids,
-                    input.deleted,
-                ) else {
-                    continue;
-                };
-                found.kept = input
-                    .kept
-                    .iter()
-                    .any(|known| crate::local_path::comparable_text(known) == key);
-                // The folder as the shell and the app's other commands will see it, inside a root.
-                match crate::database::meeting_files::resolve_recording_folder(&path, input.roots) {
-                    Ok(canonical) => {
-                        if active_key.as_deref() == Some(folder_key(&canonical).as_str()) {
-                            continue;
-                        }
-                        found.folder = crate::database::meeting_files::plain_path(&canonical)
-                            .to_string_lossy()
-                            .into_owned();
-                    }
-                    Err(_) => continue,
-                }
-                result.recordings.push(found);
-                if result.recordings.len() >= input.limits.max_candidates {
-                    result.truncated = true;
-                    break 'roots;
-                }
-            }
+    let mut roots: Vec<(&PathBuf, String)> = Vec::new();
+    for root in input.roots {
+        let key = folder_key(root);
+        if !roots.iter().any(|(_, seen)| *seen == key) {
+            roots.push((root, key));
         }
     }
+    let mut walk = Walk {
+        input,
+        pending_audio_ids,
+        active_key: match &active {
+            ActiveFolder::Folder(path) => Some(folder_key(path)),
+            _ => None,
+        },
+        started: Instant::now(),
+        visited: 0,
+        examined: 0,
+        seen_folders: HashSet::new(),
+        result,
+    };
+    for (index, (root, key)) in roots.iter().enumerate() {
+        let roots_left = roots.len() - index - 1;
+        if let Some(reason) = walk.stop_reason() {
+            walk.stop(reason, 0, roots_left + 1);
+            break;
+        }
+        if meeting_files::is_cleanup_path(root) {
+            continue;
+        }
+        let listed = meeting_files::directory_chain(root).and_then(|()| list_newest_first(root));
+        let (entries, capped) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                let problem = root_problem(&error);
+                if !(problem == RootProblem::Missing && quiet_when_missing.contains(key)) {
+                    walk.result.unreachable_roots.push(UnreachableRoot {
+                        folder: root.to_string_lossy().into_owned(),
+                        problem,
+                    });
+                }
+                continue;
+            }
+        };
+        if capped {
+            walk.note_listing_limit();
+        }
+        if !walk.walk_root(entries, roots_left) {
+            break;
+        }
+    }
+    let mut result = walk.result;
+    result.truncated = result.incomplete.is_some();
     result.recordings.sort_by(|a, b| {
         b.started_at
             .cmp(&a.started_at)
@@ -934,14 +1169,24 @@ fn kept_folders<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<String> {
 }
 
 /// Interrupted recordings found in the recording folders. Bounded in folders
-/// examined, candidates and time; it never deletes anything.
+/// examined, candidates and time; it never deletes anything. `thorough` widens
+/// the bounds for a scan the user asked for again after an incomplete one.
 #[tauri::command]
 pub async fn find_interrupted_recordings<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, crate::state::AppState>,
     cache_entries: Option<Vec<RecoveryCacheEntry>>,
+    thorough: Option<bool>,
 ) -> Result<InterruptedScan, String> {
     let roots = super::recording_preferences::recording_roots(&app).await;
+    // The built-in default folders often do not exist yet; that alone is not a problem.
+    let quiet_when_missing: HashSet<String> = super::recording_preferences::roots_from(
+        Vec::new(),
+        tauri::Manager::path(&app).app_data_dir().ok(),
+    )
+    .iter()
+    .map(|root| folder_key(root))
+    .collect();
     let pool = state.db_manager.pool();
     let owners = recovery_owners(pool).await?;
     let pending_audio = pending_audio_ids(pool).await?;
@@ -974,7 +1219,11 @@ pub async fn find_interrupted_recordings<R: tauri::Runtime>(
         // lookup comes out of it.
         let started = Instant::now();
         let registered = registered_map(rows, &roots, REGISTERED_BUDGET);
-        let limits = Limits::default();
+        let limits = if thorough == Some(true) {
+            Limits::thorough()
+        } else {
+            Limits::default()
+        };
         let cache = reconcile_cache_entries(
             cache_entries.unwrap_or_default(),
             &owners,
@@ -998,6 +1247,7 @@ pub async fn find_interrupted_recordings<R: tauri::Runtime>(
                 limits,
             },
             &pending_audio,
+            &quiet_when_missing,
         );
         result.recording_active |= active_cache_unknown;
         result.active_cache_id = active_cache_id;
@@ -2180,6 +2430,9 @@ mod tests {
         );
         assert_eq!(capped.recordings.len(), 5);
         assert!(capped.truncated);
+        let incomplete = capped.incomplete.as_ref().unwrap();
+        assert_eq!(incomplete.reason, IncompleteReason::CandidateLimit);
+        assert_eq!(incomplete.folders_not_checked, 25);
         let examined = run(
             &[root.clone()],
             &HashMap::new(),
@@ -2190,6 +2443,10 @@ mod tests {
             },
         );
         assert!(examined.recordings.len() <= 10 && examined.truncated);
+        assert_eq!(
+            examined.incomplete.as_ref().unwrap().reason,
+            IncompleteReason::FolderLimit
+        );
         let timed = run(
             &[root.clone()],
             &HashMap::new(),
@@ -2200,6 +2457,14 @@ mod tests {
             },
         );
         assert!(timed.recordings.is_empty() && timed.truncated);
+        assert_eq!(
+            timed.incomplete,
+            Some(ScanIncomplete {
+                reason: IncompleteReason::TimeLimit,
+                folders_not_checked: 0,
+                roots_not_checked: 1,
+            })
+        );
         let full = run(
             &[root],
             &HashMap::new(),
@@ -2208,6 +2473,194 @@ mod tests {
         );
         assert_eq!(full.recordings.len(), 30);
         assert!(!full.truncated);
+        assert!(full.incomplete.is_none());
+    }
+
+    /// Sets a folder's modification time (after its contents are written).
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000)
+                .open(path)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    const MANY_FOLDERS: usize = 2_500;
+
+    #[test]
+    fn the_newest_interrupted_folder_is_found_past_the_old_folder_limit() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("recordings");
+        let older = std::time::SystemTime::now() - Duration::from_secs(24 * 3600);
+        // More unsaved, finished folders than one scan reads in full. Name order
+        // puts the interrupted one last, as a crashed "Weekly sync" would sort.
+        for index in 0..MANY_FOLDERS {
+            let folder = make(&root, &format!("a-finished-{index:04}"));
+            marker(&folder, "completed", None);
+            set_mtime(&folder, older);
+        }
+        let crashed = make(&root, "zz-crashed");
+        marker(&crashed, "recording", None);
+        set_mtime(&crashed, older + Duration::from_secs(3600));
+        // The time limit is lifted so that only the folder limit can stop it.
+        let result = run(
+            &[root],
+            &HashMap::new(),
+            ActiveFolder::None,
+            Limits {
+                time_limit: Duration::from_secs(600),
+                ..Limits::default()
+            },
+        );
+        assert_eq!(names(&result), vec!["zz-crashed"]);
+        // The rest is reported, not silently dropped.
+        assert!(result.truncated);
+        assert_eq!(
+            result.incomplete,
+            Some(ScanIncomplete {
+                reason: IncompleteReason::FolderLimit,
+                folders_not_checked: (MANY_FOLDERS + 1 - Limits::default().max_examined) as u64,
+                roots_not_checked: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn an_old_interrupted_folder_is_found_behind_many_saved_folders() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("recordings");
+        let now = std::time::SystemTime::now();
+        let crashed = make(&root, "zz-crashed");
+        marker(&crashed, "recording", None);
+        spool(&crashed, 1);
+        set_mtime(&crashed, now - Duration::from_secs(30 * 24 * 3600));
+        let mut registered = HashMap::new();
+        for index in 0..MANY_FOLDERS {
+            let folder = make(&root, &format!("a-saved-{index:04}"));
+            marker(&folder, "completed", None);
+            set_mtime(&folder, now);
+            registered.insert(folder_key(&folder), format!("meeting-{index}"));
+        }
+        let result = run(&[root], &registered, ActiveFolder::None, Limits::default());
+        assert_eq!(names(&result), vec!["zz-crashed"]);
+        assert!(!result.truncated);
+        assert!(result.incomplete.is_none());
+        assert!(result.unreachable_roots.is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_root_is_reported_and_its_recording_is_found_once_it_is_back() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("recordings");
+        let crashed = make(&root, "crashed");
+        marker(&crashed, "recording", None);
+        let away = base.path().join("recordings-away");
+        std::fs::rename(&root, &away).unwrap();
+        let built_in = base.path().join("default-never-created");
+        let quiet: HashSet<String> = [folder_key(&built_in)].into_iter().collect();
+        let registered = HashMap::new();
+        let input = ScanInput {
+            roots: &[root.clone(), built_in.clone()],
+            kept: &[],
+            registered: &registered,
+            registered_ids: &HashSet::new(),
+            deleted: &HashSet::new(),
+            active: ActiveFolder::None,
+            limits: Limits::default(),
+        };
+        let offline = scan_with_pending_audio(&input, &HashSet::new(), &quiet);
+        assert!(offline.recordings.is_empty());
+        // The chosen folder is named; the built-in default that was never
+        // created is not a problem.
+        assert_eq!(
+            offline.unreachable_roots,
+            vec![UnreachableRoot {
+                folder: root.to_string_lossy().into_owned(),
+                problem: RootProblem::Missing,
+            }]
+        );
+        assert!(!offline.truncated);
+
+        std::fs::rename(&away, &root).unwrap();
+        let back = scan_with_pending_audio(&input, &HashSet::new(), &quiet);
+        assert_eq!(names(&back), vec!["crashed"]);
+        assert!(back.unreachable_roots.is_empty());
+    }
+
+    #[test]
+    fn a_linked_root_is_reported_and_not_scanned() {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        let crashed = make(&real, "crashed");
+        marker(&crashed, "recording", None);
+        let linked = base.path().join("linked");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let result = run(
+            &[linked.clone()],
+            &HashMap::new(),
+            ActiveFolder::None,
+            Limits::default(),
+        );
+        assert!(result.recordings.is_empty());
+        assert_eq!(
+            result.unreachable_roots,
+            vec![UnreachableRoot {
+                folder: linked.to_string_lossy().into_owned(),
+                problem: RootProblem::NotAPlainFolder,
+            }]
+        );
+        #[cfg(windows)]
+        std::fs::remove_dir(&linked).unwrap();
+    }
+
+    #[test]
+    fn the_scan_result_serialises_the_incomplete_and_unreachable_fields() {
+        let scan = InterruptedScan {
+            truncated: true,
+            incomplete: Some(ScanIncomplete {
+                reason: IncompleteReason::TimeLimit,
+                folders_not_checked: 3,
+                roots_not_checked: 1,
+            }),
+            unreachable_roots: vec![UnreachableRoot {
+                folder: "R:/recordings".into(),
+                problem: RootProblem::NotAPlainFolder,
+            }],
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&scan).unwrap();
+        assert_eq!(
+            value["incomplete"],
+            serde_json::json!({"reason": "time_limit", "foldersNotChecked": 3, "rootsNotChecked": 1})
+        );
+        assert_eq!(
+            value["unreachableRoots"],
+            serde_json::json!([{"folder": "R:/recordings", "problem": "not_a_plain_folder"}])
+        );
+        let empty = serde_json::to_value(InterruptedScan::default()).unwrap();
+        assert_eq!(empty["incomplete"], Value::Null);
+        assert_eq!(empty["unreachableRoots"], serde_json::json!([]));
     }
 
     #[test]
@@ -2489,16 +2942,18 @@ mod tests {
             active: ActiveFolder::None,
             limits: Limits::default(),
         };
-        assert!(scan_with_pending_audio(&scan_input, &pending)
-            .recordings
-            .is_empty());
+        assert!(
+            scan_with_pending_audio(&scan_input, &pending, &HashSet::new())
+                .recordings
+                .is_empty()
+        );
 
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("metadata.json"), serde_json::json!({
             "version": "1.0", "transcript_file": "transcripts.json", "recording_id": id, "status": "completed"
         }).to_string()).unwrap();
         assert!(
-            scan_with_pending_audio(&scan_input, &pending)
+            scan_with_pending_audio(&scan_input, &pending, &HashSet::new())
                 .recordings
                 .is_empty(),
             "a transcript alone should not offer audio repair"
@@ -2510,13 +2965,15 @@ mod tests {
             .unwrap());
         assert!(recovery_owners(&pool).await.unwrap()[0].in_trash);
         let while_trashed = pending_audio_ids(&pool).await.unwrap();
-        assert!(scan_with_pending_audio(&scan_input, &while_trashed)
-            .recordings
-            .is_empty());
+        assert!(
+            scan_with_pending_audio(&scan_input, &while_trashed, &HashSet::new())
+                .recordings
+                .is_empty()
+        );
         assert!(MeetingsRepository::restore_from_trash(&pool, id)
             .await
             .unwrap());
-        let scan = scan_with_pending_audio(&scan_input, &pending);
+        let scan = scan_with_pending_audio(&scan_input, &pending, &HashSet::new());
         assert_eq!(scan.recordings.len(), 1);
         assert_eq!(
             scan.recordings[0].registered_meeting_id.as_deref(),

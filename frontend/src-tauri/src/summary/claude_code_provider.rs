@@ -638,9 +638,7 @@ impl ClaudeCodeProvider {
 }
 
 fn scratch() -> Result<tempfile::TempDir, String> {
-    tempfile::Builder::new()
-        .prefix("clawscribe-claude-")
-        .tempdir()
+    super::cli_scratch::create(super::cli_scratch::CLAUDE_CODE_PREFIX)
         .map_err(|_| "Could not prepare Claude Code working directory".into())
 }
 async fn run_process(
