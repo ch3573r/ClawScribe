@@ -124,6 +124,11 @@ const SCRIPT: &[Line] = &[
     },
     Line {
         language: Language::English,
+        text: "Exactly.",
+        pause_after_seconds: 3,
+    },
+    Line {
+        language: Language::English,
         text: "Thank you, that sounds good to me.",
         pause_after_seconds: 3,
     },
@@ -305,6 +310,7 @@ struct Report {
     requested_seconds: Option<u64>,
     playback_passes: u32,
     live_transcription: Option<bool>,
+    speech_model: Option<String>,
     start_ms: Option<u64>,
     stop: StopTiming,
     #[serde(flatten)]
@@ -343,11 +349,12 @@ impl Report {
             out.push(format!("Voices: {}", self.voices.join(", ")));
         }
         out.push(format!(
-            "Recording: start {} ms, recorded {} s, playback passes {}, live transcription {}",
+            "Recording: start {} ms, recorded {} s, playback passes {}, live transcription {}, speech model {}",
             optional(&self.start_ms),
             optional(&m.recorded_seconds.map(|s| format!("{s:.2}"))),
             self.playback_passes,
-            optional(&self.live_transcription)
+            optional(&self.live_transcription),
+            optional(&self.speech_model)
         ));
         out.push(format!(
             "Stop: call {} ms (recording slot held), capture flush {} ms, transcript drain {} ms, model unload {} ms, files and library {} ms; slot free afterwards {}",
@@ -621,6 +628,7 @@ struct Run<'a> {
     voices: Vec<String>,
     requested_seconds: Option<u64>,
     playback_passes: u32,
+    speech_model: Option<String>,
     start_ms: Option<u64>,
     measured: Measured,
     warnings: Vec<String>,
@@ -636,6 +644,7 @@ impl<'a> Run<'a> {
             voices: Vec::new(),
             requested_seconds: None,
             playback_passes: 0,
+            speech_model: None,
             start_ms: None,
             measured: Measured::default(),
             warnings: Vec::new(),
@@ -685,6 +694,7 @@ impl<'a> Run<'a> {
             requested_seconds: self.requested_seconds,
             playback_passes: self.playback_passes,
             live_transcription,
+            speech_model: self.speech_model,
             start_ms: self.start_ms,
             stop,
             measured: self.measured,
@@ -901,7 +911,18 @@ fn encoded_command(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Windows PowerShell 5.1, which has System.Speech; PowerShell 7 does not.
+/// The shell that speaks. PowerShell 7 at its fixed install path is preferred:
+/// its System.Speech also lists the voices installed with Windows language
+/// packs, where a German voice usually is. Windows PowerShell 5.1 lists only
+/// the desktop voices and is the fallback.
+fn speech_shell() -> PathBuf {
+    std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .map(|root| root.join("PowerShell").join("7").join("pwsh.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(windows_powershell)
+}
+
 fn windows_powershell() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -926,7 +947,7 @@ async fn read_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
 
 /// Speaks one pass. Returns the voice lines the script printed.
 async fn play_pass() -> Result<Vec<String>, String> {
-    let mut child = tokio::process::Command::new(windows_powershell())
+    let mut child = tokio::process::Command::new(speech_shell())
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -939,7 +960,7 @@ async fn play_pass() -> Result<Vec<String>, String> {
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("could not start Windows PowerShell: {e}"))?;
+        .map_err(|e| format!("could not start PowerShell: {e}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let waited = tokio::time::timeout(PASS_LIMIT, async {
@@ -967,11 +988,11 @@ async fn play_pass() -> Result<Vec<String>, String> {
                     .find(|line| !line.trim().is_empty())
                     .unwrap_or("");
                 Err(format!(
-                    "Windows PowerShell exited with {status}: {}",
+                    "PowerShell exited with {status}: {}",
                     first.chars().take(200).collect::<String>()
                 ))
             }
-            Err(e) => Err(format!("Windows PowerShell did not finish: {e}")),
+            Err(e) => Err(format!("PowerShell did not finish: {e}")),
         },
     }
 }
@@ -1060,7 +1081,7 @@ async fn real_devices() {
     run.output = super::default_output_device()
         .ok()
         .map(|device| super::device_log::label("output", &device.name));
-    run.warnings.push(format!("Speech model: {model_name}"));
+    run.speech_model = Some(model_name);
 
     let start_called = Instant::now();
     let started = tokio::time::timeout(

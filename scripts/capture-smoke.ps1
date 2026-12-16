@@ -18,8 +18,9 @@ Delete the folder when you no longer need it; it holds what the microphone
 picked up. Do not run it while the installed app is recording: the speech would
 be recorded there too.
 
-Needs a PC with a microphone and an output device, Windows PowerShell with
-System.Speech, the Rust toolchain, and the encoder and runtime staged under
+Needs a PC with a microphone and an output device, PowerShell 7 or Windows
+PowerShell for the speech (PowerShell 7 also finds the voices of installed
+language packs), the Rust toolchain, and the encoder and runtime staged under
 frontend/src-tauri/binaries as for the native tests (build the app once). They
 are copied beside the test executable. No downloads, no installs, no elevation.
 
