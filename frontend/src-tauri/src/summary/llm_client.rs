@@ -914,7 +914,9 @@ async fn dispatch_text(
                 }
                 let endpoint = destination.endpoint.as_deref()
                     .map(super::request_config::canonical_endpoint).transpose()?;
-                (endpoint, true, false)
+                // A reviewed route on this PC may carry a meeting kept on this PC,
+                // so it is pinned to this PC like every other local route.
+                (endpoint, true, resolved.stays_on_this_pc())
             }
             // Check the frozen execution destination before any provider can send data.
             TextDispatch::LocalOnly => (resolved.loopback_endpoint()?, true, true),
@@ -942,7 +944,8 @@ async fn dispatch_text(
                         .http1_only().build().map_err(|_| "Cannot initialize direct connection")?,
                     _ => Client::new(),
                 };
-                // For local-only Ollama, skip the metadata request that would use a general HTTP client.
+                // A single attempt uses the context resolved with the route and
+                // sends no metadata request of its own.
                 let route = single_attempt.then_some(SummaryDispatch {
                     single_attempt: true,
                     endpoint: endpoint.as_ref(),

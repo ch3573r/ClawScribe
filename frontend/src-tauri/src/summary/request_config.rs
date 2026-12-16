@@ -209,7 +209,7 @@ pub(super) fn direct_client() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-pub(super) fn direct_loopback_client(endpoint: &Url) -> Result<reqwest::ClientBuilder, String> {
+pub(crate) fn direct_loopback_client(endpoint: &Url) -> Result<reqwest::ClientBuilder, String> {
     if !is_loopback(endpoint) {
         return Err("The summary endpoint is not local.".into());
     }
@@ -381,6 +381,22 @@ impl AutomaticRequest {
         }
     }
 
+    /// Whether this route stays on this PC: the built-in model, or Ollama or
+    /// a custom endpoint at a loopback address. Only such a route may serve
+    /// a meeting kept on this PC.
+    pub(crate) fn stays_on_this_pc(&self) -> bool {
+        match &self.execution {
+            Execution::BuiltIn => true,
+            Execution::Ollama { base, .. } => is_loopback(base),
+            Execution::Compatible(provider) => {
+                self.provider == LLMProvider::CustomOpenAI
+                    && canonical_endpoint(&provider.destination().0)
+                        .is_ok_and(|endpoint| is_loopback(&endpoint))
+            }
+            Execution::Standard { .. } | Execution::SignIn { .. } => false,
+        }
+    }
+
     pub fn review(&self) -> DestinationReview {
         let (endpoint, external, policy, organization, project) = match &self.execution {
             Execution::BuiltIn => (None, false, "builtin", None, None),
@@ -535,6 +551,40 @@ mod tests {
             first.endpoint.as_deref(),
             Some("https://models.example.com/path")
         );
+    }
+
+    fn compatible(provider: LLMProvider, url: &str) -> AutomaticRequest {
+        let config = serde_json::from_value(serde_json::json!({
+            "baseUrl": url,
+            "model": "synthetic-model",
+        }))
+        .unwrap();
+        AutomaticRequest {
+            provider,
+            model: "synthetic-model".into(),
+            execution: AutomaticRequest::compatible(config).unwrap(),
+        }
+    }
+
+    #[test]
+    fn only_a_custom_endpoint_on_this_pc_may_serve_a_kept_meeting() {
+        let custom = |url| compatible(LLMProvider::CustomOpenAI, url).stays_on_this_pc();
+        assert!(custom("http://localhost:8080/v1"));
+        assert!(custom("http://127.0.0.1:8080/v1"));
+        assert!(!custom("https://gateway.example.com/v1"));
+        assert!(!custom("https://localhost.example.com/v1"));
+        // Only the custom endpoint is a route the owner can point at this PC.
+        assert!(!compatible(LLMProvider::OpenAI, "http://localhost:8080/v1").stays_on_this_pc());
+        let ollama = |url: &str| AutomaticRequest {
+            provider: LLMProvider::Ollama,
+            model: "synthetic-model".into(),
+            execution: Execution::Ollama {
+                base: canonical_endpoint(url).unwrap(),
+                client: direct_client().build().unwrap(),
+            },
+        };
+        assert!(ollama("http://localhost:11434").stays_on_this_pc());
+        assert!(!ollama("https://models.example.com").stays_on_this_pc());
     }
 
     #[test]

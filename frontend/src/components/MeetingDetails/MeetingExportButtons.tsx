@@ -711,13 +711,20 @@ export function MeetingExportButtons({
     if (documentDestination === "confluence" || documentDestination === "onedrive") {
       // The browser-draft Confluence path never reaches the core, so the switch is read from the
       // core here. A switch that cannot be read stops the export.
+      if (pending.current) return;
       let keep = kept.current;
       if (!keep) {
+        // Busy while the core answers, so a second click or closing the dialog cannot overtake it.
+        pending.current = true;
+        setBusy(documentDestination);
         try {
           keep = await invoke<boolean>("get_meeting_local_only", { meetingId });
         } catch (e) {
           toast.error(localOnlyError(e, "load"));
           return;
+        } finally {
+          pending.current = false;
+          setBusy(null);
         }
       }
       if (keep) {

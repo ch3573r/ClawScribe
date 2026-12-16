@@ -824,7 +824,7 @@ async fn kept_on_this_pc(
     }
     let provider = match resolved {
         Some(request) => {
-            if !request.review().external {
+            if request.stays_on_this_pc() {
                 return Ok(None);
             }
             Some(request.provider.clone())

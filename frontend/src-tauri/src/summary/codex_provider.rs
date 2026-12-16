@@ -3005,10 +3005,16 @@ impl AppServerSession {
         Ok(account)
     }
 
-    async fn require_authenticated(&mut self) -> Result<(), String> {
-        if let Some(gate) = &self.dispatch_check {
-            (gate.0)()?;
+    /// The caller's own check that this content may still be sent.
+    fn check_dispatch(&self) -> Result<(), String> {
+        match &self.dispatch_check {
+            Some(gate) => (gate.0)(),
+            None => Ok(()),
         }
+    }
+
+    async fn require_authenticated(&mut self) -> Result<(), String> {
+        self.check_dispatch()?;
         let account = self.account_read().await?;
         if let Some(required) = self.required_account.as_deref() {
             // The same session that will carry the transcript must report the
@@ -3131,6 +3137,8 @@ impl AppServerSession {
                 metadata.clone(),
             );
             restrict_turn(&mut request, &self.cwd);
+            // A repeat after an overload carries the content again.
+            self.check_dispatch()?;
             self.send(&request).await?;
             match self.read_turn_result(id).await {
                 Ok(output) => return Ok(output),
@@ -3165,6 +3173,8 @@ impl AppServerSession {
             let id = self.next_id();
             let mut request = raw_turn_start_request(id, &thread_id, model, prompt);
             restrict_turn(&mut request, &self.cwd);
+            // A repeat after an overload carries the content again.
+            self.check_dispatch()?;
             self.send(&request).await?;
             match self.read_turn_result(id).await {
                 Ok(output) => return Ok(output),

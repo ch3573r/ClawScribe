@@ -261,7 +261,7 @@ pub fn report_startup_failure(app: &AppHandle, error: &str) {
                     choice_app.exit(1);
                     return;
                 };
-                tauri::async_runtime::spawn(async move {
+                spawn_recovery_step(async move {
                     match super::manager::restore_pre_update_copy(&database, &copy).await {
                         Ok(_) => {
                             log::info!(
@@ -283,7 +283,7 @@ pub fn report_startup_failure(app: &AppHandle, error: &str) {
                 });
             }
             StartupChoice::Recover => {
-                tauri::async_runtime::spawn(async move {
+                spawn_recovery_step(async move {
                     match super::recovery::prepare().await {
                         Ok(()) => choice_app.request_restart(),
                         Err(message) => {
@@ -309,6 +309,19 @@ pub fn report_startup_failure(app: &AppHandle, error: &str) {
         }
         log::error!("The startup error dialog was not closed in time; exiting");
         std::process::exit(1);
+    });
+}
+
+/// Runs the step chosen in the startup dialog. The window is hidden and the
+/// exit fallback is off by then, so a step that dies without ending the
+/// process would leave the app running out of sight.
+fn spawn_recovery_step(step: impl std::future::Future<Output = ()> + Send + 'static) {
+    let step = tauri::async_runtime::spawn(step);
+    tauri::async_runtime::spawn(async move {
+        if step.await.is_err() {
+            log::error!("The chosen recovery step ended unexpectedly; exiting");
+            std::process::exit(1);
+        }
     });
 }
 
