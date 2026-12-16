@@ -716,17 +716,18 @@ where
         return (first, false);
     }
     let second = attempt().await;
-    if segment_needs_retry(&second) {
-        warn!("A speech segment failed again on its retry");
-    } else {
-        info!("A speech segment succeeded on its retry");
-    }
     // A retry must not erase words the first attempt recognised: when the
     // retry yields no text, the incomplete first result is kept as it is.
     let has_text =
         |result: &SegmentResult| matches!(result, Ok((text, ..)) if !text.trim().is_empty());
     if has_text(&first) && !has_text(&second) {
+        warn!("A speech segment's retry gave no text; its incomplete first result is kept");
         return (first, true);
+    }
+    if segment_needs_retry(&second) {
+        warn!("A speech segment failed again on its retry");
+    } else {
+        info!("A speech segment succeeded on its retry");
     }
     (second, true)
 }
