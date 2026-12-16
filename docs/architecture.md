@@ -63,6 +63,9 @@ user tables do not create an empty snapshot. After successful migrations, each
 startup removes snapshots older than 14 days. Deleted meeting data can remain
 longer while the app is closed or cleanup fails. A backup failure warns without
 blocking startup; already-applied migrations do not create another copy.
+The copy keeps every table, including rebuildable indexes, because the older
+version that may open it cannot rebuild them. The start log records how long
+the copy took and its size.
 
 An opening failure can start an isolated recovery profile with explicit user
 consent. Startup prepares and migrates a fresh SQLite database in a new app
@@ -803,7 +806,16 @@ background. FTS deletion is explicit because virtual tables do not inherit
 ordinary foreign-key cascades.
 The FTS physical row ID matches the canonical SQLite transcript row ID, so
 per-row updates and deletions use point lookups rather than scanning the full
-FTS table. Evidence identities continue to use canonical transcript IDs and
+FTS table. A `scope` column holds one token per meeting (`m` followed by the
+lowercase hex of the meeting ID) with weight 0 in the configured rank, so a
+question about up to 32 meetings is matched and ranked inside the index. Larger
+scopes take the best ranked rows from the index first and widen the ranked read
+until 64 in-scope rows are found or the matches run out. Removing a meeting
+source deletes its remaining rows through that column. Migration
+`20261216120000` rebuilds the table in place for up to 100,000 transcript rows;
+larger libraries are filled after start in 5,000-row write transactions with a
+progress marker in `knowledge_settings`, so an interrupted fill resumes and
+never adds a row twice. Evidence identities continue to use canonical transcript IDs and
 spans, independently of that physical projection.
 
 FTS indexes current speaker labels in their own column. Speaker-only hits return
@@ -879,6 +891,18 @@ The native boundary uses the existing resolved SQLx 0.8.6 and libsqlite3-sys
 also support TEXT values and avoid whole-value copies from SQL substring/cast
 expressions. BLOB handles close before their SQLx guards and transactions.
 No SQLite or model runtime version changes accompany this dependency edge.
+
+Archive literal search (`knowledge/store/literal.rs`) finds candidates through
+contentless trigram indexes of titles and transcripts and confirms each on the
+canonical text. The check compares two folds of the Unicode-lowercase text: a
+base fold (ß as ss, ä/ö/ü as a/o/u) against the same fold of each term, and a
+spelled fold (ß as ss, umlauts kept) against the term with ae/oe/ue written as
+umlauts or umlauts written as ae/oe/ue. Highlights map folded matches back to
+canonical byte offsets. The index anchor for each term is an FTS5 expression of
+up to eight spellings of its most selective stretch; anchors of all terms are
+combined with AND. Anchors use only characters that SQLite's trigram tokenizer
+folds exactly like the app (a test checks every case pair against the bundled
+SQLite); others, and terms under three characters, fall back to the bounded scan.
 
 Display speaker, title and date strings are each capped at 1,024 UTF-8 bytes,
 with `metadata_truncated` explicitly marking incomplete previews. Complete

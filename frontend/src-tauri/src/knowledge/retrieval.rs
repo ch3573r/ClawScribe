@@ -170,6 +170,123 @@ pub async fn recheck_scope_in_connection(
     Ok(())
 }
 
+const KEYWORD_LIMIT: usize = 64;
+/// Up to this many meetings are matched inside the keyword index.
+const KEYWORD_SCOPE_IN_MATCH: usize = 32;
+const KEYWORD_RANKED_MAX: i64 = 16_384;
+
+#[derive(sqlx::FromRow)]
+struct KeywordHit {
+    #[sqlx(flatten)]
+    row: store::SelectedRow,
+    score: f64,
+}
+
+/// The index token of a meeting in the `scope` column of `knowledge_fts`.
+fn keyword_scope_token(meeting_id: &str) -> String {
+    let mut token = String::with_capacity(1 + meeting_id.len() * 2);
+    token.push('m');
+    for byte in meeting_id.bytes() {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    token
+}
+
+/// The best keyword hits in the allowed meetings and selected documents.
+/// A few meetings are part of the full-text match. For larger scopes the index
+/// ranks first and the allowed meetings are kept from its best rows, reading
+/// further only when too few of them were in scope.
+pub(crate) async fn keyword_candidates(
+    pool: &SqlitePool,
+    meeting_ids: &[String],
+    allowed: &str,
+    documents: &str,
+    expression: &str,
+    document_expression: &str,
+) -> Result<Vec<store::SelectedRow>, KnowledgeError> {
+    let scoped = meeting_ids.len() <= KEYWORD_SCOPE_IN_MATCH;
+    let expression = if scoped {
+        let tokens = meeting_ids
+            .iter()
+            .map(|id| format!("\"{}\"", keyword_scope_token(id)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        format!("scope: ({tokens}) AND ({expression})")
+    } else {
+        expression.to_owned()
+    };
+    let mut ranked_limit = if scoped { KEYWORD_LIMIT as i64 } else { 256 };
+    let mut hits: Vec<KeywordHit> = loop {
+        let ranked: Vec<(String, f64)> = sqlx::query_as(
+            "SELECT transcript_id,rank FROM knowledge_fts WHERE knowledge_fts MATCH ? ORDER BY rank LIMIT ?",
+        )
+        .bind(&expression)
+        .bind(ranked_limit)
+        .fetch_all(pool)
+        .await?;
+        let complete = (ranked.len() as i64) < ranked_limit;
+        let ranked = serde_json::to_string(&ranked).map_err(|_| KnowledgeError::InvalidInput)?;
+        let hits: Vec<KeywordHit> = sqlx::query_as(
+            "WITH allowed AS (SELECT value FROM json_each(?1)),
+             ranked AS (SELECT value->>0 AS transcript_id,value->>1 AS score FROM json_each(?2))
+             SELECT r.transcript_id,s.id AS source_id,s.meeting_id,s.revision,s.generation,r.score
+             FROM ranked r CROSS JOIN transcripts t ON t.id=r.transcript_id
+             JOIN knowledge_sources s ON s.meeting_id=t.meeting_id
+             WHERE t.meeting_id IN (SELECT value FROM allowed)
+             ORDER BY r.score,r.transcript_id LIMIT ?3",
+        )
+        .bind(allowed)
+        .bind(ranked)
+        .bind(KEYWORD_LIMIT as i64)
+        .fetch_all(pool)
+        .await?;
+        if complete || hits.len() == KEYWORD_LIMIT {
+            break hits;
+        }
+        if ranked_limit >= KEYWORD_RANKED_MAX {
+            // Few in-scope rows among many matches: rank all of them.
+            break sqlx::query_as(
+                "WITH allowed AS (SELECT value FROM json_each(?1))
+                 SELECT f.transcript_id,s.id AS source_id,s.meeting_id,s.revision,s.generation,f.rank AS score
+                 FROM knowledge_fts f JOIN transcripts t ON t.id=f.transcript_id
+                 JOIN knowledge_sources s ON s.meeting_id=t.meeting_id
+                 WHERE t.meeting_id IN (SELECT value FROM allowed) AND knowledge_fts MATCH ?2
+                 ORDER BY score,f.transcript_id LIMIT ?3",
+            )
+            .bind(allowed)
+            .bind(&expression)
+            .bind(KEYWORD_LIMIT as i64)
+            .fetch_all(pool)
+            .await?;
+        }
+        ranked_limit *= 8;
+    };
+    if documents != "[]" {
+        hits.extend(
+            sqlx::query_as::<_, KeywordHit>(
+                "WITH allowed AS (SELECT value FROM json_each(?1)), selected_documents AS (SELECT value FROM json_each(?2))
+                 SELECT f.block_id AS transcript_id,s.id AS source_id,(SELECT MIN(a.meeting_id) FROM knowledge_document_attachments a WHERE a.document_id=d.id AND a.meeting_id IN(SELECT value FROM allowed)) AS meeting_id,s.revision,s.generation,bm25(knowledge_document_fts) AS score
+                 FROM knowledge_document_fts f JOIN knowledge_document_blocks b ON b.id=f.block_id JOIN knowledge_documents d ON d.id=b.document_id JOIN knowledge_sources s ON s.id=d.source_id
+                 WHERE d.id IN(SELECT value FROM selected_documents) AND EXISTS(SELECT 1 FROM knowledge_document_attachments a WHERE a.document_id=d.id AND a.meeting_id IN(SELECT value FROM allowed)) AND knowledge_document_fts MATCH ?3
+                 ORDER BY score,transcript_id LIMIT ?4",
+            )
+            .bind(allowed)
+            .bind(documents)
+            .bind(document_expression)
+            .bind(KEYWORD_LIMIT as i64)
+            .fetch_all(pool)
+            .await?,
+        );
+        hits.sort_by(|a, b| {
+            a.score
+                .total_cmp(&b.score)
+                .then_with(|| a.row.transcript_id.cmp(&b.row.transcript_id))
+        });
+        hits.truncate(KEYWORD_LIMIT);
+    }
+    Ok(hits.into_iter().map(|hit| hit.row).collect())
+}
+
 pub async fn search_channels(
     pool: &SqlitePool,
     scope: &FrozenScope,
@@ -289,8 +406,15 @@ pub async fn search_channels(
             .collect::<Vec<_>>()
             .join(" OR ");
         let expression = format!("text: ({body_expression}) OR speaker: ({speaker_expression})");
-        let selected:Vec<store::SelectedRow>=sqlx::query_as("WITH allowed AS (SELECT value FROM json_each(?)), selected_documents AS (SELECT value FROM json_each(?)) SELECT transcript_id,source_id,meeting_id,revision,generation FROM (SELECT f.transcript_id,s.id AS source_id,s.meeting_id,s.revision,s.generation,bm25(knowledge_fts) AS score FROM knowledge_fts f JOIN transcripts t ON t.id=f.transcript_id JOIN knowledge_sources s ON s.meeting_id=t.meeting_id WHERE t.meeting_id IN(SELECT value FROM allowed) AND knowledge_fts MATCH ? UNION ALL SELECT f.block_id AS transcript_id,s.id AS source_id,(SELECT MIN(a.meeting_id) FROM knowledge_document_attachments a WHERE a.document_id=d.id AND a.meeting_id IN(SELECT value FROM allowed)) AS meeting_id,s.revision,s.generation,bm25(knowledge_document_fts) AS score FROM knowledge_document_fts f JOIN knowledge_document_blocks b ON b.id=f.block_id JOIN knowledge_documents d ON d.id=b.document_id JOIN knowledge_sources s ON s.id=d.source_id WHERE d.id IN(SELECT value FROM selected_documents) AND EXISTS(SELECT 1 FROM knowledge_document_attachments a WHERE a.document_id=d.id AND a.meeting_id IN(SELECT value FROM allowed)) AND knowledge_document_fts MATCH ?) ORDER BY score,transcript_id LIMIT 64")
-            .bind(&allowed).bind(&documents).bind(expression).bind(&body_expression).fetch_all(pool).await?;
+        let selected = keyword_candidates(
+            pool,
+            &scope.meeting_ids,
+            &allowed,
+            &documents,
+            &expression,
+            &body_expression,
+        )
+        .await?;
         #[cfg(test)]
         if let Ok(Some((id, owner))) = MOVE_AFTER_FTS.try_with(|slot| slot.borrow_mut().take()) {
             sqlx::query("UPDATE transcripts SET meeting_id=? WHERE id=?")
@@ -1650,6 +1774,114 @@ mod tests {
             Err(KnowledgeError::Superseded)
         );
     }
+    #[tokio::test]
+    async fn a_one_meeting_keyword_question_is_matched_inside_the_index() {
+        let pool = fixture().await;
+        // Many better-ranked matches elsewhere must not crowd out the selected meeting.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp)
+             SELECT 'other-' || i, CASE i % 2 WHEN 0 THEN 'two' ELSE 'three' END, 'Budget', '00:01' FROM n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        add_text(
+            &pool,
+            "selected",
+            "one",
+            "Long discussion of many things, and finally the budget of the next phase",
+        )
+        .await;
+        let expression = "text: (\"budget\")";
+        // The index itself yields only the selected meeting's rows.
+        let produced: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH ?")
+                .bind(format!(
+                    "scope: (\"{}\") AND ({expression})",
+                    keyword_scope_token("one")
+                ))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(produced, 1);
+        let hits = keyword_candidates(
+            &pool,
+            &["one".into()],
+            r#"["one"]"#,
+            "[]",
+            expression,
+            expression,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.transcript_id.as_str())
+                .collect::<Vec<_>>(),
+            ["selected"]
+        );
+        let frozen = freeze_scope(
+            &pool,
+            &KnowledgeScope::Meeting {
+                meeting_id: "one".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let passages = search_channels(&pool, &frozen, "budget", None)
+            .await
+            .unwrap();
+        assert_eq!(passages.len(), 1);
+        assert_eq!(passages[0].meeting_id, "one");
+    }
+
+    #[tokio::test]
+    async fn a_large_scope_keeps_its_best_hits_when_other_meetings_rank_higher() {
+        let pool = fixture().await;
+        let scope: Vec<String> = (0..40).map(|i| format!("scope-{i:02}")).collect();
+        for id in &scope {
+            sqlx::query("INSERT INTO meetings(id,title,created_at,updated_at) VALUES (?, 'Scope', '2026-01-02', '2026-01-02')")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+        // More short, better-ranked matches outside the scope than the ranked reads cover.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<17000)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp)
+             SELECT 'outside-' || i, 'two', 'Budget', '00:01' FROM n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        add_text(
+            &pool,
+            "inside",
+            "scope-07",
+            "Long discussion of many things, and finally the budget of the next phase",
+        )
+        .await;
+        let allowed = serde_json::to_string(&scope).unwrap();
+        let expression = "text: (\"budget\")";
+        let hits = keyword_candidates(&pool, &scope, &allowed, "[]", expression, expression)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.transcript_id.as_str())
+                .collect::<Vec<_>>(),
+            ["inside"]
+        );
+        // A scope that the first ranked read fills is answered from it.
+        let mut library = scope.clone();
+        library.push("two".into());
+        let allowed = serde_json::to_string(&library).unwrap();
+        let hits = keyword_candidates(&pool, &library, &allowed, "[]", expression, expression)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), KEYWORD_LIMIT);
+        assert!(hits.iter().all(|hit| hit.meeting_id == "two"));
+    }
+
     async fn fixture() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)

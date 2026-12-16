@@ -145,6 +145,8 @@ impl DatabaseManager {
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&pool)
             .await?;
+        // A large library fills its rebuilt keyword index after the window opens.
+        crate::knowledge::keyword_index::resume(&pool).await;
 
         Ok(DatabaseManager {
             pool,
@@ -422,11 +424,23 @@ async fn backup_before_migrations(
         .suffix(".sqlite")
         .tempfile_in(&root)?
         .into_temp_path();
+    // The copy keeps every table, derived indexes included: the old version
+    // that may open it has no way to rebuild them.
+    let started = std::time::Instant::now();
     sqlx::query("VACUUM INTO ?")
         .bind(staged.to_string_lossy().as_ref())
         .execute(pool)
         .await?;
+    let bytes = fs::metadata(&staged).map(|metadata| metadata.len()).ok();
     publish_snapshot(staged, &target)?;
+    log::info!(
+        "Pre-migration database backup took {} ms for {} MiB",
+        started.elapsed().as_millis(),
+        bytes.map_or_else(
+            || "unknown".to_owned(),
+            |bytes| (bytes / (1024 * 1024)).to_string()
+        ),
+    );
     if scrub_snapshot_profiles(&target).await.is_err() {
         log::warn!("Could not scrub saved voices from the new pre-migration database backup; keeping the rollback copy");
     }
@@ -701,6 +715,133 @@ fn line_ending_variant_checksums(sql: &str) -> [Vec<u8>; 2] {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha384};
+
+    /// Measures the update path on a synthetic library copy that is safe to
+    /// change: `CLAWSCRIBE_SYNTHETIC_DB` names a file migrated up to the
+    /// previous release, with its `_sqlx_migrations` ledger. Never point it
+    /// at a real library.
+    #[tokio::test]
+    #[ignore = "needs a synthetic library; run by hand for measurements"]
+    async fn measure_update_and_search_on_a_synthetic_library() {
+        use crate::knowledge::{keyword_index, retrieval, store::literal};
+        use std::time::Instant;
+        let path = PathBuf::from(std::env::var("CLAWSCRIBE_SYNTHETIC_DB").unwrap());
+        let pool = SqlitePool::connect_with(connection_options(&path))
+            .await
+            .unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        let started = Instant::now();
+        backup_before_migrations(&pool, &path, &migrator, publish_migration_snapshot)
+            .await
+            .unwrap();
+        println!("pre-migration copy: {} ms", started.elapsed().as_millis());
+        let started = Instant::now();
+        DatabaseManager::reconcile_line_ending_checksums(&pool, &migrator)
+            .await
+            .unwrap();
+        migrator.run(&pool).await.unwrap();
+        println!("migrations: {} ms", started.elapsed().as_millis());
+        println!(
+            "fill pending: {}",
+            keyword_index::pending(&pool).await.unwrap()
+        );
+        let started = Instant::now();
+        let added = keyword_index::backfill(&pool).await.unwrap();
+        println!(
+            "background fill: {added} rows in {} ms",
+            started.elapsed().as_millis()
+        );
+        let meetings: Vec<String> = sqlx::query_scalar("SELECT id FROM meetings ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for query in [
+            "Özgür",
+            "jörg",
+            "bär",
+            "söder",
+            "größeren",
+            "grösseren",
+            "groesseren",
+            "GRÖSSEREN",
+            "verfugbarkeit",
+            "kosten budget",
+            "projekt",
+        ] {
+            let mut conn = pool.acquire().await.unwrap();
+            let started = Instant::now();
+            let hits = literal::search_transcript_terms(&mut conn, query, None, 50)
+                .await
+                .unwrap();
+            println!(
+                "archive {query:?}: {} ms, passages {}, oldest meeting found {}, limited {}",
+                started.elapsed().as_millis(),
+                hits.passages.len(),
+                hits.passages
+                    .iter()
+                    .any(|hit| hit.meeting_id == meetings[0]),
+                hits.limited
+            );
+        }
+        let question = "Was haben wir zum Budget der nächsten Phase entschieden";
+        let body = r#""haben" OR "wir" OR "Budget" OR "nächsten" OR "Phase" OR "entschieden""#;
+        let expression = format!(
+            r#"text: ({body}) OR speaker: ("Was" OR "haben" OR "wir" OR "zum" OR "Budget" OR "der" OR "nächsten" OR "Phase" OR "entschieden")"#
+        );
+        for (label, scope) in [
+            ("oldest meeting", &meetings[..1]),
+            ("newest meeting", &meetings[meetings.len() - 1..]),
+            ("20 meetings", &meetings[..20]),
+            ("100 meetings", &meetings[..100]),
+            ("all meetings", &meetings[..]),
+        ] {
+            let allowed = serde_json::to_string(scope).unwrap();
+            for (term, expression) in [
+                ("question", expression.as_str()),
+                ("projekt", r#"text: ("projekt")"#),
+            ] {
+                let started = Instant::now();
+                let hits =
+                    retrieval::keyword_candidates(&pool, scope, &allowed, "[]", expression, body)
+                        .await
+                        .unwrap();
+                println!(
+                    "keyword {label} {term}: {} ms SQL, {} hits",
+                    started.elapsed().as_millis(),
+                    hits.len()
+                );
+            }
+        }
+        let frozen = retrieval::FrozenScope {
+            scope: crate::knowledge::types::KnowledgeScope::Meeting {
+                meeting_id: meetings[0].clone(),
+            },
+            meeting_ids: vec![meetings[0].clone()],
+            document_ids: Vec::new(),
+        };
+        let started = Instant::now();
+        let passages = retrieval::search_channels(&pool, &frozen, question, None)
+            .await
+            .unwrap();
+        println!(
+            "one-meeting question end to end (with passage checks): {} ms, {} passages",
+            started.elapsed().as_millis(),
+            passages.len()
+        );
+        let mut tx = pool.begin().await.unwrap();
+        let started = Instant::now();
+        sqlx::query("DELETE FROM knowledge_sources WHERE meeting_id=?")
+            .bind(&meetings[5])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        println!(
+            "source delete trigger: {} ms",
+            started.elapsed().as_millis()
+        );
+        tx.rollback().await.unwrap();
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn fresh_database_uses_the_literal_filename() {

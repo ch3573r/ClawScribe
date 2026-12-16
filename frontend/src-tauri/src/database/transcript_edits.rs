@@ -260,6 +260,28 @@ async fn undo(pool: &SqlitePool, meeting: &str) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
+/// Revisions kept per meeting. Restore reads only the newest, and restoring
+/// archives the replaced transcript as a new newest one, so restore and its
+/// undo need one; two older copies cover a repeated retranscription or speaker
+/// detection while bounding a long meeting to a few megabytes.
+pub(crate) const KEPT_REVISIONS: i64 = 3;
+
+/// Remove all but the newest revisions of a meeting. Call after every write.
+pub(crate) async fn prune_revisions(
+    conn: &mut sqlx::SqliteConnection,
+    meeting: &str,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "DELETE FROM transcript_revisions WHERE meeting_id=?1 AND rowid NOT IN
+         (SELECT rowid FROM transcript_revisions WHERE meeting_id=?1 ORDER BY rowid DESC LIMIT ?2)",
+    )
+    .bind(meeting)
+    .bind(KEPT_REVISIONS)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 pub(crate) async fn restore_previous(
     pool: &SqlitePool,
     meeting: &str,
@@ -286,6 +308,7 @@ pub(crate) async fn restore_previous(
     sqlx::query("INSERT INTO transcript_revisions (id, meeting_id, created_at, transcripts_json, provenance_json) VALUES (?, ?, ?, ?, ?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(meeting).bind(chrono::Utc::now().to_rfc3339())
         .bind(serde_json::to_string(&current).map_err(error)?).bind(archived).execute(&mut *tx).await.map_err(error)?;
+    prune_revisions(&mut tx, meeting).await.map_err(error)?;
     sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
         .bind(meeting)
         .execute(&mut *tx)
@@ -714,11 +737,13 @@ impl RetranscriptionFileUpdate {
 
 fn publish_json(path: &Path, data: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
-    let mut file =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing recording folder")?)
-            .map_err(error)?;
-    serde_json::to_writer_pretty(&mut file, data).map_err(error)?;
-    file.flush().map_err(error)?;
+    let file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing recording folder")?)
+        .map_err(error)?;
+    // The pretty printer issues many small writes; buffer them.
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    serde_json::to_writer_pretty(&mut writer, data).map_err(error)?;
+    writer.flush().map_err(error)?;
+    let file = writer.into_inner().map_err(error)?;
     file.as_file().sync_all().map_err(error)?;
     file.persist(path).map_err(error)?;
     Ok(())
@@ -1207,6 +1232,36 @@ pub(crate) fn notify_file_sync<R: Runtime>(app: &AppHandle<R>, meeting_id: &str)
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restoring_keeps_only_the_newest_revisions_of_the_meeting() {
+        let pool = fixture().await;
+        let original = serde_json::to_value(rows(&pool, "review-test").await.unwrap()).unwrap();
+        for id in ["r1", "r2", "r3", "r4", "r5"] {
+            sqlx::query("INSERT INTO transcript_revisions (id, meeting_id, created_at, transcripts_json) VALUES (?, 'review-test', CURRENT_TIMESTAMP, ?)")
+                .bind(id).bind(original.to_string()).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('other-meeting', 'Other', '2026-01-01', '2026-01-01')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcript_revisions (id, meeting_id, created_at, transcripts_json) VALUES ('elsewhere', 'other-meeting', CURRENT_TIMESTAMP, '[]')")
+            .execute(&pool).await.unwrap();
+        restore_previous(&pool, "review-test", &[]).await.unwrap();
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM transcript_revisions WHERE meeting_id='review-test' ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept.len() as i64, KEPT_REVISIONS);
+        assert_eq!(&kept[..2], ["r4", "r5"]);
+        let elsewhere: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transcript_revisions WHERE meeting_id='other-meeting'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(elsewhere, 1);
+    }
 
     pub(crate) async fn fixture() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

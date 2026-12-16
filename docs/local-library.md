@@ -142,7 +142,13 @@ Put an exact phrase in double quotes, for example `"offene Punkte" Budget`.
 An opening quote without a closing quote is ignored, so the words match as
 separate terms.
 Search ignores letter case, including German umlauts and capital sharp S, and
-treats punctuation such as `%` and `_` literally. Projects, inclusive dates and **Needs attention**
+treats punctuation such as `%` and `_` literally. German spellings match each
+other: ß and ss are the same, and an umlaut matches its base letter, so
+`grösseren`, `GRÖSSEREN` and `grosseren` find "größeren" and `verfugbarkeit`
+finds "Verfügbarkeit". A search written with ae, oe or ue finds the umlaut
+(`groesseren` finds "größeren"), and a search with an umlaut finds text written
+with ae, oe or ue. A plain letter in the search never stands for ae, oe or ue in
+the text, so English words such as "due" keep their exact meaning. Projects, inclusive dates and **Needs attention**
 apply to every source. Archive and Meeting memory date filters use the day shown
 in your local time zone. Older entries that store only a calendar date keep that
 day. Archive results are grouped by meeting. The sidebar shows one preview per
@@ -162,8 +168,10 @@ notes and bookmarks. ClawScribe checks the editor's visible text before
 applying the result limit. It searches saved entries up to 512 KiB each.
 If another search limit leaves some sources unchecked, Archive displays a notice.
 Date and project filters search a smaller set. Literal search uses a local substring index to find candidates,
-then checks the saved text and its exact offset. Short searches and terms without
-an indexable substring use a bounded scan. No download or answer provider is required.
+then checks the saved text and its exact offset. The index covers names with
+umlauts and every spelling above. Searches shorter than three letters, such as
+`KI`, and a few rare characters have no index entry and use a bounded scan of the
+newest entries. No download or answer provider is required.
 Select **Hybrid** beside Archive search to also find passages with similar
 meaning. This option requires a ready local semantic index in **Settings →
 Meeting memory**.
@@ -190,7 +198,7 @@ history. The built-in model and providers with an identifiable HTTP endpoint
 support this review. Providers that manage their own connections, including
 Codex, Claude Code, and Antigravity, hide personal-excerpt choices.
 The local assistant's `search_meetings` tool continues to match only titles and
-current transcripts.
+current transcripts, with the same spelling rules.
 
 ## Transcript review
 
@@ -217,7 +225,10 @@ search. You can draft a question before choosing its sources. Leaving Meetings
 and returning in the same window restores the selected meetings and filters.
 Ranked results show the canonical excerpt, original title/date/speaker,
 and actual keyword or semantic + keyword mode. Keyword search stays usable
-without enabling or downloading an embedding model.
+without enabling or downloading an embedding model. After the update that adds
+the meeting to the keyword index, a library with more than 100,000 transcript
+lines fills that index in the background for a short while after start; until
+then keyword results can miss older lines.
 
 The first question creates a saved library conversation automatically. The
 conversations menu lists them newest first and lets you start, rename or

@@ -94,6 +94,15 @@ async fn document_schema_upgrade_preserves_populated_meetings_conversations_and_
         .fetch_all(&pool).await.unwrap();
     let mut counts = Vec::new();
     for table in tables {
+        // Index storage, not canonical rows: migration 20261216120000 rebuilds
+        // the keyword index and adds its rank setting. Its per-row tables
+        // (_content, _docsize) are still counted.
+        if matches!(
+            table.as_str(),
+            "knowledge_fts_config" | "knowledge_fts_data" | "knowledge_fts_idx"
+        ) {
+            continue;
+        }
         let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(&pool)
             .await
