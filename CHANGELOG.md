@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.73.0-preview.1
+
+- Recording: Stop frees the recorder before the audio is encoded and the meeting page shows that the audio is still being saved; audio is no longer lost when system playback resumes after silence; the recording follows a change of the Windows default output device; a failed live segment is tried once more; Stop says how much audio is missing.
+- Privacy: new per-meeting switch Keep on this PC, which stops notes providers outside this PC, exports, webhooks, the local assistant and question routes for that meeting; automatic notes with Codex or Claude Code run after the reported account was approved once; interface fonts are bundled.
+- Library: transcripts can be corrected during a recording; a failed start names the cause and can restore the copy made before the update; search finds umlaut names and German spellings; Open actions lists suggested actions with Accept and Dismiss, and tasks exported to Microsoft 365 are locked in the app.
+- Meeting page, actions dialog and primary buttons reworked for contrast and layout. New capture smoke for real devices.
+- Windows GPU prerelease for manual evaluation. Stable updates remain on 0.71.0. Runtime/updater version: 0.73.0. Not checked in a running installed app. See the [preview notes](docs/releases/0.73.0-preview.1.md).
+
 ## 0.72.1-preview.1
 
 - A built-in summary template that was saved without a change no longer hides later improvements to that template. Earlier versions wrote such copies, which kept the old bullet wording, so 0.72.0-preview.1 showed no action item table for them.
