@@ -3777,12 +3777,18 @@ mod reconnect_tests {
             active: ActiveFolder::None,
             limits: Limits::default(),
         });
+        // The scan reports the folder as the file system spells it, while the
+        // temporary folder can be spelled with Windows short names.
+        let spelled = |path: &std::path::Path| {
+            folder_key(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
+        };
+        let wanted = spelled(folder);
         result
             .recordings
             .into_iter()
             // Both fixture recordings share a folder name under different
             // parents: match the whole folder.
-            .find(|found| folder_key(std::path::Path::new(&found.folder)) == folder_key(folder))
+            .find(|found| spelled(std::path::Path::new(&found.folder)) == wanted)
             .map(|found| (found.reasons, found.registered_meeting_id))
     }
 
