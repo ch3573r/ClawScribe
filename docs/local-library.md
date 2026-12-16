@@ -573,6 +573,25 @@ partial ZIP when its identity still matches.
 
 ### If the library fails to open
 
+The startup error dialog names the cause:
+
+- **Last opened by a newer version of ClawScribe.** A newer version updated the
+  database. Install that version or a newer one to open it. Older copies are not
+  offered here, because they would be older than your meetings.
+- **Could not update its meeting database to this version.** An update step of
+  this version failed. Before updating, ClawScribe saves a copy of the database
+  in the `backups` folder of the app data folder. If that copy was made at this
+  start, choose **Restore the copy made before this update**. ClawScribe keeps
+  the current database beside it as
+  `meeting_minutes-failed-update-<time>.sqlite`, puts the copy in its place and
+  restarts. Nothing is deleted, and the copy stays in `backups`. Enrolled voices
+  are not part of the copy. If the update fails again, install your previous
+  version of ClawScribe; the restored copy opens there.
+- **Could not open its meeting database.** The file cannot be opened or read.
+
+The newest copy in `backups` is kept regardless of its age. Older copies are
+removed after 14 days.
+
 At the startup error dialog, choose **Open recovery library** to open a separate
 app data folder. ClawScribe restarts and shows the active recovery library.
 Open **Meetings → Backup and restore** to import a ZIP.

@@ -4,6 +4,7 @@ use crate::audio::outcome::RecordingOutcome;
 use crate::database::repositories::meeting::{
     MeetingsRepository, FILE_PUBLICATION_LOCK, NOT_FOUND,
 };
+use crate::database::transcript_guard::{self, TranscriptGuard, TranscriptWork};
 use crate::{database::models::Transcript, state::AppState};
 use regex::{NoExpand, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -767,7 +768,8 @@ pub(crate) async fn sync_file(
     .await
 }
 
-// The calling job holds the inference permit through publication. Only the
+// The caller holds the meeting through publication: a correction its transcript
+// guard, retranscription and speaker detection their job. Only the
 // caller that publishes a pending retranscription can wake automatic notes.
 pub(crate) async fn sync_file_with_profile(
     pool: &SqlitePool,
@@ -1037,13 +1039,44 @@ async fn read_edit_state(pool: &SqlitePool, meeting_id: &str) -> Result<EditStat
     })
 }
 
+/// Claims the meeting for one correction, including its file publication.
+///
+/// Corrections never take the global inference job slot: a recording, a job on
+/// another meeting or background indexing does not block them. What that slot
+/// used to give them is exclusion from a job rewriting the same meeting, which
+/// the per-meeting guard provides. Retranscription and speaker detection also
+/// announce the meeting they work on; until both take the guard themselves,
+/// that announcement is checked here as well.
+async fn claim_correction(meeting: &str) -> Result<TranscriptGuard, String> {
+    let guard = transcript_guard::claim(meeting, TranscriptWork::Correction).await?;
+    if crate::audio::diarization::is_diarizing_meeting(meeting) {
+        return Err(TranscriptWork::SpeakerDetection.busy_message().into());
+    }
+    if retranscribing(meeting) {
+        return Err(TranscriptWork::Retranscription.busy_message().into());
+    }
+    Ok(guard)
+}
+
+/// True while a retranscription of `meeting` is registered as running. The
+/// status is registered before the job does any work and stays "running"
+/// until its transcript and files are saved.
+fn retranscribing(meeting: &str) -> bool {
+    crate::audio::retranscription::get_retranscription_status()
+        .and_then(|status| serde_json::to_value(status).ok())
+        .is_some_and(|status| {
+            status["meeting_id"].as_str() == Some(meeting)
+                && status["state"].as_str() == Some("running")
+        })
+}
+
 async fn complete<R: Runtime>(
     app: &AppHandle<R>,
     pool: &SqlitePool,
     meeting: &str,
     changed: usize,
     patches: Option<Vec<TextPatch>>,
-    job: tokio::sync::OwnedSemaphorePermit,
+    guard: TranscriptGuard,
 ) -> EditResult {
     let roots = crate::audio::recording_preferences::recording_roots(app).await;
     let synced = sync_file_with_profile(pool, meeting, &roots, |folder| {
@@ -1054,7 +1087,7 @@ async fn complete<R: Runtime>(
         "transcript-text-edited",
         serde_json::json!({ "meeting_id": meeting }),
     );
-    drop(job);
+    drop(guard);
     if synced == Ok(SyncedFiles::Retranscription) {
         crate::summary::automatic::publication::wake(app, meeting.to_owned());
     }
@@ -1074,14 +1107,26 @@ pub async fn api_update_transcript_text<R: Runtime>(
     text: String,
     expected_text: String,
 ) -> Result<EditResult, String> {
-    let job = crate::audio::inference::claim_job()?;
-    validate_text(&text)?;
+    let guard = claim_correction(&meeting_id).await?;
     let pool = state.db_manager.pool();
+    let changes = update_text(pool, &meeting_id, transcript_id, text, expected_text).await?;
+    Ok(complete_text_edit(&app, pool, &meeting_id, changes, false, guard).await)
+}
+
+/// Applies one line edit. The caller holds the meeting's correction guard.
+async fn update_text(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    transcript_id: String,
+    text: String,
+    expected_text: String,
+) -> Result<Vec<Change>, String> {
+    validate_text(&text)?;
     let mut tx = pool.begin().await.map_err(error)?;
-    require_active(&mut tx, &meeting_id).await?;
+    require_active(&mut tx, meeting_id).await?;
     let row: Transcript =
         sqlx::query_as("SELECT * FROM transcripts WHERE meeting_id = ? AND id = ?")
-            .bind(&meeting_id)
+            .bind(meeting_id)
             .bind(transcript_id)
             .fetch_one(&mut *tx)
             .await
@@ -1101,8 +1146,8 @@ pub async fn api_update_transcript_text<R: Runtime>(
             words: row.word_timestamps_json,
         }]
     };
-    apply(pool, &meeting_id, &changes).await?;
-    Ok(complete_text_edit(&app, pool, &meeting_id, changes, false, job).await)
+    apply(pool, meeting_id, &changes).await?;
+    Ok(changes)
 }
 
 async fn complete_text_edit<R: Runtime>(
@@ -1111,14 +1156,14 @@ async fn complete_text_edit<R: Runtime>(
     meeting_id: &str,
     changes: Vec<Change>,
     undo: bool,
-    job: tokio::sync::OwnedSemaphorePermit,
+    guard: TranscriptGuard,
 ) -> EditResult {
     let count = changes.len();
     let patches = changes
         .into_iter()
         .map(|change| change.into_patch(undo))
         .collect();
-    complete(app, pool, meeting_id, count, Some(patches), job).await
+    complete(app, pool, meeting_id, count, Some(patches), guard).await
 }
 
 #[tauri::command]
@@ -1156,7 +1201,7 @@ pub async fn api_replace_transcript_text<R: Runtime>(
     whole_words: Option<bool>,
     preview_token: String,
 ) -> Result<EditResult, String> {
-    let job = crate::audio::inference::claim_job()?;
+    let guard = claim_correction(&meeting_id).await?;
     let pool = state.db_manager.pool();
     let transcripts = rows(pool, &meeting_id).await?;
     let (preview, changes) = tauri::async_runtime::spawn_blocking(move || {
@@ -1174,7 +1219,7 @@ pub async fn api_replace_transcript_text<R: Runtime>(
         return Err("The transcript changed. Preview the replacements again.".into());
     }
     apply(pool, &meeting_id, &changes).await?;
-    Ok(complete_text_edit(&app, pool, &meeting_id, changes, false, job).await)
+    Ok(complete_text_edit(&app, pool, &meeting_id, changes, false, guard).await)
 }
 
 #[tauri::command]
@@ -1183,10 +1228,10 @@ pub async fn api_undo_transcript_edit<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<EditResult, String> {
-    let job = crate::audio::inference::claim_job()?;
+    let guard = claim_correction(&meeting_id).await?;
     let pool = state.db_manager.pool();
     let changes = undo(pool, &meeting_id).await?;
-    Ok(complete_text_edit(&app, pool, &meeting_id, changes, true, job).await)
+    Ok(complete_text_edit(&app, pool, &meeting_id, changes, true, guard).await)
 }
 
 #[tauri::command]
@@ -1195,11 +1240,11 @@ pub async fn api_restore_previous_transcript<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<EditResult, String> {
-    let job = crate::audio::inference::claim_job()?;
+    let guard = claim_correction(&meeting_id).await?;
     let pool = state.db_manager.pool();
     let roots = crate::audio::recording_preferences::recording_roots(&app).await;
     let count = restore_previous(pool, &meeting_id, &roots).await?;
-    Ok(complete(&app, pool, &meeting_id, count, None, job).await)
+    Ok(complete(&app, pool, &meeting_id, count, None, guard).await)
 }
 
 #[tauri::command]
@@ -1208,14 +1253,14 @@ pub async fn api_sync_transcript_file<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
 ) -> Result<(), String> {
-    let job = crate::audio::inference::claim_job()?;
+    let guard = claim_correction(&meeting_id).await?;
     let roots = crate::audio::recording_preferences::recording_roots(&app).await;
     let synced = sync_file_with_profile(state.db_manager.pool(), &meeting_id, &roots, |folder| {
         crate::summary::automatic::publication::profile_for_folder(&app, folder)
     })
     .await?;
     notify_file_sync(&app, &meeting_id);
-    drop(job);
+    drop(guard);
     if synced == SyncedFiles::Retranscription {
         crate::summary::automatic::publication::wake(&app, meeting_id);
     }
@@ -1232,6 +1277,157 @@ pub(crate) fn notify_file_sync<R: Runtime>(app: &AppHandle<R>, meeting_id: &str)
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    async fn text_of(pool: &SqlitePool, id: &str) -> String {
+        sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_saved_meeting_can_be_corrected_and_undone_while_a_recording_holds_the_job_slot() {
+        let _lock = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = fixture().await;
+        // A recording holds the global job permit for its whole duration.
+        let recording = crate::audio::inference::claim_job().unwrap();
+        assert!(crate::audio::inference::claim_job().is_err());
+
+        let guard = claim_correction("review-test").await.unwrap();
+        let changes = update_text(
+            &pool,
+            "review-test",
+            "a".into(),
+            "Apfel project".into(),
+            "Äpfel project".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        sync_file(&pool, "review-test", &[]).await.unwrap();
+        drop(guard);
+        assert_eq!(text_of(&pool, "a").await, "Apfel project");
+
+        let guard = claim_correction("review-test").await.unwrap();
+        let rows = rows(&pool, "review-test").await.unwrap();
+        let (_, changes) = replacement_plan(rows, "confirmed", "approved", false, true).unwrap();
+        apply(&pool, "review-test", &changes).await.unwrap();
+        drop(guard);
+        assert_eq!(text_of(&pool, "b").await, "Project approved");
+
+        for _ in 0..2 {
+            let guard = claim_correction("review-test").await.unwrap();
+            undo(&pool, "review-test").await.unwrap();
+            drop(guard);
+        }
+        assert_eq!(text_of(&pool, "a").await, "Äpfel project");
+        assert_eq!(text_of(&pool, "b").await, "Project confirmed");
+        // The recording's permit was never touched.
+        assert!(crate::audio::inference::claim_job().is_err());
+        drop(recording);
+    }
+
+    #[tokio::test]
+    async fn a_correction_is_refused_only_while_a_job_rewrites_the_same_meeting() {
+        let _lock = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = fixture().await;
+        let other = "guarded-other-meeting";
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 'Synthetic other', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(other).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('other-row', ?, 'Other text', '00:00')").bind(other).execute(&pool).await.unwrap();
+
+        let job = transcript_guard::claim("review-test", TranscriptWork::Retranscription)
+            .await
+            .unwrap();
+        let refused = claim_correction("review-test").await.err().unwrap();
+        assert_eq!(refused, TranscriptWork::Retranscription.busy_message());
+        assert!(refused.contains("transcribed again"));
+        // Another meeting is not affected.
+        let guard = claim_correction(other).await.unwrap();
+        update_text(
+            &pool,
+            other,
+            "other-row".into(),
+            "Other words".into(),
+            "Other text".into(),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        drop(job);
+
+        let guard = claim_correction("review-test").await.unwrap();
+        update_text(
+            &pool,
+            "review-test",
+            "a".into(),
+            "Apfel project".into(),
+            "Äpfel project".into(),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+
+        // Speaker detection is recognised from its own registration as well.
+        let detection =
+            crate::audio::diarization::DiarizationRunGuard::acquire("review-test").unwrap();
+        let refused = claim_correction("review-test").await.err().unwrap();
+        assert!(refused.contains("speaker detection"));
+        assert_eq!(transcript_guard::holder("review-test"), None);
+        drop(claim_correction(other).await.unwrap());
+        drop(detection);
+        drop(claim_correction("review-test").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn two_corrections_of_the_same_meeting_do_not_interleave() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let _lock = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let pool = fixture().await;
+        let first = claim_correction("review-test").await.unwrap();
+        let first_published = Arc::new(AtomicBool::new(false));
+        let second = {
+            let pool = pool.clone();
+            let published = first_published.clone();
+            tokio::spawn(async move {
+                let guard = claim_correction("review-test").await.unwrap();
+                // Only now, after the first correction released the meeting.
+                assert!(published.load(Ordering::SeqCst));
+                let result = update_text(
+                    &pool,
+                    "review-test",
+                    "a".into(),
+                    "Second".into(),
+                    "Äpfel project".into(),
+                )
+                .await;
+                drop(guard);
+                result
+            })
+        };
+        update_text(
+            &pool,
+            "review-test",
+            "a".into(),
+            "First".into(),
+            "Äpfel project".into(),
+        )
+        .await
+        .unwrap();
+        // The file publication of the first correction is still running.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!second.is_finished());
+        sync_file(&pool, "review-test", &[]).await.unwrap();
+        first_published.store(true, Ordering::SeqCst);
+        drop(first);
+        // The second correction saw the first one's text and was refused.
+        assert_eq!(
+            second.await.unwrap().err().unwrap(),
+            "The transcript changed. Reload it before editing."
+        );
+        assert_eq!(text_of(&pool, "a").await, "First");
+    }
 
     #[tokio::test]
     async fn restoring_keeps_only_the_newest_revisions_of_the_meeting() {

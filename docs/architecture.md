@@ -60,14 +60,29 @@ use a consistent SQLite snapshot so committed WAL data is retained.
 Before pending migrations, startup writes a consistent database snapshot under
 the app-data backups folder and retains the newest two. Fresh databases with no
 user tables do not create an empty snapshot. After successful migrations, each
-startup removes snapshots older than 14 days. Deleted meeting data can remain
+startup removes snapshots older than 14 days except the newest, which is the
+only way back from the last update and is kept at any age. Deleted meeting data
+can remain
 longer while the app is closed or cleanup fails. A backup failure warns without
 blocking startup; already-applied migrations do not create another copy.
 The copy keeps every table, including rebuildable indexes, because the older
 version that may open it cannot rebuild them. The start log records how long
 the copy took and its size.
 
-An opening failure can start an isolated recovery profile with explicit user
+A failed open closes the pool and is classified for the startup dialog
+(`database/setup.rs`). SQLx reports a ledger row this build does not carry as
+`VersionMissing` before applying anything; a version above this build's newest
+migration means a newer build wrote the database, and no copy is offered. Any
+other migration error is a failed migration of this build; every other error
+means the file cannot be opened. After a failed migration the dialog offers the
+snapshot this process wrote just before running the migrations, never an older
+one. Restoring reads the snapshot through SQLite (`quick_check`, then
+`VACUUM INTO` a staged file), renames the live database and its SQLite sidecar
+files to `meeting_minutes-failed-update-<time>.sqlite*` without replacing any
+file, moves the staged copy into place without replacing a file, and restarts.
+Any failure moves the renamed files back.
+
+An opening failure can also start an isolated recovery profile with explicit user
 consent. Startup prepares and migrates a fresh SQLite database in a new app
 data folder, closes the pool, then atomically saves the active profile's UUID
 beside the original app data directory and requests a restart. The UUID resolves
@@ -411,8 +426,11 @@ audio-saving and source attribution preferences in place.
 one transaction. The first recognized text is retained in `original_transcript`;
 a batch journal supports undo across restarts. Segment timing stays unchanged,
 and edited word alignment is cleared until an undo restores it or transcription
-rebuilds it. Active summary generation and native recording/processing jobs block
-corrections. Retranscription archives old correction batches instead of applying
+rebuilds it. Active summary generation blocks corrections. Corrections, the file
+retry, retranscription and speaker detection exclude each other per meeting
+(`database/transcript_guard.rs`): a running job on that meeting refuses a
+correction at once, and a correction in flight is waited for up to ten seconds.
+A recording, indexing or a job on another meeting does not block corrections. Retranscription archives old correction batches instead of applying
 undo to replacement segments. SQLite is authoritative. A durable pending marker
 and visible retry preserve corrections if the atomic `transcripts.json` mirror
 cannot be written. Existing migrations are immutable; the correction schema is
