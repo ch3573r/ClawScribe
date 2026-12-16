@@ -65,7 +65,7 @@ async function applyRecoverySummaryLanguage(meetingId: string) {
  * per folder. A failed disk scan leaves the browser cache untouched.
  */
 export async function fetchRecoveryCandidates(
-  options: { includeKept?: boolean } = {},
+  options: { includeKept?: boolean; thorough?: boolean } = {},
 ): Promise<{ candidates: RecoveryCandidate[]; scan: DiskScan; scanFailed: boolean; keptCount: number }> {
   let meetings: MeetingMetadata[];
   try {
@@ -85,6 +85,8 @@ export async function fetchRecoveryCandidates(
       cacheEntries: eligibleMeetings.map(meeting => ({
         id: meeting.meetingId, folder: meeting.folderPath, startedAt: meeting.startTime, lastUpdated: meeting.lastUpdated,
       })),
+      // Only sent when asked for: a wider scan that can take up to 30 seconds.
+      ...(options.thorough ? { thorough: true } : {}),
     });
     if (!Array.isArray(result?.recordings)) throw new Error('Missing native recovery results');
     scan = readDiskScan(result);
@@ -146,15 +148,28 @@ interface NativeRecoveryResult {
   audioRecoveryStatus: AudioRecoveryStatus;
   meetingId: string;
   transcriptCount: number;
+  /** Saved without audio although audio was recorded. Absent from older cores. */
+  savedWithoutAudio?: boolean;
+  /** The recording files were kept so the audio can be repaired later. */
+  audioKeptForRetry?: boolean;
 }
 
-interface RecoveredMeeting {
+export interface RecoveredMeeting {
   success: boolean;
   audioRecoveryStatus?: AudioRecoveryStatus | null;
   meetingId?: string;
   transcriptCount?: number;
+  savedWithoutAudio?: boolean;
+  audioKeptForRetry?: boolean;
   remainingCount: number;
 }
+
+export interface RecoverOptions {
+  /** Save the transcript without rebuilding the audio, after a failed attempt. */
+  transcriptOnly?: boolean;
+}
+
+export type ScanCoverage = Pick<DiskScan, 'truncated' | 'incomplete' | 'unreachableRoots'>;
 
 export interface UseTranscriptRecoveryReturn {
   recoverableMeetings: RecoveryCandidate[];
@@ -162,12 +177,16 @@ export interface UseTranscriptRecoveryReturn {
   isRecovering: boolean;
   /** The recordings found on disk could be incomplete: the scan stopped at a bound. */
   diskScanTruncated: boolean;
+  /** What the last scan did not look at: an early stop and unreachable recordings folders. */
+  scanCoverage: ScanCoverage | null;
+  /** The running scan is the wider one asked for with Scan again. */
+  isThoroughScan: boolean;
   scanFailed: boolean;
   hasUnverifiedFolders: boolean;
-  checkForRecoverableTranscripts: (options?: { includeKept?: boolean }) => Promise<RecoveryCandidate[]>;
+  checkForRecoverableTranscripts: (options?: { includeKept?: boolean; thorough?: boolean }) => Promise<RecoveryCandidate[]>;
   /** "Keep, do not ask again": the recording stays on disk and is not offered unasked. */
   keepRecoverableMeeting: (meetingId: string) => Promise<void>;
-  recoverMeeting: (meetingId: string) => Promise<RecoveredMeeting>;
+  recoverMeeting: (meetingId: string, options?: RecoverOptions) => Promise<RecoveredMeeting>;
   loadMeetingTranscripts: (meetingId: string) => Promise<TranscriptPreview[]>;
   saveOfflineTranscript: (meetingId: string, fileCopy?: boolean) => Promise<OfflineTranscriptSaveResult>;
   deleteRecoverableMeeting: (meetingId: string) => Promise<void>;
@@ -178,6 +197,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
   const [diskScanTruncated, setDiskScanTruncated] = useState(false);
+  const [scanCoverage, setScanCoverage] = useState<ScanCoverage | null>(null);
+  const [isThoroughScan, setIsThoroughScan] = useState(false);
   const [scanFailed, setScanFailed] = useState(false);
   const candidatesRef = useRef<RecoveryCandidate[]>([]);
   const scanRequest = useRef(0);
@@ -198,16 +219,21 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
    * Check for recoverable meetings: unsaved meetings in IndexedDB and
    * interrupted recordings found in the recording folders.
    */
-  const checkForRecoverableTranscripts = useCallback(async (options: { includeKept?: boolean } = {}): Promise<RecoveryCandidate[]> => {
+  const checkForRecoverableTranscripts = useCallback(async (options: { includeKept?: boolean; thorough?: boolean } = {}): Promise<RecoveryCandidate[]> => {
     if (options.includeKept !== undefined) includeKept.current = options.includeKept;
     const request = ++scanRequest.current;
+    const thorough = options.thorough === true;
     setCandidates([]);
     setIsLoading(true);
+    setIsThoroughScan(thorough);
     try {
-      const { candidates, scan, scanFailed } = await fetchRecoveryCandidates({ includeKept: includeKept.current });
+      const { candidates, scan, scanFailed } = await fetchRecoveryCandidates({ includeKept: includeKept.current, thorough });
       if (request !== scanRequest.current) return [];
       setCandidates(candidates);
       setDiskScanTruncated(scan.truncated);
+      setScanCoverage(scanFailed ? null : {
+        truncated: scan.truncated, incomplete: scan.incomplete ?? null, unreachableRoots: scan.unreachableRoots ?? [],
+      });
       setScanFailed(scanFailed);
       return candidates;
     } catch {
@@ -215,7 +241,10 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       if (request === scanRequest.current) setScanFailed(true);
       return [];
     } finally {
-      if (request === scanRequest.current) setIsLoading(false);
+      if (request === scanRequest.current) {
+        setIsLoading(false);
+        setIsThoroughScan(false);
+      }
     }
   }, [setCandidates]);
 
@@ -271,7 +300,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     }
   }, [currentCandidate, setCandidates]);
 
-  const recoverMeeting = useCallback(async (meetingId: string): Promise<RecoveredMeeting> => {
+  const recoverMeeting = useCallback(async (meetingId: string, options: RecoverOptions = {}): Promise<RecoveredMeeting> => {
     setIsRecovering(true);
     try {
       const candidate = currentCandidate(meetingId);
@@ -294,6 +323,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         folder: folder ?? null,
         meetingTitle: metadata?.title ?? candidate.title,
         cached,
+        // Only sent when asked for, after an attempt to rebuild the audio failed.
+        ...(options.transcriptOnly ? { transcriptOnly: true } : {}),
       });
       if (recovered.audioRecoveryStatus.status === 'deferred') {
         toast.info('Audio repair deferred', {
@@ -351,6 +382,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     isLoading,
     isRecovering,
     diskScanTruncated,
+    scanCoverage,
+    isThoroughScan,
     scanFailed,
     hasUnverifiedFolders: recoverableMeetings.some(entry => entry.folderUnverified),
     checkForRecoverableTranscripts,

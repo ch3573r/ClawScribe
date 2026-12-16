@@ -24,6 +24,7 @@ test('upcoming meetings skip calendar requests on mount, timer, focus and visibi
       react: hooks.react,
       'lucide-react': {},
       '@/components/ui/button': { Button: 'button' },
+      '@/components/ui/tooltip': { Tooltip: 'tooltip', TooltipTrigger: 'tooltip-trigger', TooltipContent: 'tooltip-content' },
       '@/components/MeetingDetails/SeriesPreparation': { UpcomingSeriesPreparation: 'PreparationBrief' },
       sonner: { toast: { error() {} } },
       '@/lib/openExternal': { openExternal: async () => {} },

@@ -289,7 +289,7 @@ function ActionListRow({ row, selected, disabled, onSelect, onDone, onSave }: {
           {meetingTitle} · {formatArchiveDate(createdAt)}
         </Link>
         {!draft && <p className="mt-1 break-words text-sm text-muted-foreground">
-          {action.owner || "Unassigned"} · {action.dueDate ? `Due ${action.dueDate}` : "No due date"}
+          {action.owner || "Unassigned"} · {action.dueDate ? `Due ${action.dueDate}` : action.dueText ? `Due as written: ${action.dueText}` : "No due date"}
         </p>}
       </div>
       <label className="flex h-8 items-center gap-2 text-sm">
@@ -319,6 +319,7 @@ function ActionListRow({ row, selected, disabled, onSelect, onDone, onSave }: {
         <DateInput disabled={disabled} value={draft.dueDate || null} onChange={value => {
           setDraft(current => current && { ...current, dueDate: value ?? "" });
         }} />
+        {!draft.dueDate && action.dueText && <span className="block break-words text-xs text-muted-foreground">As written: {action.dueText}</span>}
       </label>
       <Button variant="outline" type="button" size="sm" disabled={disabled} onClick={() => setDraft(null)}>Cancel</Button>
       <Button variant="outline" type="submit" size="sm" disabled={disabled || (!ownerChanged && !dueDateChanged)}>Save</Button>

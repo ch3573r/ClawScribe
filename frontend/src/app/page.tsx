@@ -18,7 +18,7 @@ import { ActiveRecordingTitle } from './_components/ActiveRecordingTitle';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
-import { RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
+import { describeRecoveryResult, RECOVERY_OPEN_ALL, RECOVERY_OPEN_REQUEST } from '@/lib/interruptedRecordings';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
@@ -67,6 +67,8 @@ export default function Home() {
     isLoading: isRecoveryScanning,
     scanFailed: recoveryScanFailed,
     hasUnverifiedFolders,
+    scanCoverage: recoveryScanCoverage,
+    isThoroughScan: recoveryThoroughScan,
     checkForRecoverableTranscripts,
     keepRecoverableMeeting,
     recoverMeeting,
@@ -119,30 +121,24 @@ export default function Home() {
   // Watch for recoverable meetings changes and show dialog once per session
   useEffect(() => {
     // Only show dialog if we have meetings and haven't shown it yet this session
-    if (recoverableMeetings.length > 0 || recoveryScanFailed) {
+    // A scan that stopped early may have missed a recording: say so once.
+    if (recoverableMeetings.length > 0 || recoveryScanFailed || recoveryScanCoverage?.truncated) {
       const shownThisSession = sessionStorage.getItem('recovery_dialog_shown');
       if (!shownThisSession) {
         setShowRecoveryDialog(true);
         sessionStorage.setItem('recovery_dialog_shown', 'true');
       }
     }
-  }, [recoverableMeetings, recoveryScanFailed]);
+  }, [recoverableMeetings, recoveryScanFailed, recoveryScanCoverage]);
 
   // Handle recovery with toast notifications and navigation
-  const handleRecovery = async (meetingId: string) => {
-    const result = await recoverMeeting(meetingId);
+  const handleRecovery = async (meetingId: string, options?: { transcriptOnly?: boolean }) => {
+    const result = await recoverMeeting(meetingId, options);
 
     if (result.success) {
-      toast.success('Meeting recovered', {
-        description: result.audioRecoveryStatus?.status === 'partial'
-          ? 'Available audio recovered with gaps. You can transcribe it from the saved meeting.'
-          : result.audioRecoveryStatus?.status === 'success'
-            ? result.transcriptCount === 0
-              ? 'Audio recovered. You can transcribe it from the saved meeting.'
-              : 'Transcripts and audio recovered'
-            : result.audioRecoveryStatus?.status === 'failed'
-              ? 'Transcripts saved. Audio recovery needs a retry; original recording files were kept.'
-              : 'Transcripts recovered (no audio available)',
+      const notice = describeRecoveryResult(result);
+      toast.success(notice.title, {
+        description: notice.description,
         action: result.meetingId ? {
           label: 'View meeting',
           onClick: () => {
@@ -170,8 +166,8 @@ export default function Home() {
 
   const handleDialogClose = () => {
     setShowRecoveryDialog(false);
-    // Keep a failed scan dismissed for this session. Settings can reopen it.
-    if (recoverableMeetings.length === 0 && !recoveryScanFailed) {
+    // Keep a failed or incomplete scan dismissed for this session. Settings can reopen it.
+    if (recoverableMeetings.length === 0 && !recoveryScanFailed && !recoveryScanCoverage?.truncated) {
       sessionStorage.removeItem('recovery_dialog_shown');
     }
   };
@@ -221,7 +217,10 @@ export default function Home() {
         isScanning={isRecoveryScanning}
         scanFailed={recoveryScanFailed}
         hasUnverifiedFolders={hasUnverifiedFolders}
+        scanCoverage={recoveryScanCoverage}
+        isThoroughScan={recoveryThoroughScan}
         onRetryScan={() => { void checkForRecoverableTranscripts(); }}
+        onScanAgain={() => { void checkForRecoverableTranscripts({ thorough: true }); }}
         onRecover={handleRecovery}
         onDelete={deleteRecoverableMeeting}
         onKeep={keepRecoverableMeeting}

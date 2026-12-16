@@ -19,6 +19,9 @@ interface ReviewedAction {
   details?: string | null;
   owner: string | null;
   dueDate: string | null;
+  /** The due value as the notes wrote it when it is not a date ("bis Freitag").
+   * Read-only; present only when the core sent it, and sent back unchanged. */
+  dueText?: string;
   done: boolean;
   sourceKey: string | null;
   source?: { key: string };
@@ -201,7 +204,12 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
                   {locked && <p id={`action-exported-${action.id}`} className="mt-0.5 truncate text-xs text-muted-foreground">Now in {exported.join(" and ")}. Change or complete it there.</p>}
                 </div>
                 <Input id={`action-owner-${action.id}`} aria-label="Owner" placeholder={locked ? "" : "Owner"} readOnly={locked} maxLength={160} className={locked ? "h-8 bg-muted/40" : "h-8"} value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
-                <DateInput id={`action-date-${action.id}`} aria-label="Due date" className="h-8" disabled={locked} value={action.dueDate} onChange={dueDate => update(action.id, { dueDate })} />
+                <div className="min-w-0">
+                  <DateInput id={`action-date-${action.id}`} aria-label="Due date" className="h-8" disabled={locked} value={action.dueDate}
+                    aria-describedby={!action.dueDate && action.dueText ? `action-due-text-${action.id}` : undefined}
+                    onChange={dueDate => update(action.id, { dueDate })} />
+                  {!action.dueDate && action.dueText && <p id={`action-due-text-${action.id}`} className="mt-0.5 break-words text-xs text-muted-foreground">As written: {action.dueText}</p>}
+                </div>
                 {locked
                   ? <span aria-hidden="true" className="justify-self-center text-muted-foreground">–</span>
                   : <Checkbox id={`action-done-${action.id}`} aria-label={`Done: ${name}`} className="justify-self-center" checked={action.done} onCheckedChange={checked => update(action.id, { done: checked === true })} />}

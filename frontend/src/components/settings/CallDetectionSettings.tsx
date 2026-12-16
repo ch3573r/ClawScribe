@@ -67,7 +67,7 @@ export function CallDetectionSettings() {
       <SettingsRow
         title="Stop and save when the call ends"
         htmlFor="call-detection-auto-stop"
-        description="Only for recordings that call detection started. Switching browser tabs keeps the recording running."
+        description="For recordings that call detection started. Recordings from Join and record always stop when the call ends. Switching browser tabs keeps the recording running."
       >
         <Switch id="call-detection-auto-stop" checked={settings.autoStop} disabled={settings.mode === "off" || !settings.providers.length}
           onCheckedChange={autoStop => change({ ...settings, autoStop })} />

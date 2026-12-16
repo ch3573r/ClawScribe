@@ -6,7 +6,7 @@ import { CalendarClock, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Meta } from "@/components/ui/settings-layout";
 import { UpcomingSeriesPreparation } from "@/components/MeetingDetails/SeriesPreparation";
-import { renderJoinRecordingStatus } from "@/components/UpcomingMeetings";
+import { renderJoinAndRecordButton, renderJoinRecordingStatus } from "@/components/UpcomingMeetings";
 import { supportsJoinRecording, useJoinRecording } from "@/hooks/useJoinRecording";
 import { useUpcomingEvents } from "@/hooks/useUpcomingEvents";
 import type { MeetingCalendarLink } from "@/lib/meetingCalendar";
@@ -64,10 +64,7 @@ export function NextUpCard() {
             {selected ? <><Check aria-hidden="true" />Selected</> : "Use for next recording"}
           </Button>
           {series && <Button type="button" size="sm" variant="ghost" onClick={() => setBrief(series)}>Preparation brief</Button>}
-          {recording.windows && supportsJoinRecording(next) && (
-            <Button type="button" size="sm" variant="outline" disabled={recording.busy || Boolean(recording.pending)}
-              onClick={() => void recording.join(next)}>Join and record</Button>
-          )}
+          {recording.windows && supportsJoinRecording(next) && renderJoinAndRecordButton(recording, next)}
         </>}
         {showPending && renderJoinRecordingStatus(recording)}
       </div>

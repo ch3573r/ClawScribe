@@ -54,6 +54,8 @@ export interface OpenAction {
   title: string;
   owner: string | null;
   dueDate: string | null;
+  /** The due value as written when it is not a date. Present only when the core sent it. */
+  dueText?: string;
   sourceKey: string | null;
   done: boolean;
 }

@@ -17,6 +17,7 @@ export interface DateInputProps {
   placeholder?: string
   className?: string
   "aria-label"?: string
+  "aria-describedby"?: string
 }
 
 /**
@@ -24,7 +25,7 @@ export interface DateInputProps {
  * interface locale, so no numeric order such as mm/dd/yyyy has to be guessed,
  * and it reads and writes the ISO value unchanged.
  */
-export function DateInput({ id, value, onChange, disabled, placeholder = "No date", className, "aria-label": ariaLabel }: DateInputProps) {
+export function DateInput({ id, value, onChange, disabled, placeholder = "No date", className, "aria-label": ariaLabel, "aria-describedby": ariaDescribedBy }: DateInputProps) {
   const [open, setOpen] = React.useState(false)
   const selected = parseIsoDate(value)
   const today = toIsoDate(new Date())
@@ -66,6 +67,7 @@ export function DateInput({ id, value, onChange, disabled, placeholder = "No dat
       <PopoverTrigger asChild>
         <Button id={id} type="button" variant="outline" disabled={disabled}
           aria-label={ariaLabel ? `${ariaLabel}: ${label ?? placeholder}` : undefined}
+          aria-describedby={ariaDescribedBy}
           className={cn("h-9 w-full justify-start gap-2 px-3 font-normal", !label && "text-muted-foreground", className)}>
           <CalendarDays aria-hidden="true" />
           <span className="truncate">{label ?? placeholder}</span>

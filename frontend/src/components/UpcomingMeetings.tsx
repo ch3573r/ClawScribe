@@ -3,6 +3,7 @@
 import { openExternal } from '@/lib/openExternal';
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useUpcomingEvents } from "@/hooks/useUpcomingEvents";
 import { supportsJoinRecording, useJoinRecording } from "@/hooks/useJoinRecording";
 import { CalendarClock, Video } from "lucide-react";
@@ -46,6 +47,24 @@ function NextRecordingCalendar({ hasCalendars, choice }: {
   );
 }
 
+/** What Join and record does, for its tooltip. */
+export const JOIN_AND_RECORD_HINT = "Opens the meeting link. From 15 minutes before the start, joining the call starts the recording; it stops when the call ends.";
+
+/** Join and record with its explanation. A plain call, like renderJoinRecordingStatus, so it renders inline. */
+export function renderJoinAndRecordButton(recording: ReturnType<typeof useJoinRecording>, entry: UpcomingEntryArg, className?: string) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button type="button" size="sm" variant="outline" className={className} disabled={recording.busy || Boolean(recording.pending)}
+          onClick={() => void recording.join(entry)}>Join and record</Button>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{JOIN_AND_RECORD_HINT}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+type UpcomingEntryArg = Parameters<ReturnType<typeof useJoinRecording>["join"]>[0];
+
 export function renderJoinRecordingStatus(recording: ReturnType<typeof useJoinRecording>) {
   const { pending } = recording;
   if (!pending) return null;
@@ -53,7 +72,7 @@ export function renderJoinRecordingStatus(recording: ReturnType<typeof useJoinRe
     <span role="status" className="min-w-0 flex-1 break-words text-sm text-muted-foreground">
       {pending.opening ? `Opening “${pending.subject}”…`
         : pending.promptKey ? `Is this the call for “${pending.subject}”?`
-        : `Waiting for the call for “${pending.subject}”.`}
+        : `Waiting for the call for “${pending.subject}” until the meeting ends. Recording starts when you join, from 15 minutes before the start, and stops when the call ends.`}
     </span>
     {pending.promptKey && <Button size="sm" disabled={recording.busy} onClick={recording.confirm}>Record this call</Button>}
     <Button size="sm" variant="ghost" onClick={recording.cancel}>Cancel recording request</Button>
@@ -98,10 +117,7 @@ export function UpcomingMeetings() {
                     <Video className="h-3.5 w-3.5" />Join
                   </Button>
                 )}
-                {recording.windows && supportsJoinRecording(entry) && (
-                  <Button size="sm" variant="outline" disabled={recording.busy || Boolean(recording.pending)}
-                    onClick={() => void recording.join(entry)}>Join and record</Button>
-                )}
+                {recording.windows && supportsJoinRecording(entry) && renderJoinAndRecordButton(recording, entry)}
               </div>
             </div>
           );

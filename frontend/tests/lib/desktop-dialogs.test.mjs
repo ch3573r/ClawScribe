@@ -105,9 +105,16 @@ test('meeting recovery failures preserve diagnostics and leave recovery availabl
   render();await flush();
   await nodes(render()).find(node=>node.type==='button'&&text(node)==='Recover').props.onClick();
   assert.equal(closed,false);
-  assert.match(errors[0],/recovery data is still available.*try again/i);
+  // The core's message stays in the dialog beside Retry; no second notice.
+  assert.deepEqual(errors,[]);
+  assert.equal(nodes(render()).find(node=>node.props?.role==='alert'&&text(node)==='Fixture recovery failure')?.type,'p');
   assert.equal(diagnostic.mock.calls.at(-1).arguments[1],failure);
-  assert.equal(nodes(render()).find(node=>node.type==='button'&&text(node)==='Recover').props.disabled,false);hooks.unmount();
+  assert.equal(nodes(render()).find(node=>node.type==='button'&&text(node)==='Retry').props.disabled,false);
+  // Without any text from the core, the plain fallback is shown.
+  props.onRecover=async()=>{throw new Error('  ');};
+  await nodes(render()).find(node=>node.type==='button'&&text(node)==='Retry').props.onClick();
+  assert.match(text(nodes(render()).find(node=>node.props?.role==='alert')),/recovery data is still available.*try again/i);
+  hooks.unmount();
 });
 
 test('recovering a selected entry leaves the dialog open for the next interrupted recording', async t => {

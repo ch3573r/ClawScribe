@@ -47,6 +47,7 @@ test('Next up offers prep for a recurring event and reuses the Teams recording g
   const { NextUpCard } = loadTsModule('src/components/Sidebar/NextUpCard.tsx', {
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react': {},
     '@/components/ui/button': { Button: 'button' },
+    '@/components/ui/tooltip': { Tooltip: 'tooltip', TooltipTrigger: 'tooltip-trigger', TooltipContent: 'tooltip-content' },
     '@/components/ui/settings-layout': { Meta: 'span' },
     '@/components/MeetingDetails/SeriesPreparation': { UpcomingSeriesPreparation: 'Brief' },
     'next/navigation': { usePathname: () => '/meetings' },
@@ -100,6 +101,7 @@ test('the call panel uses the selected appearance and answers only the displayed
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'next/head': 'Head', 'lucide-react': { TriangleAlert: 'TriangleAlert' },
     '@/components/ui/button': { Button: 'button' },
+    '@/components/ui/tooltip': { Tooltip: 'tooltip', TooltipTrigger: 'tooltip-trigger', TooltipContent: 'tooltip-content' },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       if (command === 'recording_window_appearance') {
         return { theme: 'dark', accent: 'violet', font: 'atkinson', custom_font: null };
@@ -187,6 +189,7 @@ test('Upcoming opens plain Join independently and binds a double click to one un
     '@/components/MeetingDetails/SeriesPreparation': { UpcomingSeriesPreparation: 'PreparationBrief' },
     react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react': {},
     '@/components/ui/button': { Button: 'button' },
+    '@/components/ui/tooltip': { Tooltip: 'tooltip', TooltipTrigger: 'tooltip-trigger', TooltipContent: 'tooltip-content' },
     '@/lib/meetingCalendar': calendar,
     '@/hooks/usePlatform': { usePlatform: () => 'windows' },
     '@/hooks/useUpcomingEvents': { useUpcomingEvents: () => ({
