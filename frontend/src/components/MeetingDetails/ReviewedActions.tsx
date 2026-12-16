@@ -83,7 +83,7 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
 
   useEffect(() => {
     if (!open || !loaded || !targetActionId) return;
-    document.getElementById(`action-done-${targetActionId}`)?.focus();
+    (document.getElementById(`action-done-${targetActionId}`) ?? document.getElementById(`action-title-${targetActionId}`))?.focus();
   }, [open, loaded, targetActionId, actionRequest]);
 
   function update(id: string, patch: Partial<ReviewedAction>) {
@@ -155,7 +155,7 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
     }}>
       <DialogHeader>
         <DialogTitle>Meeting actions</DialogTitle>
-        <DialogDescription>Save reviewed follow-ups with this meeting. You can edit them offline and review open actions for Planner or Microsoft To Do.</DialogDescription>
+        <DialogDescription>Save reviewed follow-ups with this meeting. After export, a task is changed and completed in Planner or Microsoft To Do.</DialogDescription>
       </DialogHeader>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {!loaded && (error
@@ -189,17 +189,22 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
             const open = expanded.has(action.id);
             const name = action.title || "blank action";
             const exported = exportedTo(action);
+            // An exported task lives in Microsoft 365: nothing changed here would reach it.
+            const locked = exported.length > 0;
             return <li key={action.id} className={`border-b border-border last:border-b-0 ${keep ? "" : "bg-muted/40"}`}>
               <fieldset disabled={busy} className="grid grid-cols-[1.5rem_minmax(0,1fr)_9rem_10rem_2.5rem_2rem] items-center gap-2 px-2 py-1.5">
                 <Checkbox aria-label={`Keep ${name}`} checked={keep} onCheckedChange={checked => setExcluded(set => toggle(set, action.id, checked !== true))} />
                 <div className="min-w-0">
-                  <Input id={`action-title-${action.id}`} aria-label="Task" required={keep} maxLength={255} value={action.title} className={keep ? "h-8" : "h-8 text-muted-foreground line-through"}
+                  <Input id={`action-title-${action.id}`} aria-label="Task" required={keep} readOnly={locked} aria-describedby={locked ? `action-exported-${action.id}` : undefined} maxLength={255} value={action.title}
+                    className={`h-8 ${keep ? "" : "text-muted-foreground line-through"} ${locked ? "bg-muted/40" : ""}`}
                     onChange={event => update(action.id, { title: event.target.value })} />
-                  {exported.map(destination => <p key={destination} className="mt-0.5 truncate text-xs text-muted-foreground">Exported to {destination}</p>)}
+                  {locked && <p id={`action-exported-${action.id}`} className="mt-0.5 truncate text-xs text-muted-foreground">Now in {exported.join(" and ")}. Change or complete it there.</p>}
                 </div>
-                <Input id={`action-owner-${action.id}`} aria-label="Owner" placeholder="Owner" maxLength={160} className="h-8" value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
-                <DateInput id={`action-date-${action.id}`} aria-label="Due date" className="h-8" value={action.dueDate} onChange={dueDate => update(action.id, { dueDate })} />
-                <Checkbox id={`action-done-${action.id}`} aria-label={`Done: ${name}`} className="justify-self-center" checked={action.done} onCheckedChange={checked => update(action.id, { done: checked === true })} />
+                <Input id={`action-owner-${action.id}`} aria-label="Owner" placeholder={locked ? "" : "Owner"} readOnly={locked} maxLength={160} className={locked ? "h-8 bg-muted/40" : "h-8"} value={action.owner ?? ""} onChange={event => update(action.id, { owner: event.target.value })} />
+                <DateInput id={`action-date-${action.id}`} aria-label="Due date" className="h-8" disabled={locked} value={action.dueDate} onChange={dueDate => update(action.id, { dueDate })} />
+                {locked
+                  ? <span aria-hidden="true" className="justify-self-center text-muted-foreground">–</span>
+                  : <Checkbox id={`action-done-${action.id}`} aria-label={`Done: ${name}`} className="justify-self-center" checked={action.done} onCheckedChange={checked => update(action.id, { done: checked === true })} />}
                 <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-expanded={open} aria-controls={`action-more-${action.id}`}
                   aria-label={open ? `Hide details for ${name}` : `Show details for ${name}`} onClick={() => setExpanded(set => toggle(set, action.id, !open))}>
                   {open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
@@ -207,7 +212,7 @@ export function ReviewedActions({ open, onOpenChange, meetingId, getMarkdown, on
               </fieldset>
               {open && <fieldset id={`action-more-${action.id}`} disabled={busy} className="space-y-2 px-2 pb-3 pl-10">
                 <Label htmlFor={`action-details-${action.id}`}>Details</Label>
-                <Textarea id={`action-details-${action.id}`} rows={2} maxLength={4000} value={action.details ?? ""}
+                <Textarea id={`action-details-${action.id}`} rows={2} maxLength={4000} readOnly={locked} value={action.details ?? ""}
                   onChange={event => update(action.id, { details: event.target.value || null })}
                   onKeyDown={event => {
                     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;

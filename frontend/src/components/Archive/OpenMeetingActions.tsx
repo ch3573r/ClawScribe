@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DateInput } from "@/components/ui/date-input";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageSection } from "@/components/ui/page-section";
@@ -315,9 +316,8 @@ function ActionListRow({ row, selected, disabled, onSelect, onDone, onSave }: {
       </label>
       <label className="space-y-1 text-sm">
         <span>Due date</span>
-        <Input type="date" disabled={disabled} value={draft.dueDate} onChange={event => {
-          const value = event.target.value;
-          setDraft(current => current && { ...current, dueDate: value });
+        <DateInput disabled={disabled} value={draft.dueDate || null} onChange={value => {
+          setDraft(current => current && { ...current, dueDate: value ?? "" });
         }} />
       </label>
       <Button variant="outline" type="button" size="sm" disabled={disabled} onClick={() => setDraft(null)}>Cancel</Button>

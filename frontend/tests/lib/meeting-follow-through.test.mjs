@@ -129,6 +129,7 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
     } },
     '@/components/ui/button': primitives('Button'),
     '@/components/ui/checkbox': primitives('Checkbox'),
+    '@/components/ui/date-input': primitives('DateInput'),
     '@/components/ui/input': primitives('Input'),
     '@/components/ui/label': primitives('Label'),
     '@/components/ui/page-section': primitives('PageSection'),
@@ -154,7 +155,7 @@ test('Open actions saves inline changes and Undo reopens the matching stable act
   render().row.find(node => node.props['aria-label']?.startsWith('Edit owner')).props.onClick();
   const fields = render().row.filter(node => node.type === 'Input');
   fields[0].props.onChange({ target: { value: ' Pat ' } });
-  fields[1].props.onChange({ target: { value: '2026-11-28' } });
+  render().row.find(node => node.type === 'DateInput').props.onChange('2026-11-28');
   await render().row.find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   assert.deepEqual(calls.at(-1), ['edit_reviewed_meeting_actions', {
     meetingId: 'meeting', edits: [{ id: 'stable', owner: { from: 'Dana', to: 'Pat' }, dueDate: { from: null, to: '2026-11-28' } }],

@@ -11,11 +11,12 @@ function nodes(root) {
   return [root, ...nodes(root.props?.children)];
 }
 
-test('reviewed actions edit and save offline with stable IDs and provenance', async () => {
+test('reviewed actions edit and save offline with stable IDs and provenance, and lock once exported', async () => {
   const harness = createHookHarness();
   const suggested = { id: 'saved-id', title: 'Bericht senden', details: 'Include the dates.', owner: null, dueDate: null, done: false, sourceKey: 'abc123', legacyAction: null };
   let persisted = [];
   let open = true;
+  let exported = false;
   const calls = [];
   const { ReviewedActions } = loadTsModule('src/components/MeetingDetails/ReviewedActions.tsx', {
     react: harness.react,
@@ -30,7 +31,7 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
     '@/components/ui/dialog': names('Dialog DialogContent DialogDescription DialogFooter DialogHeader DialogTitle'),
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       calls.push([command, args]);
-      if (command === 'get_meeting_export_history') return [{ actionId: 'saved-id', destination: 'Planner', status: 'succeeded' }];
+      if (command === 'get_meeting_export_history') return exported ? [{ actionId: 'saved-id', destination: 'Planner', status: 'succeeded' }] : [];
       if (command === 'get_reviewed_action_editor') return { actions: persisted, revision: 'reviewed-revision' };
       if (command === 'suggest_meeting_actions') return [{ ...suggested, legacyAction: { id: 'action-1', titleHash: '0'.repeat(16) } }];
       if (command === 'save_reviewed_meeting_actions') {
@@ -71,6 +72,7 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   assert.equal(persisted[1].dueDate, '2026-11-30');
   assert.equal(persisted[1].done, true);
   render();
+  exported = true;
   open = true;
   render();
   await flush();
@@ -80,6 +82,13 @@ test('reviewed actions edit and save offline with stable IDs and provenance', as
   assert.equal(item('Textarea', 'action-details-saved-id').props.value, 'Confirm the dates.\nInclude the agenda.');
   assert.equal(calls.filter(([command]) => command === 'get_meeting_export_history').length, 2);
   assert.ok(render().some(node => node.type === 'p' && node.props.children?.includes('Planner')));
+  assert.equal(item('Input', 'action-title-saved-id').props.readOnly, true, 'an exported task is changed in Microsoft 365');
+  assert.equal(item('Input', 'action-owner-saved-id').props.readOnly, true);
+  assert.equal(item('DateInput', 'action-date-saved-id').props.disabled, true);
+  assert.equal(item('Textarea', 'action-details-saved-id').props.readOnly, true);
+  assert.equal(item('Checkbox', 'action-done-saved-id'), undefined, 'done is not offered for an exported task');
+  const manual = render().find(node => node.type === 'Input' && node.props.id.startsWith('action-title-') && node.props.id !== 'action-title-saved-id');
+  assert.equal(manual.props.readOnly, false, 'a task that was not exported stays editable');
   assert.deepEqual(calls.filter(([command]) => command !== 'get_meeting_export_history').map(([command]) => command), ['get_reviewed_action_editor', 'suggest_meeting_actions', 'save_reviewed_meeting_actions', 'get_reviewed_action_editor']);
 });
 

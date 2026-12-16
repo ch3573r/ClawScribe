@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
+import { DateInput } from '@/components/ui/date-input';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
@@ -166,7 +167,7 @@ export function PassageTaskPopover({ meetingId, passage, anchor, anchorRect, onC
             </div>
             <div className="min-w-0 space-y-1">
               <Label htmlFor={`${id}-date`}>Due date</Label>
-              <Input id={`${id}-date`} type="date" value={task.dueDate ?? ''} onChange={event => update({ dueDate: event.target.value || null })} />
+              <DateInput id={`${id}-date`} value={task.dueDate ?? null} onChange={dueDate => update({ dueDate })} />
             </div>
           </div>
           <div className="space-y-1">
