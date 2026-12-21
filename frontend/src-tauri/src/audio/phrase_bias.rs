@@ -44,7 +44,9 @@ enum Piece {
     Special,
     StartsWord,
     ContinuesWord,
-    /// Punctuation, or a genitive/plural "s", may follow a complete term.
+    /// A genitive or plural "s", when nothing else follows in the word.
+    Suffix,
+    /// Punctuation.
     EndsWord,
 }
 
@@ -186,7 +188,8 @@ fn classify(piece: &str) -> Piece {
     match characters.next() {
         _ if is_special(piece) => Piece::Special,
         Some(' ') if characters.next().is_some_and(char::is_alphanumeric) => Piece::StartsWord,
-        Some(first) if first.is_alphanumeric() && piece != "s" => Piece::ContinuesWord,
+        _ if piece == "s" => Piece::Suffix,
+        Some(first) if first.is_alphanumeric() => Piece::ContinuesWord,
         _ => Piece::EndsWord,
     }
 }
@@ -265,29 +268,30 @@ pub(crate) fn decode<T: Transducer>(
 
 type Branch<P> = (Vec<(i32, usize)>, P);
 
-/// Decode one listed term beginning with `start`. `None` when the model does
-/// not support it to a word boundary.
+/// Decode the longest listed term beginning with `start`. `None` when the
+/// model does not support one to a word boundary.
 fn follow<T: Transducer>(
     model: &mut T,
     mut position: T::Position,
     bias: &PhraseBias,
     start: i32,
 ) -> Result<Option<Branch<T::Position>>, T::Error> {
-    enum Choice {
-        Blank,
-        Continue(usize),
-        Complete,
-        Reject,
-    }
     let mut node = ROOT;
     let mut spent = 0.0;
     let mut tokens: Vec<(i32, usize)> = Vec::new();
+    // The longest term so far that reached a word boundary. It stands when a
+    // longer listed phrase starting with it does not work out.
+    let mut finished = None;
     loop {
         let complete = bias.nodes[node]
             .budget
             .is_some_and(|budget| spent <= budget);
         let Some(frame) = model.frame(&position) else {
-            return Ok(complete.then_some((tokens, position)));
+            return Ok(if complete {
+                Some((tokens, position))
+            } else {
+                finished
+            });
         };
         if let Some((_, last)) = tokens.last() {
             let silent = frame - last;
@@ -295,49 +299,70 @@ fn follow<T: Transducer>(
                 return Ok(Some((tokens, position)));
             }
             if silent >= STALLED_FRAMES {
-                return Ok(None);
+                return Ok(finished);
             }
         }
         // The token after a complete term belongs to the ordinary decoder.
         let before = complete.then(|| position.clone());
-        let mut choice = Choice::Reject;
+        let mut best = bias.blank;
+        let mut next = None;
         let token = model.step(&mut position, &mut |logits| {
-            let best = argmax(logits).unwrap_or(bias.blank);
+            best = argmax(logits).unwrap_or(bias.blank);
             if best == bias.blank {
-                choice = Choice::Blank;
                 return best;
             }
-            let next = bias
+            let ends = complete && bias.piece(best) != Piece::ContinuesWord;
+            next = bias
                 .close_tokens(node, logits, best)
                 .filter(|(_, token, _)| !tokens.is_empty() || *token == start)
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let ends = complete && bias.piece(best) != Piece::ContinuesWord;
-            match next {
-                Some((gap, token, next))
-                    if (gap <= 0.0 || !ends) && spent + gap <= MAX_TERM_GAP =>
-                {
-                    spent += gap;
-                    choice = Choice::Continue(next);
-                    token
-                }
-                _ => {
-                    if ends {
-                        choice = Choice::Complete;
-                    }
-                    best
-                }
-            }
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .filter(|(gap, ..)| (*gap <= 0.0 || !ends) && spent + gap <= MAX_TERM_GAP);
+            next.map_or(best, |(_, token, _)| token)
         })?;
-        match choice {
-            Choice::Blank => {}
-            Choice::Continue(next) => {
-                node = next;
-                tokens.push((token, frame));
+        if best == bias.blank {
+            continue;
+        }
+        if let Some(before) = before {
+            let ends = match bias.piece(best) {
+                Piece::ContinuesWord => false,
+                Piece::Suffix => word_ends(model, position.clone(), bias)?,
+                _ => true,
+            };
+            if ends {
+                finished = Some((tokens.clone(), before));
             }
-            Choice::Complete => return Ok(before.map(|position| (tokens, position))),
-            Choice::Reject => return Ok(None),
+        }
+        let Some((gap, _, target)) = next else {
+            return Ok(finished);
+        };
+        spent += gap;
+        node = target;
+        tokens.push((token, frame));
+    }
+}
+
+/// Whether the model's own next token leaves the current word.
+fn word_ends<T: Transducer>(
+    model: &mut T,
+    mut position: T::Position,
+    bias: &PhraseBias,
+) -> Result<bool, T::Error> {
+    let start = model.frame(&position);
+    while let (Some(start), Some(frame)) = (start, model.frame(&position)) {
+        if frame - start >= BOUNDARY_FRAMES {
+            break;
+        }
+        let token = model.step(&mut position, &mut |logits| {
+            argmax(logits).unwrap_or(bias.blank)
+        })?;
+        if token != bias.blank {
+            return Ok(!matches!(
+                bias.piece(token),
+                Piece::ContinuesWord | Piece::Suffix
+            ));
         }
     }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -426,6 +451,14 @@ mod tests {
     }
 
     #[test]
+    fn a_term_may_use_its_whole_budget() {
+        let bias = bias(&["Kubernetes"]).unwrap();
+        let k: &[(&str, f32)] = &[(" C", 0.0), (" K", 8.0)];
+        let ub: &[(&str, f32)] = &[(" the", 0.0), ("ub", 6.0)];
+        assert_eq!(run(&[k, ub, ER, NETES], Some(&bias)), " Kubernetes");
+    }
+
+    #[test]
     fn an_unsupported_term_leaves_the_result_unchanged() {
         let bias = bias(&["Kubernetes"]).unwrap();
         let n: &[(&str, f32)] = &[("n", 0.0)];
@@ -443,6 +476,15 @@ mod tests {
                 ER,
                 NETES,
             ],
+            // Just over the budget for ten letters, but under the overall cap.
+            vec![
+                &[(" C", 0.0), (" K", 8.0)],
+                &[(" the", 0.0), ("ub", 6.5)],
+                ER,
+                NETES,
+            ],
+            // An "s" that belongs to a longer word.
+            vec![HEARD_C, UB, ER, NETES, &[("s", 0.0)], QUIET, n],
             // Silence and the middle of a word never start a term.
             vec![QUIET, UB, ER, NETES],
             vec![&[("n", 0.0), (" K", 0.1)], UB, ER, NETES],
@@ -483,11 +525,16 @@ mod tests {
         let text = run(&[azure, ure, k, UB, ER, NETES], Some(&bias));
         assert_eq!(text, " Azure Kubernetes");
         assert_eq!(run(&[azure, ure, THE], Some(&bias)), " Azure the");
+        // The first word stands when the longer phrase does not work out.
+        let n: &[(&str, f32)] = &[("n", 0.0)];
+        assert_eq!(run(&[azure, ure, k, UB, n], Some(&bias)), " Azure Kubn");
+        assert_eq!(run(&[azure, ure, k, UB], Some(&bias)), " Azure Kub");
     }
 
     /// Opt-in comparison with installed models and local speech.
     /// `CLAWSCRIBE_BIAS_SPEECH` holds `<de|en>-<name>.s16le` files (16 kHz mono)
-    /// and `words.txt`; `CLAWSCRIBE_BIAS_MODEL` is one model folder.
+    /// and `words.txt`; `CLAWSCRIBE_BIAS_MODEL` is one model folder. The output
+    /// contains the transcripts, so do not share it for private recordings.
     #[test]
     #[ignore = "needs installed models and local speech files"]
     fn compare_recognition_with_and_without_vocabulary() {
