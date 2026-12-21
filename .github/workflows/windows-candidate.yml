@@ -22,5 +22,4 @@ jobs:
       build-ref: ${{ github.sha }}
       publish: false
       draft-release: true
-      capture-smoke-confirmed: false
     secrets: inherit

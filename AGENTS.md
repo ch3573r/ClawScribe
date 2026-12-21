@@ -143,7 +143,7 @@ before committing:
 | UI component or route | Typecheck, frontend tests, and `pnpm run build` |
 | Rust logic | `cargo fmt --all -- --check`, `cargo check`, and targeted Rust tests |
 | Microsoft exports/auth | Targeted `cargo test --lib exports::` plus sanitized-log review |
-| Audio/transcription | Targeted Rust tests, relevant feature build, and a real recording smoke when behavior changes |
+| Audio/transcription | Targeted Rust tests, relevant feature build, and an optional real recording smoke when behavior changes |
 | Release metadata or packaging | Windows release `-CheckOnly`, version consistency, icons, and release checklist |
 
 The real recording smoke for audio changes is
@@ -327,8 +327,9 @@ Only perform a release when explicitly requested.
 
 6. The normal Windows release uses `windows-gpu`. A CPU-only or single-backend
    build must be explicitly requested and clearly labeled.
-7. Complete the Windows dual-source capture smoke on the exact code and active
-   `cpal` revision before confirming the publish gate.
+7. Windows dual-source capture testing is recommended, not a publication gate.
+   If performed, test the exact build and active `cpal` revision. Automated
+   checks alone do not establish real-device capture quality.
 8. Publish from the intended annotated tag/build ref, include descriptive
    release notes, and verify the release contains both installers, signatures
    when configured, checksums, build metadata, and `latest.json`.

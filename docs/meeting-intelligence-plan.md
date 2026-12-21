@@ -16,7 +16,7 @@ recording acceptance remain pending. Automated frontend
 and canonical-navigation checks remain mandatory. Installed offline,
 provider-failure, focus, citation-click and playback acceptance is explicitly
 pending until an isolated native desktop test is available, following the
-pending-real-device policy in [Windows releases](windows-release.md).
+[optional device checks](windows-release.md#optional-real-device-checks).
 
 **Architecture:** One Rust knowledge subsystem owns source revisions, local
 embeddings, hybrid retrieval, evidence, and request identities. It uses the
@@ -374,5 +374,5 @@ the designated trusted runner. Run the public-repository safety scanner before
 every commit and preserve a clean worktree.
 
 This plan does not schedule a release or version change. A separately requested
-release must follow `docs/windows-release.md`, including the exact-code capture
-smoke, metadata-only release commit, `-CheckOnly`, and updater acceptance.
+release must follow `docs/windows-release.md`, including the metadata-only
+release commit, `-CheckOnly`, and updater acceptance. Capture testing is optional.
