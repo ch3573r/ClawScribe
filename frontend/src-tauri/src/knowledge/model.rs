@@ -11,6 +11,10 @@ use std::sync::{
 use tokio_util::sync::CancellationToken;
 
 /// Conservatively distinguish vectors computed by a different loading policy.
+/// Part of the identity of every stored vector. The session now loads with graph
+/// optimization and prepacking, but its vectors match the earlier ones within
+/// the acceptance tolerance. Change this text only when stored vectors must be
+/// rebuilt: every library indexes all its meetings again after that.
 pub const LOADING_POLICY: &str = "cpu-no-graph-optimization-no-prepacking-v1";
 
 #[derive(serde::Deserialize)]

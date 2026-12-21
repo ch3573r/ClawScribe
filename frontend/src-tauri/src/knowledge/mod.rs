@@ -12,6 +12,8 @@ mod document_lifecycle_tests;
 pub mod documents;
 pub mod embedding;
 pub mod evidence;
+#[cfg(test)]
+mod index_bench;
 pub mod indexer;
 pub(crate) mod keyword_index;
 pub mod live;
@@ -23,6 +25,7 @@ pub mod retrieval;
 pub mod scheduler;
 pub mod store;
 pub mod types;
+mod vector_scan;
 use std::sync::Arc;
 pub struct KnowledgeState {
     note_reviews: note_review::Reviews,

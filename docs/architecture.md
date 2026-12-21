@@ -797,14 +797,13 @@ or the tokenizer. The check yields to foreground work between 64 KiB reads.
 Its CPU ONNX model and SHA-256 manifest live under `knowledge/`; explicit
 downloads use the existing resumable transfer registry.
 The embedding-space identity includes the model revision, both artifact hashes,
-tokenizer version, prefixes, pooling version, and CPU loading policy. The revised
-candidate disables graph optimizations and weight prepacking while keeping the
-exact float32 artifact. It constructs the session before the tokenizer to avoid
-overlapping retained tokenizer allocations with transient model loading. ORT
-defines prepacking control as `session.disable_prepacking=1` in its
-[session configuration reference](https://github.com/microsoft/onnxruntime/blob/v1.22.0/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h).
-The model-space identity distinguishes this loading policy from the earlier
-optimized candidate. Inference handles one input
+tokenizer version, prefixes, pooling version, and CPU loading policy. The session
+loads the exact float32 artifact with graph optimization and weight prepacking,
+and without the CPU memory arena, whose reserve would exceed the worker memory
+gate. It is constructed before the tokenizer to avoid overlapping retained
+tokenizer allocations with transient model loading. The loading-policy text
+still names the earlier unoptimized session: both produce the same vectors
+within rounding, and a new text would index every library again. Inference handles one input
 at a time with two intra-op threads and sequential graph execution. Inputs are
 bounded to 1,024 UTF-8 bytes for questions and 512 model tokens including
 prefix/special tokens for both queries and passages; oversized inputs fail
@@ -970,9 +969,11 @@ answer branch; archive search does not accept Live scopes.
 `knowledge_search` accepts a scope, query, document IDs and `keyword`/`hybrid`
 mode. It returns actual mode, index status and canonical passages. Questions are
 limited to 1,024 UTF-8 bytes. Quoted lexical queries and a local cosine scan each
-retain at most 64 candidates; vector pages hold at most 512 rows and scoring
-runs on blocking workers. SQLite finds the eligible sources once, then pages
-each by its published revision, generation and chunk ID. Materialization still
+retain at most 64 candidates. SQLite finds the eligible sources once. One blocking
+worker then steps through the published vectors of each source on a single
+connection and scores them in place, without copying rows; dropping the request
+stops the scan. The build gives each SQLite connection its own page cache (see
+the root `.cargo/config.toml`). Materialization still
 rechecks scope and canonical fingerprints. RRF uses constant 60 and returns at most 12 passages.
 When multiple current indexed sources are eligible, the semantic heap keeps
 at most three candidates per source. A sole eligible source retains all 64
@@ -1297,7 +1298,7 @@ citation and persistence checks.
 Selected documents supplement a saved meeting or frozen library scope; an
 attachment outside the selected meetings is rejected. Keyword candidates share
 the global 64-row budget across transcript and document FTS projections.
-Semantic candidates use the existing 512-row pages, global heap and source
+Semantic candidates use the existing vector scan, global heap and source
 balancing. Answers additionally reserve bounded matches for selected references
 so transcript matches cannot silently erase document context.
 
