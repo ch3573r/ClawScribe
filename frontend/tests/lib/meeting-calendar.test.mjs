@@ -249,6 +249,31 @@ test('a joined call keeps the saved devices and leaves a separate manual calenda
   assert.equal(links.getPendingCalendar().eventId, 'manual-choice');
 });
 
+test('Stop during startup preserves the next invitation and leaves prefix saving to native events', async t => {
+  const links = withStorage(t);
+  links.setPendingCalendar(links.calendarLinkFromEvent(event('next')));
+  const hooks = createHookHarness();
+  t.after(() => hooks.unmount());
+  const events = [];
+  let reason = 'recording_start_cancelled';
+  const { useRecordingStart } = loadTsModule('src/hooks/useRecordingStart.ts', {
+    react: hooks.react, '@/lib/meetingCalendar': links,
+    '@/contexts/ConfigContext': { useTranscriptionConfig: () => ({ selectedDevices: {}, devicePreferencesStatus: 'ready' }) },
+    '@/contexts/RecordingStateContext': { useRecordingState: () => ({ setStatus: status => events.push(status) }),
+      RecordingStatus: { STARTING: 'starting', IDLE: 'idle', ERROR: 'error' } },
+    '@/services/recordingCalendarService': {},
+    '@/services/recordingService': { recordingService: { startRecordingWithDevices: async () => { throw reason; } } },
+    '@/lib/recordingNotification': { showRecordingNotification: () => events.push('notification') },
+    '@/lib/speakerDetectionCancellation': { offerSpeakerDetectionCancellation: async () => events.push('retry') },
+  });
+  const { handleRecordingStart } = hooks.render(() => useRecordingStart(() => events.push('active')));
+  await handleRecordingStart();
+  reason = 'recording_start_stopping';
+  await handleRecordingStart();
+  assert.deepEqual(events, ['starting', 'idle', 'starting']);
+  assert.equal(links.getPendingCalendar().eventId, 'next');
+});
+
 function legacyStore(t, outcomes, onCall = () => {}) {
   const links = withStorage(t);
   const store = globalThis.window.localStorage;

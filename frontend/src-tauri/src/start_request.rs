@@ -61,6 +61,8 @@ pub enum StartOutcome {
     /// The start failed. `retryable` is false when trying again cannot help
     /// until the user acts, for example with a full disk.
     Failed { retryable: bool },
+    /// Explicit Stop superseded this Start. Never retry or announce it.
+    Cancelled,
     /// Nobody answered in time.
     TimedOut,
 }
@@ -89,6 +91,8 @@ pub(crate) struct ClaimedStart {
 }
 
 pub(crate) const EXPIRED: &str = "recording_request_expired";
+pub(crate) const CANCELLED: &str = "recording_start_cancelled";
+pub(crate) const STOPPING: &str = "recording_start_stopping";
 
 impl ClaimedStart {
     pub(crate) fn calendar(&self) -> Option<&crate::library::calendar::CalendarLink> {
@@ -140,6 +144,7 @@ impl ClaimedStart {
             Ok(session) => StartOutcome::Started {
                 session_id: Some(session.clone()),
             },
+            Err(error) if matches!(error.as_str(), CANCELLED | STOPPING) => StartOutcome::Cancelled,
             Err(error) if error == EXPIRED => StartOutcome::TimedOut,
             Err(error) if error == "Recording already in progress" => StartOutcome::Busy,
             Err(error) => StartOutcome::Failed {
@@ -370,6 +375,14 @@ mod tests {
         assert!(is_pending());
         close("request-a");
         assert!(!is_pending());
+
+        // Neither an early cancellation nor a prefix being saved may rearm the microphone.
+        for code in [CANCELLED, STOPPING] {
+            let mut receiver = install(Instant::now());
+            claim("request-a").unwrap().complete(&Err(code.into()));
+            assert_eq!(receiver.try_recv().unwrap(), StartOutcome::Cancelled);
+            close("request-a");
+        }
     }
 
     #[test]

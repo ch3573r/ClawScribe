@@ -26,6 +26,7 @@ export interface RecordingState {
 }
 
 interface RecordingStartedPayload {
+  startup_stopping?: boolean;
   session_id?: string | null;
   recording_generation?: string | null;
   recording_mode?: 'live' | 'audio_only';

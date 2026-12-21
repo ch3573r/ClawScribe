@@ -336,6 +336,14 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     };
     // Register all events before the initial snapshot, including after a WebView reload.
     void Promise.all([
+      subscribe(listen('recording-start-stopping', () => {
+        // No session identity exists yet. Preserve startup admission until the
+        // command settles; normal shutdown progress owns any captured prefix.
+        if (active && lifecycleStatus.current === RecordingStatus.STARTING) {
+          setState(prev => prev.status === RecordingStatus.STARTING
+            ? { ...prev, statusMessage: 'Stopping recording…' } : prev);
+        }
+      })),
       subscribe(listen<{ identity?: { session_id: string; recording_generation: string }; stage: keyof typeof shutdownStages; chunks_remaining?: number; estimated_seconds_remaining?: number | null }>(
         'recording-shutdown-progress', ({ payload }) => {
           const identity = recordingIdentity(payload.identity?.session_id, payload.identity?.recording_generation);
@@ -353,7 +361,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           });
         }
       )),
-      subscribe(recordingService.onRecordingStarted((mode, sessionId, generation) => {
+      subscribe(recordingService.onRecordingStarted((mode, sessionId, generation, metadata) => {
         if (!active) return;
         const identity = recordingIdentity(sessionId, generation);
         if (!identity || (stoppedGeneration && compareGeneration(identity.generation, stoppedGeneration) <= 0)) return;
@@ -372,6 +380,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         setState(prev => prev.verificationError === null && !newProducer ? prev : {
           ...prev, verificationError: null, isPaused: newProducer ? false : prev.isPaused,
         });
+        // The recovery cache needs this producer's identity, but a stopped
+        // prefix must never be verified or displayed as a live recording.
+        if (metadata?.startup_stopping) {
+          queuedStart = null;
+          if (lifecycleStatus.current !== RecordingStatus.STOPPING) {
+            setStatus(RecordingStatus.STOPPING, 'Stopping recording…');
+          }
+          return;
+        }
         queuedStart = { identity, mode, phase: lifecycleRevision.current };
         verifyStart();
       })),

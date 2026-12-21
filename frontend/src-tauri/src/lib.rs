@@ -510,6 +510,7 @@ async fn start_named_session<R: Runtime>(
 
             Ok(session_id)
         }
+        Err(e) if matches!(e.as_str(), start_request::CANCELLED | start_request::STOPPING) => Err(e),
         Err(e) => {
             log_error!("Failed to start recording via tauri command: {}", e);
             Err(e)

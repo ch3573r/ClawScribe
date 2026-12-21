@@ -9,7 +9,7 @@ interface RecordingStatusBarProps {
 
 export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused = false }) => {
   // State only. The elapsed time is shown once, next to the recording controls.
-  const { status, floatingControlsVisible } = useRecordingState();
+  const { status, statusMessage, floatingControlsVisible } = useRecordingState();
   const isStarting = status === RecordingStatus.STARTING;
   if (floatingControlsVisible) return null;
 
@@ -23,7 +23,7 @@ export const RecordingStatusBar: React.FC<RecordingStatusBarProps> = ({ isPaused
     >
       <div className={`w-2 h-2 rounded-full ${isPaused ? 'bg-warning-foreground' : isStarting ? 'bg-primary animate-pulse' : 'bg-error-foreground animate-pulse'}`} />
       <span className={`text-sm ${isPaused ? 'text-warning-foreground' : 'text-foreground'}`}>
-        {isPaused ? 'Paused' : isStarting ? 'Starting recording...' : 'Recording'}
+        {isPaused ? 'Paused' : isStarting ? statusMessage ?? 'Starting recording…' : 'Recording'}
       </span>
     </motion.div>
   );

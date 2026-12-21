@@ -77,7 +77,10 @@ unsafe impl Send for RecordingManager {}
 impl RecordingManager {
     /// Create a new recording manager
     pub fn new() -> Self {
-        let state = RecordingState::new();
+        Self::with_state(RecordingState::new())
+    }
+
+    pub(super) fn with_state(state: Arc<RecordingState>) -> Self {
         let stream_manager = AudioStreamManager::new(state.clone());
         let pipeline_manager = AudioPipelineManager::new();
         let (device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
@@ -201,6 +204,7 @@ impl RecordingManager {
         F: FnOnce(Option<String>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.state.check_startup()?;
         info!("Starting recording manager (auto_save: {})", auto_save);
 
         // Stage VAD segments on disk. Slow inference must not retain an

@@ -81,6 +81,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     isStarting ||
     recordingState.status === RecordingStatus.STARTING;
 
+  const pendingLabel = recordingState.status === RecordingStatus.STARTING
+    ? recordingState.statusMessage ?? 'Starting recording…' : 'Starting recording…';
+
   useEffect(() => {
     const checkTauri = async () => {
       try {
@@ -295,9 +298,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span className="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      tabIndex={isRecordingDisabled || isStartPending ? 0 : undefined} aria-label={startDisabledReason ?? undefined}>
+                      tabIndex={isRecordingDisabled || isStartPending ? 0 : undefined} aria-label={isStartPending ? pendingLabel : startDisabledReason ?? undefined}>
                       <Button variant="ghost" size="icon"
-                        aria-label={isStartPending ? 'Starting recording' : 'Start recording'}
+                        aria-label={isStartPending ? pendingLabel : 'Start recording'}
                         onClick={() => {
                           void handleStartRecording();
                         }}
@@ -313,7 +316,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                     </span>
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>{startDisabledReason ?? (isStartPending ? 'Starting recording…' : shortcutHint('Start recording', shortcuts.startStop))}</p>
+                    <p>{isStartPending ? pendingLabel : startDisabledReason ?? shortcutHint('Start recording', shortcuts.startStop)}</p>
                   </TooltipContent>
                 </Tooltip>
               ) : (
@@ -446,7 +449,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                 : 'text-xs text-muted-foreground text-center mt-2'
             }
           >
-            Starting recording...
+            {pendingLabel}
           </div>
         )}
 
