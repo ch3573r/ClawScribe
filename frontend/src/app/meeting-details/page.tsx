@@ -64,6 +64,7 @@ function MeetingDetailsContent() {
     };
     const subscriptions = [
       listen('retranscription-complete', refreshMeeting),
+      listen('transcript-text-edited', refreshMeeting),
       listen('transcript-files-synchronized', refreshMeeting),
       listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, event => {
         if (!meetingId || event.payload?.meeting_id !== meetingId) return;
