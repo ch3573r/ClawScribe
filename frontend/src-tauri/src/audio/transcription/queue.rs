@@ -504,12 +504,10 @@ impl TranscriptionQueueSender {
                 .saturating_mul(std::mem::size_of::<f32>() as u64),
         );
 
-        let incomplete = self
-            .shared
-            .retain_files
-            .then(|| self.shared.spool_dir.join(".incomplete"));
+        let retain_files = self.shared.retain_files;
+        let incomplete = retain_files.then(|| self.shared.spool_dir.join(".incomplete"));
         let written = tokio::task::spawn_blocking(move || {
-            let result = write_chunk(&temp_path, &final_path, &chunk, kind);
+            let result = write_chunk(&temp_path, &final_path, &chunk, kind, retain_files);
             if let (Err(_), Some(path)) = (&result, incomplete) {
                 let _ = fs::write(path, b"capture incomplete");
             }
@@ -620,6 +618,7 @@ fn write_chunk(
     final_path: &Path,
     chunk: &AudioChunk,
     kind: ChunkKind,
+    durable: bool,
 ) -> io::Result<()> {
     let file = File::create(temp_path)?;
     let mut writer = BufWriter::new(file);
@@ -640,7 +639,11 @@ fn write_chunk(
     )?;
     writer.write_all(bytemuck::cast_slice(&chunk.data))?;
     writer.flush()?;
-    writer.get_ref().sync_data()?;
+    // Live transcription chunks are deleted at the next start, so only a kept
+    // recording has to survive a power loss.
+    if durable {
+        writer.get_ref().sync_data()?;
+    }
     drop(writer);
     retry_publish(|| fs::rename(temp_path, final_path))?;
     Ok(())

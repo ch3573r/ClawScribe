@@ -621,7 +621,8 @@ impl ParakeetModel {
     fn decode_step(
         &mut self,
         target_token: i32, // the previous token, or blank at the start
-        state: &mut DecoderState,
+        state: &DecoderState,
+        next_state: &mut DecoderState, // written when a real token is chosen
         encoder_step: ArrayView3<'_, f32>, // [1, hidden, 1]
         choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<DecodedLogits, ParakeetError> {
@@ -660,7 +661,7 @@ impl ParakeetModel {
         })?;
         let decoded = decode_step_logits(logits_slice, self.vocab_size, choose);
 
-        // Only update LSTM state when a non-blank token is emitted.
+        // Only provide a new LSTM state when a non-blank token is emitted.
         if decoded.token != self.blank_idx {
             let state1 = outputs
                 .get("output_states_1")
@@ -672,15 +673,15 @@ impl ParakeetModel {
                 .ok_or_else(|| ParakeetError::OutputNotFound("output_states_2".to_string()))?
                 .try_extract_array::<f32>()?
                 .into_dimensionality::<ndarray::Ix3>()?;
-            if state.0.shape() == state1.shape() {
-                state.0.assign(&state1);
+            if next_state.0.shape() == state1.shape() {
+                next_state.0.assign(&state1);
             } else {
-                state.0 = state1.to_owned();
+                next_state.0 = state1.to_owned();
             }
-            if state.1.shape() == state2.shape() {
-                state.1.assign(&state2);
+            if next_state.1.shape() == state2.shape() {
+                next_state.1.assign(&state2);
             } else {
-                state.1 = state2.to_owned();
+                next_state.1 = state2.to_owned();
             }
         }
 
@@ -691,6 +692,7 @@ impl ParakeetModel {
         &mut self,
         waveforms: &ArrayViewD<f32>,
         waveforms_len: &ArrayViewD<i64>,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<TimestampedResult>, ParakeetError> {
         // Preprocess and encode
         let (features, features_lens) = self.preprocess(waveforms, waveforms_len)?;
@@ -700,7 +702,8 @@ impl ParakeetModel {
         // Decode for each batch item
         let mut results = Vec::new();
         for (encodings, &encodings_len) in encoder_out.outer_iter().zip(encoder_out_lens.iter()) {
-            let (tokens, timestamps) = self.decode_sequence(encodings, encodings_len)?;
+            let (tokens, timestamps) =
+                self.decode_sequence(encodings, encodings_len, is_cancelled)?;
             let result = self.decode_tokens(tokens, timestamps);
             results.push(result);
         }
@@ -712,6 +715,7 @@ impl ParakeetModel {
         &mut self,
         encodings: ArrayViewD<'_, f32>, // [time_steps, 1024]
         reported_len: i64,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<i32>, Vec<usize>), ParakeetError> {
         let (encodings, clamped) = bounded_encoder_frames(encodings, reported_len)?;
         if clamped {
@@ -735,6 +739,9 @@ impl ParakeetModel {
         let mut decoder = FrameDecoder {
             model: self,
             encodings: encodings.view(),
+            next_state: start.state.clone(),
+            duration_skip: None,
+            is_cancelled,
         };
         let (tokens, timestamps): (Vec<_>, Vec<_>) =
             phrase_bias::decode(&mut decoder, start, blank, bias.as_deref())?
@@ -796,12 +803,22 @@ impl ParakeetModel {
         samples: Vec<f32>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TimestampedResult, ParakeetError> {
-        transcribe_with_empty_retry(samples, is_cancelled, |s| self.transcribe_samples(s))
+        transcribe_with_empty_retry(samples, is_cancelled, |s| {
+            self.transcribe_samples_cancellable(s, is_cancelled)
+        })
     }
 
     pub fn transcribe_samples(
         &mut self,
+        samples: Vec<f32>,
+    ) -> Result<TimestampedResult, ParakeetError> {
+        self.transcribe_samples_cancellable(samples, &|| false)
+    }
+
+    fn transcribe_samples_cancellable(
+        &mut self,
         mut samples: Vec<f32>,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TimestampedResult, ParakeetError> {
         raise_quiet_segment(&mut samples);
         let batch_size = 1;
@@ -814,7 +831,8 @@ impl ParakeetModel {
         let waveforms_lens = Array1::from_vec(vec![samples_len as i64]).into_dyn();
 
         // Run recognition to get detailed results
-        let results = self.recognize_batch(&waveforms.view(), &waveforms_lens.view())?;
+        let results =
+            self.recognize_batch(&waveforms.view(), &waveforms_lens.view(), is_cancelled)?;
 
         // Extract the first (and only) result
         let timestamped_result = results.into_iter().next().ok_or_else(|| {
@@ -840,6 +858,11 @@ struct DecodePosition {
 struct FrameDecoder<'a> {
     model: &'a mut ParakeetModel,
     encodings: ArrayView2<'a, f32>,
+    /// What the last score predicts after a real token. The network sees only
+    /// the previous token, so this holds for whichever token is taken.
+    next_state: DecoderState,
+    duration_skip: Option<usize>,
+    is_cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Transducer for FrameDecoder<'_> {
@@ -850,11 +873,17 @@ impl Transducer for FrameDecoder<'_> {
         (position.frame < self.encodings.nrows()).then_some(position.frame)
     }
 
-    fn step(
+    fn score(
         &mut self,
-        position: &mut DecodePosition,
+        position: &DecodePosition,
         choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<i32, ParakeetError> {
+        if (self.is_cancelled)() {
+            return Err(ParakeetError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Transcription cancelled",
+            )));
+        }
         let encoder_step = self
             .encodings
             .slice(ndarray::s![position.frame, ..])
@@ -862,19 +891,27 @@ impl Transducer for FrameDecoder<'_> {
             .insert_axis(ndarray::Axis(2));
         let decoded = self.model.decode_step(
             position.last_token,
-            &mut position.state,
+            &position.state,
+            &mut self.next_state,
             encoder_step,
             choose,
         )?;
-        let blank = decoded.token == self.model.blank_idx;
+        self.duration_skip = decoded.duration_skip;
+        Ok(decoded.token)
+    }
+
+    fn advance(&mut self, position: &mut DecodePosition, token: i32) -> Result<(), ParakeetError> {
+        let blank = token == self.model.blank_idx;
         if !blank {
-            position.last_token = decoded.token;
+            position.state.0.assign(&self.next_state.0);
+            position.state.1.assign(&self.next_state.1);
+            position.last_token = token;
             position.emitted += 1;
         }
         // Blank with no duration must still advance, and repeated emissions on
         // one frame are capped to avoid runaway repetition.
         let must_advance = blank || position.emitted >= MAX_TOKENS_PER_STEP;
-        let skip = match decoded.duration_skip {
+        let skip = match self.duration_skip {
             // TDT: advance by the model's predicted duration.
             Some(skip) if skip > 0 => skip,
             // RNN-T, or a TDT duration of zero.
@@ -884,7 +921,7 @@ impl Transducer for FrameDecoder<'_> {
             position.frame += skip;
             position.emitted = 0;
         }
-        Ok(decoded.token)
+        Ok(())
     }
 }
 

@@ -100,7 +100,11 @@ impl SavedVocabulary {
                 return words.clone();
             }
         }
-        let words: Arc<[String]> = read_saved_words(&self.path).0.into();
+        // A save replaces the file; without the lock a read could catch it missing.
+        let words: Arc<[String]> = {
+            let _guard = preference_guard(&PREFERENCE_LOCK);
+            read_saved_words(&self.path).0.into()
+        };
         *cache = Some((Instant::now(), words.clone()));
         words
     }

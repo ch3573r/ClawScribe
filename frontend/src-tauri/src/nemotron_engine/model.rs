@@ -1131,9 +1131,9 @@ impl Transducer for FrameDecoder<'_> {
         (position.frame < self.frames.len() / ENCODER_HIDDEN).then_some(position.frame)
     }
 
-    fn step(
+    fn score(
         &mut self,
-        position: &mut DecodePosition,
+        position: &DecodePosition,
         choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<i32, NemotronError> {
         if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -1145,7 +1145,10 @@ impl Transducer for FrameDecoder<'_> {
             &self.frames[from..from + ENCODER_HIDDEN],
         )?;
         self.stats.joint_calls += 1;
-        let token = self.model.joint_choose(frame, &position.hidden, choose)?;
+        self.model.joint_choose(frame, &position.hidden, choose)
+    }
+
+    fn advance(&mut self, position: &mut DecodePosition, token: i32) -> Result<(), NemotronError> {
         if token != BLANK_ID {
             self.stats.decoder_calls += 1;
             self.model.decoder_step(
@@ -1160,7 +1163,7 @@ impl Transducer for FrameDecoder<'_> {
             position.frame += 1;
             position.emitted = 0;
         }
-        Ok(token)
+        Ok(())
     }
 }
 

@@ -224,7 +224,10 @@ token scores close to it, each on a copied decoder state. A term is kept only if
 the model carries it to a word boundary and the summed score gap to the model's
 own choices stays within a budget that grows with the term's length. A single
 "s" may follow a term, and the longest finished term wins. Otherwise
-the copy is dropped and the result is the one without a vocabulary. A blank is
+the copy is dropped and the result is the one without a vocabulary. A finished
+term is also dropped when the ordinary decoder has the same letters by then (the
+correction below handles case and spacing), clearly more speech, or a later word
+that fits the term better. A blank is
 never overridden, so silence cannot produce a listed term. Whisper instead takes
 the first 16 terms (at most 192 bytes) as its initial prompt. The engines reread
 the saved list at most every three seconds, so an edit reaches a running

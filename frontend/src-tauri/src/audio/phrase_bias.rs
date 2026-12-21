@@ -15,8 +15,8 @@ const MAX_BRANCHES: usize = 3;
 /// Largest score gap to the model's own choice for one token.
 const MAX_STEP_GAP: f32 = 9.0;
 /// Largest total gap for a term, per letter or digit, and overall.
-const GAP_PER_CHARACTER: f32 = 1.5;
-const MAX_TERM_GAP: f32 = 16.0;
+const GAP_PER_CHARACTER: f32 = 1.2;
+const MAX_TERM_GAP: f32 = 12.0;
 /// Encoder frames (80 ms) without a token that end a completed term, and that
 /// abandon an incomplete one.
 const BOUNDARY_FRAMES: usize = 8;
@@ -37,6 +37,8 @@ struct Node {
     tokens: Vec<(i32, usize)>,
     /// Score budget of the term that ends here.
     budget: Option<f32>,
+    /// Largest budget of any term that can still be completed from here.
+    reach: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,8 @@ enum Piece {
 pub(crate) struct PhraseBias {
     nodes: Vec<Node>,
     pieces: Vec<Piece>,
+    /// Lowercase letters and digits of each token.
+    letters: Vec<String>,
     blank: i32,
 }
 
@@ -119,25 +123,38 @@ impl PhraseBias {
                     .map(|(start, end, tokens)| (node(start), node(end), tokens))
                     .collect();
                 let last = node(term.len());
+                let characters = term.chars().filter(|c| c.is_alphanumeric()).count();
+                let budget = (characters as f32 * GAP_PER_CHARACTER).min(MAX_TERM_GAP);
+                nodes[last].budget = Some(budget);
+                nodes[last].reach = nodes[last].reach.max(budget);
                 for (start, end, tokens) in edges {
+                    nodes[start].reach = nodes[start].reach.max(budget);
                     for token in tokens {
                         if !nodes[start].tokens.contains(&(*token, end)) {
                             nodes[start].tokens.push((*token, end));
                         }
                     }
                 }
-                let characters = term.chars().filter(|c| c.is_alphanumeric()).count();
-                nodes[last].budget =
-                    Some((characters as f32 * GAP_PER_CHARACTER).min(MAX_TERM_GAP));
             }
         }
         if nodes[ROOT].tokens.is_empty() {
             return None;
         }
         let pieces = normalized.iter().map(|piece| classify(piece)).collect();
+        let letters = normalized
+            .iter()
+            .map(|piece| {
+                if is_special(piece) {
+                    return String::new();
+                }
+                let letters = piece.chars().filter(|c| c.is_alphanumeric());
+                letters.flat_map(char::to_lowercase).collect()
+            })
+            .collect();
         Some(Self {
             nodes,
             pieces,
+            letters,
             blank,
         })
     }
@@ -150,10 +167,20 @@ impl PhraseBias {
             .unwrap_or(Piece::Special)
     }
 
-    /// Tokens that continue a listed term, with their gap to the best token.
+    fn letters(&self, tokens: &[(i32, usize)]) -> String {
+        tokens
+            .iter()
+            .filter_map(|(token, _)| self.letters.get(usize::try_from(*token).ok()?))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Tokens that continue a term which can still be completed within its
+    /// budget, with their gap to the best token.
     fn close_tokens<'a>(
         &'a self,
         node: usize,
+        spent: f32,
         logits: &'a [f32],
         best: i32,
     ) -> impl Iterator<Item = (f32, i32, usize)> + 'a {
@@ -163,19 +190,20 @@ impl PhraseBias {
             .iter()
             .filter_map(move |&(token, next)| {
                 let gap = best - logits.get(token as usize)?;
-                (gap <= MAX_STEP_GAP).then_some((gap, token, next))
+                (gap <= MAX_STEP_GAP && spent + gap <= self.nodes[next].reach)
+                    .then_some((gap, token, next))
             })
     }
 
-    fn starts(&self, logits: &[f32], best: i32) -> Vec<i32> {
+    fn starts(&self, logits: &[f32], best: i32) -> Vec<(f32, i32, usize)> {
         // A term never splits a word the model is still spelling.
         if self.piece(best) != Piece::StartsWord {
             return Vec::new();
         }
-        let mut close: Vec<_> = self.close_tokens(ROOT, logits, best).collect();
+        let mut close: Vec<_> = self.close_tokens(ROOT, 0.0, logits, best).collect();
         close.sort_by(|a, b| a.0.total_cmp(&b.0));
         close.truncate(MAX_BRANCHES);
-        close.into_iter().map(|(_, token, _)| token).collect()
+        close
     }
 }
 
@@ -217,12 +245,24 @@ pub(crate) trait Transducer {
     /// The current encoder frame, or `None` after the last one.
     fn frame(&self, position: &Self::Position) -> Option<usize>;
 
-    /// Score the position, let `choose` pick a token and move past it.
-    fn step(
+    /// Score the position and return the token that `choose` picks.
+    fn score(
         &mut self,
-        position: &mut Self::Position,
+        position: &Self::Position,
         choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<i32, Self::Error>;
+
+    /// Move past the position that was scored last. When that score picked a
+    /// real token, copies of the position may advance with other real tokens.
+    fn advance(&mut self, position: &mut Self::Position, token: i32) -> Result<(), Self::Error>;
+}
+
+/// A listed term being followed: its tokens so far and where they lead.
+struct Branch<P> {
+    tokens: Vec<(i32, usize)>,
+    position: P,
+    node: usize,
+    spent: f32,
 }
 
 /// Decode all frames into `(token, frame)` pairs without blanks.
@@ -234,9 +274,8 @@ pub(crate) fn decode<T: Transducer>(
 ) -> Result<Vec<(i32, usize)>, T::Error> {
     let mut output = Vec::new();
     while let Some(frame) = model.frame(&position) {
-        let before = bias.map(|_| position.clone());
         let mut starts = Vec::new();
-        let token = model.step(&mut position, &mut |logits| {
+        let token = model.score(&position, &mut |logits| {
             let best = argmax(logits).unwrap_or(blank);
             if let Some(bias) = bias {
                 if best != blank {
@@ -245,40 +284,64 @@ pub(crate) fn decode<T: Transducer>(
             }
             best
         })?;
-        if let (Some(bias), Some(before)) = (bias, before) {
-            let mut accepted = false;
-            for start in starts {
-                if let Some((tokens, end)) = follow(model, before.clone(), bias, start)? {
+        // One score serves every branch and the ordinary path.
+        let mut branches = Vec::with_capacity(starts.len());
+        let before = (!starts.is_empty()).then(|| position.clone());
+        model.advance(&mut position, token)?;
+        for (spent, start, node) in starts {
+            let position = match &before {
+                Some(before) if start != token => {
+                    let mut other = before.clone();
+                    model.advance(&mut other, start)?;
+                    other
+                }
+                _ => position.clone(),
+            };
+            branches.push(Branch {
+                tokens: vec![(start, frame)],
+                position,
+                node,
+                spent,
+            });
+        }
+        let mut accepted = false;
+        if let Some(bias) = bias {
+            for branch in branches {
+                let start_gap = branch.spent;
+                if let Some((tokens, end)) = follow(model, bias, branch)? {
+                    let ordinary = (token, frame);
+                    if !improves(model, bias, &tokens, start_gap, &end, ordinary, &position)? {
+                        break;
+                    }
                     output.extend(tokens);
                     position = end;
                     accepted = true;
                     break;
                 }
             }
-            if accepted {
-                continue;
-            }
         }
-        if token != blank {
+        if !accepted && token != blank {
             output.push((token, frame));
         }
     }
     Ok(output)
 }
 
-type Branch<P> = (Vec<(i32, usize)>, P);
+type Term<P> = (Vec<(i32, usize)>, P);
 
-/// Decode the longest listed term beginning with `start`. `None` when the
+/// Decode the longest listed term that continues `branch`. `None` when the
 /// model does not support one to a word boundary.
 fn follow<T: Transducer>(
     model: &mut T,
-    mut position: T::Position,
     bias: &PhraseBias,
-    start: i32,
-) -> Result<Option<Branch<T::Position>>, T::Error> {
-    let mut node = ROOT;
-    let mut spent = 0.0;
-    let mut tokens: Vec<(i32, usize)> = Vec::new();
+    branch: Branch<T::Position>,
+) -> Result<Option<Term<T::Position>>, T::Error> {
+    let Branch {
+        mut tokens,
+        mut position,
+        mut node,
+        mut spent,
+    } = branch;
     // The longest term so far that reached a word boundary. It stands when a
     // longer listed phrase starting with it does not work out.
     let mut finished = None;
@@ -302,43 +365,89 @@ fn follow<T: Transducer>(
                 return Ok(finished);
             }
         }
-        // The token after a complete term belongs to the ordinary decoder.
-        let before = complete.then(|| position.clone());
         let mut best = bias.blank;
         let mut next = None;
-        let token = model.step(&mut position, &mut |logits| {
+        let token = model.score(&position, &mut |logits| {
             best = argmax(logits).unwrap_or(bias.blank);
             if best == bias.blank {
                 return best;
             }
-            let ends = complete && bias.piece(best) != Piece::ContinuesWord;
             next = bias
-                .close_tokens(node, logits, best)
-                .filter(|(_, token, _)| !tokens.is_empty() || *token == start)
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .filter(|(gap, ..)| (*gap <= 0.0 || !ends) && spent + gap <= MAX_TERM_GAP);
+                .close_tokens(node, spent, logits, best)
+                .min_by(|a, b| a.0.total_cmp(&b.0));
             next.map_or(best, |(_, token, _)| token)
         })?;
-        if best == bias.blank {
-            continue;
-        }
-        if let Some(before) = before {
-            let ends = match bias.piece(best) {
-                Piece::ContinuesWord => false,
-                Piece::Suffix => word_ends(model, position.clone(), bias)?,
-                _ => true,
-            };
-            if ends {
-                finished = Some((tokens.clone(), before));
+        let mut before = None;
+        let mut suffixed = None;
+        if complete && best != bias.blank && bias.piece(best) != Piece::ContinuesWord {
+            // The token after the term belongs to the ordinary decoder.
+            before = Some((tokens.clone(), position.clone()));
+            if bias.piece(best) == Piece::Suffix {
+                let mut after = position.clone();
+                model.advance(&mut after, best)?;
+                suffixed = Some(after);
             }
         }
-        let Some((gap, _, target)) = next else {
+        if best == bias.blank {
+            model.advance(&mut position, token)?;
+        } else if let Some((gap, _, target)) = next {
+            spent += gap;
+            node = target;
+            tokens.push((token, frame));
+            model.advance(&mut position, token)?;
+        }
+        if before.is_some()
+            && match suffixed {
+                Some(after) => word_ends(model, after, bias)?,
+                None => true,
+            }
+        {
+            finished = before;
+        }
+        if best != bias.blank && next.is_none() {
             return Ok(finished);
-        };
-        spent += gap;
-        node = target;
-        tokens.push((token, frame));
+        }
     }
+}
+
+/// Whether a finished term says something else than the ordinary decoder does
+/// up to the same frame, without leaving out speech. The decoder keeps its own
+/// spelling when only case or spacing differ: the text correction fixes those,
+/// and steering would disturb the words that follow. A term that fits better at
+/// a later word is left for that word, so it cannot swallow the one before it.
+fn improves<T: Transducer>(
+    model: &mut T,
+    bias: &PhraseBias,
+    term: &[(i32, usize)],
+    start_gap: f32,
+    end: &T::Position,
+    first: (i32, usize),
+    after_first: &T::Position,
+) -> Result<bool, T::Error> {
+    let end = model.frame(end).unwrap_or(usize::MAX);
+    let mut position = after_first.clone();
+    let mut ordinary = vec![first];
+    let start = term.first().map_or(bias.blank, |(token, _)| *token);
+    let mut fits_later = false;
+    while let Some(frame) = model.frame(&position).filter(|frame| *frame < end) {
+        let token = model.score(&position, &mut |logits| {
+            let best = argmax(logits).unwrap_or(bias.blank);
+            if bias.piece(best) == Piece::StartsWord {
+                let gap = logits[best as usize] - logits[start as usize];
+                fits_later |= gap < start_gap;
+            }
+            best
+        })?;
+        if token != bias.blank {
+            ordinary.push((token, frame));
+        }
+        model.advance(&mut position, token)?;
+    }
+    let term = bias.letters(term);
+    let ordinary = bias.letters(&ordinary);
+    let heard = ordinary.chars().count();
+    let said = term.chars().count();
+    Ok(!fits_later && !ordinary.starts_with(&term) && heard <= said + (said / 4).max(3))
 }
 
 /// Whether the model's own next token leaves the current word.
@@ -352,7 +461,7 @@ fn word_ends<T: Transducer>(
         if frame - start >= BOUNDARY_FRAMES {
             break;
         }
-        let token = model.step(&mut position, &mut |logits| {
+        let token = model.score(&position, &mut |logits| {
             argmax(logits).unwrap_or(bias.blank)
         })?;
         if token != bias.blank {
@@ -361,6 +470,7 @@ fn word_ends<T: Transducer>(
                 Piece::ContinuesWord | Piece::Suffix
             ));
         }
+        model.advance(&mut position, token)?;
     }
     Ok(true)
 }
@@ -369,11 +479,11 @@ fn word_ends<T: Transducer>(
 mod tests {
     use super::*;
 
-    const VOCAB: [&str; 14] = [
+    const VOCAB: [&str; 15] = [
         "<unk>", " the", " C", " K", "ub", "er", "netes", " net", "s", ".", "n", " Az", "ure",
-        "<blk>",
+        " azure", "<blk>",
     ];
-    const BLANK: i32 = 13;
+    const BLANK: i32 = 14;
 
     fn vocab() -> Vec<String> {
         VOCAB.map(str::to_owned).to_vec()
@@ -384,31 +494,48 @@ mod tests {
         PhraseBias::new(&words, &vocab(), BLANK)
     }
 
-    /// One token per frame, from fixed scores.
-    struct Script(Vec<Vec<f32>>);
+    /// One token per frame, from fixed scores. Counts the scored positions.
+    struct Script {
+        frames: Vec<Vec<f32>>,
+        /// Scores after another token than the model's own was taken.
+        steered: Vec<Vec<f32>>,
+        scored: usize,
+    }
 
     impl Transducer for Script {
-        type Position = usize;
+        type Position = (usize, bool);
         type Error = ();
 
-        fn frame(&self, position: &usize) -> Option<usize> {
-            (*position < self.0.len()).then_some(*position)
+        fn frame(&self, position: &Self::Position) -> Option<usize> {
+            (position.0 < self.frames.len()).then_some(position.0)
         }
 
-        fn step(
+        fn score(
             &mut self,
-            position: &mut usize,
+            position: &Self::Position,
             choose: &mut dyn FnMut(&[f32]) -> i32,
         ) -> Result<i32, ()> {
-            let token = choose(&self.0[*position]);
-            *position += 1;
-            Ok(token)
+            self.scored += 1;
+            let frames = if position.1 {
+                &self.steered
+            } else {
+                &self.frames
+            };
+            Ok(choose(&frames[position.0]))
+        }
+
+        fn advance(&mut self, position: &mut Self::Position, token: i32) -> Result<(), ()> {
+            position.1 |= argmax(&self.frames[position.0]) != Some(token);
+            position.0 += 1;
+            Ok(())
         }
     }
 
+    type Frame<'a> = &'a [(&'a str, f32)];
+
     /// Each frame names its pieces with their gap to the best score.
-    fn run(frames: &[&[(&str, f32)]], bias: Option<&PhraseBias>) -> String {
-        let script = frames
+    fn scores(frames: &[Frame]) -> Vec<Vec<f32>> {
+        frames
             .iter()
             .map(|frame| {
                 let mut logits = vec![-50.0; VOCAB.len()];
@@ -417,12 +544,37 @@ mod tests {
                 }
                 logits
             })
-            .collect();
-        decode(&mut Script(script), 0, BLANK, bias)
+            .collect()
+    }
+
+    fn run(frames: &[Frame], bias: Option<&PhraseBias>) -> String {
+        run_counted(frames, bias).0
+    }
+
+    fn run_steered(frames: &[Frame], steered: &[Frame], bias: &PhraseBias) -> String {
+        run_script(frames, steered, Some(bias)).0
+    }
+
+    fn run_counted(frames: &[Frame], bias: Option<&PhraseBias>) -> (String, usize) {
+        run_script(frames, frames, bias)
+    }
+
+    fn run_script(
+        frames: &[Frame],
+        steered: &[Frame],
+        bias: Option<&PhraseBias>,
+    ) -> (String, usize) {
+        let mut script = Script {
+            frames: scores(frames),
+            steered: scores(steered),
+            scored: 0,
+        };
+        let text = decode(&mut script, (0, false), BLANK, bias)
             .unwrap()
             .into_iter()
             .map(|(token, _)| VOCAB[token as usize])
-            .collect()
+            .collect();
+        (text, script.scored)
     }
 
     const HEARD_C: &[(&str, f32)] = &[(" C", 0.0), (" K", 2.0)];
@@ -451,11 +603,57 @@ mod tests {
     }
 
     #[test]
+    fn hopeless_terms_cost_no_extra_scores() {
+        // Two letters allow a gap of 3, which the first token already exceeds.
+        let short = bias(&["Ku", "K."]).unwrap();
+        let frames: [Frame; 3] = [&[(" C", 0.0), (" K", 4.0)], QUIET, THE];
+        assert_eq!(run_counted(&frames, Some(&short)).1, frames.len());
+        // An accepted term reuses the score of its first token.
+        let long = bias(&["Kubernetes"]).unwrap();
+        // Only the check against the ordinary decoder follows it.
+        let frames = [HEARD_C, UB, ER, NETES];
+        assert_eq!(run_counted(&frames, Some(&long)).1, 2 * frames.len() - 1);
+    }
+
+    #[test]
+    fn a_term_never_replaces_the_same_letters_or_more_speech() {
+        // Same letters, other case and spacing: left to the text correction.
+        let split = bias(&["Azure"]).unwrap();
+        let whole: &[(&str, f32)] = &[(" azure", 0.0), (" Az", 1.0)];
+        let ure: &[(&str, f32)] = &[("ure", 0.0)];
+        let blank: &[(&str, f32)] = &[("<blk>", 0.0)];
+        let text = run_steered(&[whole, blank], &[whole, ure], &split);
+        assert_eq!(text, " azure");
+
+        // Steering made the model skip words that it otherwise hears.
+        let short = bias(&["Kub"]).unwrap();
+        let heard = [HEARD_C, UB, THE, UB, NETES, THE, QUIET, QUIET, QUIET, QUIET];
+        let mut skipped = heard;
+        skipped[2..].fill(QUIET);
+        assert_eq!(run_steered(&heard, &skipped, &short), run(&heard, None),);
+        assert_eq!(run_steered(&heard, &heard, &short), " Kub theub net the");
+    }
+
+    #[test]
     fn a_term_may_use_its_whole_budget() {
+        // Three letters allow a gap of 3.6.
+        let bias = bias(&["Kub"]).unwrap();
+        let k: Frame = &[(" C", 0.0), (" K", 2.0)];
+        for (gap, expected) in [(1.5, " Kub"), (1.7, " C the")] {
+            let ub: Frame = &[(" the", 0.0), ("ub", gap)];
+            assert_eq!(run(&[k, ub], Some(&bias)), expected);
+        }
+    }
+
+    #[test]
+    fn a_term_starts_at_the_word_that_fits_it_best() {
         let bias = bias(&["Kubernetes"]).unwrap();
-        let k: &[(&str, f32)] = &[(" C", 0.0), (" K", 8.0)];
-        let ub: &[(&str, f32)] = &[(" the", 0.0), ("ub", 6.0)];
-        assert_eq!(run(&[k, ub, ER, NETES], Some(&bias)), " Kubernetes");
+        // " K" is possible for " the" but closer for " C", which follows it.
+        let early: Frame = &[(" the", 0.0), (" K", 4.0)];
+        let steered = [early, &[("<blk>", 0.0)], UB, ER, NETES, THE];
+        let frames = [early, HEARD_C, UB, ER, NETES, THE];
+        assert_eq!(run_steered(&frames, &steered, &bias), " the Kubernetes the");
+        assert_eq!(run(&frames, Some(&bias)), " the Kubernetes the");
     }
 
     #[test]
@@ -473,13 +671,6 @@ mod tests {
             vec![
                 &[(" C", 0.0), (" K", 8.5)],
                 &[(" the", 0.0), ("ub", 8.0)],
-                ER,
-                NETES,
-            ],
-            // Just over the budget for ten letters, but under the overall cap.
-            vec![
-                &[(" C", 0.0), (" K", 8.0)],
-                &[(" the", 0.0), ("ub", 6.5)],
                 ER,
                 NETES,
             ],
@@ -525,6 +716,9 @@ mod tests {
         let text = run(&[azure, ure, k, UB, ER, NETES], Some(&bias));
         assert_eq!(text, " Azure Kubernetes");
         assert_eq!(run(&[azure, ure, THE], Some(&bias)), " Azure the");
+        // The second word is recognized as well, not only taken when certain.
+        let text = run(&[azure, ure, HEARD_C, UB, ER, NETES], Some(&bias));
+        assert_eq!(text, " Azure Kubernetes");
         // The first word stands when the longer phrase does not work out.
         let n: &[(&str, f32)] = &[("n", 0.0)];
         assert_eq!(run(&[azure, ure, k, UB, n], Some(&bias)), " Azure Kubn");
@@ -538,6 +732,7 @@ mod tests {
     #[test]
     #[ignore = "needs installed models and local speech files"]
     fn compare_recognition_with_and_without_vocabulary() {
+        use crate::audio::vocabulary::{Vocabulary, DEFAULT_THRESHOLD};
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
         let speech = PathBuf::from(std::env::var("CLAWSCRIBE_BIAS_SPEECH").unwrap());
@@ -547,6 +742,8 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
+        // Both sides get the text correction, as in the app.
+        let correction = Vocabulary::new(words.clone());
         let name = model.file_name().unwrap().to_string_lossy().into_owned();
         let mut transcribe: Box<dyn FnMut(Vec<f32>, &str, &[String]) -> String> = if name
             .starts_with("nemotron")
@@ -585,8 +782,9 @@ mod tests {
             let mut texts = Vec::new();
             for (index, words) in [&[][..], &words[..]].into_iter().enumerate() {
                 let started = Instant::now();
-                texts.push(transcribe(samples.clone(), &name[..2], words));
+                let text = transcribe(samples.clone(), &name[..2], words);
                 elapsed[index] += started.elapsed();
+                texts.push(correction.correct(&text, DEFAULT_THRESHOLD).0);
             }
             if texts[0] == texts[1] {
                 println!("= {name}: {}", texts[0].trim());
