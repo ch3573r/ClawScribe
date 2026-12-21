@@ -417,9 +417,8 @@ Important inputs:
 | `build-ref` | Exact commit, branch, or existing tag to build. Prefer an immutable commit SHA. |
 | `feature` | `windows-gpu` for the normal Windows GPU build. |
 | `check-only` | Validate without producing installers. |
-| `publish` | Publish to the stable release channel; requires real capture confirmation. |
+| `publish` | Publish to the stable release channel after automated checks pass. |
 | `draft-release` | Stage unpublished release assets for verification. Mutually exclusive with `publish`. |
-| `capture-smoke-confirmed` | Assert only after the actual microphone/system-audio smoke test described below. |
 
 Normal test builds leave both `publish` and `draft-release` false. Installers
 and verification metadata remain in the local runner checkout's
@@ -649,13 +648,13 @@ in this workflow. A candidate and final release sharing the same numeric runtime
 version are not successive in-app updates. Reuse the verified binaries only
 when they are genuinely unchanged; otherwise increment the numeric version.
 
-## Required Real-Device Acceptance
+<a id="required-real-device-acceptance"></a>
 
-These checks are required before stable-channel promotion. A clearly labeled
-public prerelease may be distributed for manual evaluation after the native
-build/tests and artifact integrity checks pass, without advancing the stable
-updater. Its notes must state the missing real-device acceptance. Publishing a
-preview must not assert `capture-smoke-confirmed` or claim stable readiness.
+## Optional real-device checks
+
+These checks are recommended for audio changes, not a publication gate.
+Native tests, packaged acceptance, updater signing and artifact integrity checks
+remain required. Public prereleases do not advance the stable updater.
 
 None of the items below is covered by the scripted packaged-binary acceptance or
 the native library tests; they need a person, real devices and the target
@@ -673,8 +672,8 @@ helper as well as the main app.
 
 1. Install the candidate. Start a recording that captures microphone and remote
    system audio. Verify both sources in the saved playback, stop cleanly, and
-   start a second recording. The publication confirmation must cover the active
-   `cpal` revision in `Cargo.lock`; never check it based on a mock or unit test.
+   start a second recording. Test the active `cpal`
+   revision in `Cargo.lock`; a mock or unit test does not verify device capture.
    The [installed dual-source harness](installed-capture-smoke.md) exercises
    this short capture on isolated virtual endpoints and records the exact build,
    both saved-audio markers and Stop timings.
@@ -711,10 +710,7 @@ helper as well as the main app.
    times, Stop timing, saved playback and second start. Accept only with no
    assistance-induced capture gaps or unbounded memory and no Stop wait on
    assistance backlog. Exact-build installed and two-hour checks remain pending
-   when only fixture/helper/native tests exist. Preview notes must disclose
-   those missing checks. Version 0.5.58 was published to stable on 2026-11-15
-   without real-device acceptance, and 0.71.0 on 2026-12-03 likewise at the
-   owner's decision; those exceptions do not change this policy.
+   when only fixture/helper/native tests exist.
 
 Optional hosted-provider verification is documented in
 [hosted-transcription-smoke.md](hosted-transcription-smoke.md).

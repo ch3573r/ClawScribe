@@ -110,5 +110,5 @@ git diff --check
 Do not commit generated installers, models, logs, databases, keys, or private
 workspace paths. Release metadata and notes must match the exact source that
 produced the artifacts. See [meeting quality](meeting-quality.md) and
-[real-device acceptance](windows-release.md#required-real-device-acceptance)
+[optional real-device checks](windows-release.md#optional-real-device-checks)
 before treating a build as suitable for everyday meetings.

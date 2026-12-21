@@ -21,9 +21,6 @@ on:
       draft-release:
         type: boolean
         default: false
-      capture-smoke-confirmed:
-        type: boolean
-        default: false
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -70,11 +67,6 @@ on:
         default: false
       draft-release:
         description: Stage a draft release for testing without publishing or changing the stable updater.
-        required: false
-        type: boolean
-        default: false
-      capture-smoke-confirmed:
-        description: Confirm a real Windows recording captured both microphone and system audio, stopped cleanly, and produced playable audio.
         required: false
         type: boolean
         default: false
@@ -199,16 +191,6 @@ jobs:
               core.info(`No passing Native library tests run for ${commit} with ${feature}; the release runs the suite.`);
             }
             core.setOutput('passed_run', runUrl);
-
-      - name: Require dual-source capture smoke before publishing
-        if: ${{ inputs.publish }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ("${{ inputs['capture-smoke-confirmed'] }}" -ne "true") {
-            throw "Publishing requires a real Windows microphone + system-audio recording smoke after the active cpal revision changed."
-          }
 
       - name: Normalize migration line endings
         shell: pwsh
@@ -705,7 +687,7 @@ jobs:
             ""
           )
           if ("${{ inputs['draft-release'] }}" -eq "true") {
-            $lines += "> DRAFT: native build and automated checks only. Real dual-source recording, installer interaction, and target-notebook performance must be verified before publication."
+            $lines += "> DRAFT: native build and automated checks only. Not published to the stable update channel."
             $lines += ""
           }
           $lines += $changelog

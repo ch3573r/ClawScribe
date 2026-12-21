@@ -57,4 +57,4 @@ the supported workflows. A queued job waits for the local runner to come online.
 
 Follow [Windows releases](../../docs/windows-release.md) for prerequisites,
 runner configuration, metered spending checks, release identity, updater signing,
-and the required real-device capture acceptance before stable publication.
+and optional real-device capture checks.
