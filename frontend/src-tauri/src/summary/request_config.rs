@@ -455,17 +455,27 @@ impl AutomaticRequest {
             policy,
             organization,
             project,
-            // Only sign-in routes add an account, so earlier fingerprints stay valid.
         ))
         .expect("serializable request identity");
-        let identity = match account {
-            Some(account) => serde_json::to_vec(&(
+        // A dialog opened before a custom profile/program change cannot approve
+        // the new route even if it reports the same account. Only the digest
+        // leaves this function. Preserve existing default-route approvals.
+        let identity = if let Execution::SignIn { route, account } = &self.execution {
+            let custom = match route {
+                SignInRoute::Codex(provider) => provider.custom_home_key(),
+                SignInRoute::ClaudeCode(provider) => provider.program_key().map(str::to_owned),
+            };
+            let mut parts = vec![
                 serde_json::from_slice::<serde_json::Value>(&identity)
                     .expect("request identity is JSON"),
-                &account.hash,
-            ))
-            .expect("serializable request identity"),
-            None => identity,
+                serde_json::Value::String(account.hash.clone()),
+            ];
+            if let Some(path) = custom {
+                parts.push(serde_json::Value::String(path));
+            }
+            serde_json::to_vec(&parts).expect("serializable request identity")
+        } else {
+            identity
         };
         DestinationReview {
             provider,

@@ -132,6 +132,25 @@ pub(crate) fn invalidate_external_review<R: Runtime>(app: &AppHandle<R>) -> Resu
     Ok(())
 }
 
+/// Provider-specific saves already hold ROUTE_CHANGE_LOCK. Editing an inactive
+/// provider must not interrupt the approved meeting destination.
+pub(super) async fn invalidate_selected_provider<R: Runtime>(
+    app: &AppHandle<R>,
+    provider: super::llm_client::LLMProvider,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let selected = crate::database::repositories::setting::SettingsRepository::get_model_config(
+        state.db_manager.pool(),
+    )
+    .await
+    .map_err(|_| "Could not read the saved summary model settings")?
+    .and_then(|settings| super::llm_client::LLMProvider::from_str(&settings.provider).ok());
+    if selected == Some(provider) {
+        invalidate_external_review(app)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn same_endpoint(old: &str, new: &str) -> bool {
     let normalize = |value: &str| {
         let value = value.trim().trim_end_matches('/');
@@ -1133,6 +1152,101 @@ mod tests {
             .manage(AppState { db_manager })
             .build(context)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn provider_saves_revoke_only_the_selected_route_and_reject_stale_review() {
+        use super::super::claude_code_provider::{
+            claude_code_save_config, tests::Fixture, ClaudeCodeConfig,
+        };
+        use super::super::codex_provider::{codex_save_config, CodexProviderConfig};
+        use crate::database::repositories::setting::SettingsRepository;
+        let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let app = sign_in_app(root.path()).await;
+        let handle = app.handle();
+        let state = handle.state::<AppState>();
+        let pool = state.db_manager.pool();
+        let approved = || {
+            with_preference(handle, |store| {
+                Ok(Preference::read(store).external_fingerprint.is_some())
+            })
+            .unwrap()
+        };
+        SettingsRepository::save_model_config(pool, "claude-code", "sonnet", "large-v3", None)
+            .await
+            .unwrap();
+        let first = Fixture::new("ok");
+        let second = Fixture::new("ok");
+        let program = |fixture: &Fixture| ClaudeCodeConfig {
+            program_path: Some(format!(" {} ", fixture.program.display())),
+        };
+        claude_code_save_config(handle.clone(), program(&first))
+            .await
+            .unwrap();
+        let review = AutomaticRequest::resolve_app(handle, pool)
+            .await
+            .unwrap()
+            .review();
+        set_automatic_summary_preference(
+            handle.clone(),
+            handle.state(),
+            true,
+            Some(review.fingerprint.clone()),
+        )
+        .await
+        .unwrap();
+        claude_code_save_config(handle.clone(), program(&first))
+            .await
+            .unwrap();
+        let mut config = CodexProviderConfig::default();
+        config.model = "synthetic-model".into();
+        codex_save_config(handle.clone(), config.clone())
+            .await
+            .unwrap();
+        assert!(
+            approved(),
+            "no-op and inactive saves must preserve approval"
+        );
+        claude_code_save_config(handle.clone(), program(&second))
+            .await
+            .unwrap();
+        assert!(!approved());
+        let error = set_automatic_summary_preference(
+            handle.clone(),
+            handle.state(),
+            true,
+            Some(review.fingerprint),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, DESTINATION_CHANGED);
+
+        SettingsRepository::save_model_config(pool, "codex", &config.model, "large-v3", None)
+            .await
+            .unwrap();
+        with_preference(handle, |store| {
+            Preference {
+                enabled: true,
+                external_fingerprint: Some("synthetic".into()),
+                approved_account: None,
+            }
+            .persist(store)
+        })
+        .unwrap();
+        config.timeout_seconds += 1;
+        codex_save_config(handle.clone(), config.clone())
+            .await
+            .unwrap();
+        assert!(approved(), "timeout alone is not a destination change");
+        config.model = "other-model".into();
+        codex_save_config(handle.clone(), config).await.unwrap();
+        assert!(!approved());
+        let data = handle.path().app_data_dir().unwrap();
+        let settings = handle.path().app_config_dir().unwrap();
+        drop(app);
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(settings);
     }
 
     #[tokio::test]
