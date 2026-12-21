@@ -57,6 +57,7 @@ export default function PageContent({
   summaryJob,
   subscribeToSummary,
   refreshSummary,
+  onSummaryAdopted,
   onMeetingUpdated,
   onRefetchTranscripts,
   onPatchTranscriptText,
@@ -87,6 +88,7 @@ export default function PageContent({
   summaryJob: SummaryJobSnapshot | null;
   subscribeToSummary: SubscribeToSummary;
   refreshSummary: () => void;
+  onSummaryAdopted: (version: string, markdown: string, hasPrevious: boolean) => void;
   onMeetingUpdated?: () => Promise<void>;
   onRevealTranscript?: (id: string, index: number) => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
@@ -588,6 +590,11 @@ export default function PageContent({
           contextLoading={contextLoading}
           customPrompt={customPrompt}
           onSaveSummary={meetingData.handleSaveSummary}
+          onAdoptRecovery={async (notes, version, markdown) => {
+            const hasPrevious = await meetingData.adoptRecovery(notes, version, markdown);
+            summaryGeneration.clearFailedJob();
+            onSummaryAdopted(version, markdown, hasPrevious);
+          }}
           onSummaryChange={meetingData.handleSummaryChange}
           onSummaryDraft={meetingData.handleSummaryDraft}
           saveState={meetingData.saveState}
@@ -595,8 +602,8 @@ export default function PageContent({
           summaryRevision={meetingData.summaryRevision}
           onRestorePrevious={meetingData.restorePreviousSummary}
           summaryError={summaryGeneration.summaryError}
-           jobSnapshot={summaryJob?.status === 'unavailable' ? summaryJob : summaryGeneration.jobUpdate ?? summaryJob}
-           onRefreshSummary={refreshSummary}
+          jobSnapshot={summaryJob ?? summaryGeneration.jobUpdate}
+          onRefreshSummary={refreshSummary}
           getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
           availableTemplates={templates.availableTemplates}
           selectedTemplate={templates.selectedTemplate}

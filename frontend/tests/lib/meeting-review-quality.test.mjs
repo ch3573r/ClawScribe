@@ -298,7 +298,13 @@ test('recovered notes can be copied and save only after confirmation', async t =
   const notes = 'The first excerpt finished.';
   const saves = [];
   const saving = deferred();
-  const panel = summaryPanel(t, { jobSnapshot: { status: 'failed', partial_notes: notes }, onSaveSummary: summary => { saves.push(summary); return saving.promise; } });
+  const panel = summaryPanel(t, { jobSnapshot: { status: 'failed', partial_notes: notes, recovery_version: 'v1' },
+    onAdoptRecovery: (candidate, version, markdown) => {
+      assert.equal(candidate, notes);
+      assert.equal(version, 'v1');
+      saves.push({ markdown });
+      return saving.promise;
+    } });
   const recovery = () => nodes(panel.render()).find(node => node.type === 'section');
   const dialog = () => nodes(panel.render()).find(node => node.type === 'Dialog');
   button(recovery(), 'Copy').props.onClick(); await flush();

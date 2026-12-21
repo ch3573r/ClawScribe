@@ -1143,6 +1143,7 @@ pub fn run() {
             summary::commands::api_get_summary,
             summary::commands::api_save_meeting_summary,
             summary::commands::api_restore_previous_summary,
+            summary::commands::api_adopt_partial_summary,
             summary::edit_exit::api_set_summary_edits_pending,
             summary::edit_exit::api_finish_summary_edit_exit,
             summary::edit_exit::api_summary_edit_exit_failed,
