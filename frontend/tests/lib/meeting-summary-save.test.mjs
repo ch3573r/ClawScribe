@@ -47,6 +47,7 @@ function createHook(invoke) {
   const render = () => harness.render(() => useMeetingData(props));
   render.unmount = () => harness.unmount();
   render.messages = messages;
+  render.rename = title => { props.meeting = { ...props.meeting, title }; };
   return render;
 }
 
@@ -122,4 +123,34 @@ test('switching meetings flushes the edited snapshot exactly once', async () => 
   assert.equal(writes.length, 1);
   assert.equal(writes[0].args.meetingId, 'synthetic');
   assert.equal(writes[0].args.summary.markdown, 'Edited before switching');
+});
+
+test('a rename from the sidebar reaches the open meeting but not a title being edited', async () => {
+  const render = createHook(async () => {});
+  render();
+  render.rename('Renamed in the sidebar');
+  render();
+  assert.equal(render().meetingTitle, 'Renamed in the sidebar');
+  render().handleTitleChange('Typed here');
+  render.rename('Renamed again');
+  render();
+  assert.equal(render().meetingTitle, 'Typed here');
+  await render().saveAllChanges();
+  render();
+  assert.equal(render().meetingTitle, 'Typed here');
+  render.unmount();
+});
+
+test('an early copy or export waits for the notes editor instead of leaving the notes out', async t => {
+  const { readySummaryEditor } = loadTsModule('src/lib/summary-editor.ts');
+  const editor = { current: null };
+  assert.equal(await readySummaryEditor(editor, false), null, 'a meeting without notes does not wait');
+  const waiting = readySummaryEditor(editor, true);
+  const mounted = { getMarkdown: async () => 'Notes' };
+  setTimeout(() => { editor.current = mounted; }, 20);
+  assert.equal(await waiting, mounted);
+  editor.current = null;
+  let now = 0;
+  t.mock.method(Date, 'now', () => now += 6_000);
+  await assert.rejects(readySummaryEditor(editor, true), /still loading/);
 });

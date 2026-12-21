@@ -1,0 +1,5 @@
+[env]
+# libsqlite3-sys compiles SQLite with one page cache shared by all connections.
+# Once it is full, SQLite drops every page right after use, so each lookup reads
+# the upper index pages again. Without the option each connection has its own.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"

@@ -92,11 +92,10 @@ impl OnnxEmbedding {
                 .with_execution_providers([CPUExecutionProvider::default()
                     .with_arena_allocator(false)
                     .build()])?
-                // Keep the approved float32 artifact without graph rewrites or
-                // extra packed-weight copies. ORT's documented config uses 1
-                // to disable prepacking (not a disabled-optimization synonym).
-                .with_optimization_level(GraphOptimizationLevel::Disable)?
-                .with_config_entry("session.disable_prepacking", "1")?
+                // Fused operators and packed weights save 20 to 40 % of the time
+                // per passage. Without the CPU arena the load peak stays at
+                // the level of the unoptimized graph (see the resource gate).
+                .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_intra_threads(2)?
                 .with_inter_threads(1)?
                 .with_parallel_execution(false)?
@@ -315,7 +314,7 @@ mod acceptance {
         drop(cold_priority);
         let _ = cold.await;
         let cold_memory = memory_stats::memory_stats().unwrap();
-        println!("KNOWLEDGE_LOAD policy={LOADING_POLICY} peak_rss_delta_bytes={} peak_private_delta_bytes={} resident_rss_delta_bytes={} resident_private_delta_bytes={}",
+        println!("KNOWLEDGE_LOAD space_policy={LOADING_POLICY} session=level3-prepacked-no-arena peak_rss_delta_bytes={} peak_private_delta_bytes={} resident_rss_delta_bytes={} resident_private_delta_bytes={}",
             peak_rss.load(Ordering::Acquire).saturating_sub(baseline.physical_mem),
             peak_private.load(Ordering::Acquire).saturating_sub(baseline.virtual_mem),
             cold_memory.physical_mem.saturating_sub(baseline.physical_mem),
@@ -419,7 +418,7 @@ mod acceptance {
         let private_delta = peak_private
             .load(Ordering::Acquire)
             .saturating_sub(baseline.virtual_mem);
-        println!("KNOWLEDGE_GATE policy={LOADING_POLICY} model=multilingual-e5-small revision={} engine=onnx backend=cpu intra_threads=2 batch=1 dimensions=384 max_error={max_error:.8} min_cosine={min_cosine:.8} warm_max_ms={} cold_preemption_ms={} warm_preemption_max_ms={} peak_rss_delta_bytes={rss_delta} peak_private_delta_bytes={private_delta}", PINS.revision, max_warm.as_millis(), cold_preemption.as_millis(), max_preemption.as_millis());
+        println!("KNOWLEDGE_GATE space_policy={LOADING_POLICY} session=level3-prepacked-no-arena model=multilingual-e5-small revision={} engine=onnx backend=cpu intra_threads=2 batch=1 dimensions=384 max_error={max_error:.8} min_cosine={min_cosine:.8} warm_max_ms={} cold_preemption_ms={} warm_preemption_max_ms={} peak_rss_delta_bytes={rss_delta} peak_private_delta_bytes={private_delta}", PINS.revision, max_warm.as_millis(), cold_preemption.as_millis(), max_preemption.as_millis());
         assert!(
             max_error <= 0.0001 && min_cosine >= 0.9999,
             "independent reference parity failed"

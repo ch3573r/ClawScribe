@@ -29,6 +29,8 @@ export function createHookHarness() {
     },
     createContext: () => ({ Provider: 'Provider' }),
     memo: component => component,
+    lazy: () => 'Lazy',
+    Suspense: 'Suspense',
   };
   return {
     react,

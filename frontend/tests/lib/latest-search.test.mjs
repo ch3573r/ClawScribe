@@ -200,3 +200,35 @@ test('clearing the box cancels a pending search at once', async t => {
   assert.deepEqual(app.shown, [[]]);
   assert.equal(app.searching.at(-1), false);
 });
+
+test('a background change keeps the shown results until the repeated search answers', async t => {
+  const time = clock();
+  const hooks = createHookHarness();
+  t.after(time.restore);
+  t.after(hooks.unmount);
+  let answer = async () => ({ titles: [{ id: 'before' }], passages: [], saved: [], limited: false, saved_next: null });
+  const { useLibrarySearch } = loadTsModule('src/hooks/useLibrarySearch.ts', {
+    react: hooks.react, '@tauri-apps/api/core': { invoke: () => answer() },
+  });
+  const render = (text, revision) => {
+    const run = () => hooks.render(() => useLibrarySearch(text, true, undefined, false, revision));
+    run();
+    return run();
+  };
+  render('plan', 1);
+  await time.fire();
+  assert.equal(render('plan', 1).results.titles[0].id, 'before');
+  answer = async () => { throw new Error('busy'); };
+  assert.equal(render('plan', 2).results.titles[0].id, 'before', 'kept while the repeat is pending');
+  await time.fire();
+  const failed = render('plan', 2);
+  assert.equal(failed.results.titles[0].id, 'before', 'kept when the repeat fails');
+  assert.match(failed.error, /Try again/);
+  answer = async () => ({ titles: [{ id: 'after' }], passages: [], saved: [], limited: false, saved_next: null });
+  render('plan', 3);
+  await time.fire();
+  const repeated = render('plan', 3);
+  assert.equal(repeated.results.titles[0].id, 'after');
+  assert.equal(repeated.error, '');
+  assert.equal(render('other', 3).results, null, 'another query never shows these results');
+});

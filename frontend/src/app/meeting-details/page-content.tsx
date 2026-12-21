@@ -17,6 +17,7 @@ import { SpeakerVoiceOptionsProvider } from '@/components/MeetingDetails/Speaker
 import { ModelConfig } from '@/components/ModelSettingsModal';
 
 // Custom hooks
+import { readySummaryEditor } from '@/lib/summary-editor';
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
 import { useSummaryGeneration } from '@/hooks/meeting-details/useSummaryGeneration';
 import { useTemplates } from '@/hooks/meeting-details/useTemplates';
@@ -246,7 +247,8 @@ export default function PageContent({
   // Custom hooks
   const meetingData = useMeetingData({ meeting, summaryData, summaryJob });
   const editorRef = meetingData.blockNoteSummaryRef;
-  const getSummaryMarkdown = useCallback(async () => (await editorRef.current?.getMarkdown()) ?? '', [editorRef]);
+  const hasSummary = meetingData.aiSummary !== null;
+  const getSummaryMarkdown = useCallback(async () => (await (await readySummaryEditor(editorRef, hasSummary))?.getMarkdown()) ?? '', [editorRef, hasSummary]);
   const hasSpeakerAttribution = shouldShowSpeakerAttribution(
     sourceAttributionEnabled, hasRecordingFolder, timelineSegments, segments, meetingData.transcripts,
   );

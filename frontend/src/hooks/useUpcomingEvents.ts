@@ -102,8 +102,8 @@ function refreshMicrosoftCalendar(options: { force?: boolean; ttlMs?: number } =
       publish({ available: true, events: list });
     } catch {
       if (version !== generation) return;
+      // A failed read says nothing about the calendar, so the known events stay.
       lastChecked = 0;
-      publish({ available: currentSnapshot.available, events: [] });
     }
   })().finally(() => {
     if (inflight === pending) {

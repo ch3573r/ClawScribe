@@ -85,7 +85,7 @@ function caller(kind, failOffset = -1) {
     '@/lib/meeting-local-only': loadTsModule(sourcePath('lib/meeting-local-only')),
     '@/lib/transcriptFormatting': loadTsModule(sourcePath('lib/transcriptFormatting')),
     '@/lib/meetingDrafts': loadTsModule(sourcePath('lib/meetingDrafts'), { '@tauri-apps/api/core': { invoke } }),
-    '@/lib/openExternal': {},
+    '@/lib/openExternal': {}, '@/lib/summary-editor': loadTsModule(sourcePath('lib/summary-editor')),
     '@/lib/utils': {},
     '@/lib/meetingContext': { getMeetingContext: async () => '' },
     // The real formatters; only the browser clipboard write is replaced.

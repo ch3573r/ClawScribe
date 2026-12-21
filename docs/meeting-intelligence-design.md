@@ -80,7 +80,9 @@ two-thread limit, and independent reference comparison. The initial optimized
 loading candidate exceeded the worker memory budget despite passing timing and
 numerical parity. Neither a larger memory allowance nor an alternative quantized
 artifact is an automatic fallback; accept the revised policy only after the
-unchanged resource gate passes.
+unchanged resource gate passes. The current session enables both options again
+but leaves out the CPU memory arena, which caused the excess; the same gate
+applies to it.
 
 Retrieval rules:
 

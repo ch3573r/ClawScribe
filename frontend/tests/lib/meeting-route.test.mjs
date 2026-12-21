@@ -8,6 +8,8 @@ function createView({ fromRecording = false, outcome = null } = {}) {
   const harness = createHookHarness();
   let meetingId = 'first';
   let metadata = null;
+  let transcriptError = null;
+  const retries = [];
   const calls = [];
   const summaries = new Map();
   const listeners = new Map();
@@ -24,7 +26,7 @@ function createView({ fromRecording = false, outcome = null } = {}) {
     '@/components/Sidebar/SidebarProvider': { useSidebar: () => sidebar },
     'next/navigation': { useRouter: () => router, useSearchParams: () => ({ get: key => key === 'id' ? meetingId : fromRecording ? 'recording' : null }) },
     '@/contexts/ConfigContext': { useConfig: () => ({ isAutoSummary: true }) },
-    '@/hooks/usePaginatedTranscripts': { usePaginatedTranscripts: () => ({ metadata, transcripts }) },
+    '@/hooks/usePaginatedTranscripts': { usePaginatedTranscripts: () => ({ metadata, transcripts, error: transcriptError, retry: () => retries.push(meetingId) }) },
     '@tauri-apps/api/event': { listen: async (event, callback) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       const callbacks = listeners.get(event);
@@ -52,6 +54,7 @@ function createView({ fromRecording = false, outcome = null } = {}) {
   return {
     ...harness, calls, summaries, render,
     emit(event, payload) { listeners.get(event)?.forEach(callback => callback({ payload })); },
+    retries, failRead(message) { transcriptError = message; },
     content() { return findContent(render()); },
     navigate(id) { meetingId = id; metadata = null; render(); },
     loadMetadata() { metadata = { id: meetingId, title: meetingId }; render(); },
@@ -306,4 +309,20 @@ test('transcript pagination and edits preserve an edited meeting title in Sideba
   await flush();
   assert.deepEqual({ ...currentMeeting }, { id: 'second', title: 'Second meeting' });
   assert.equal(findContent(render()).meeting.title, 'Second meeting');
+});
+
+test('a failed transcript read keeps an open meeting and offers a retry', async t => {
+  const view = createView();
+  t.after(view.unmount);
+  view.render();
+  view.failRead('Failed to load transcripts');
+  assert.equal(view.content(), undefined, 'nothing is loaded yet, so the error fills the page');
+  view.loadMetadata();
+  await flush();
+  assert.ok(view.content(), 'the open meeting stays');
+  const alert = view.render().props.children.find(child => child?.props?.role === 'alert');
+  alert.props.children.find(child => child.type === 'button').props.onClick();
+  assert.deepEqual(view.retries, ['first']);
+  view.failRead(null);
+  assert.ok(view.content());
 });

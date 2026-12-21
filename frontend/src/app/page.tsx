@@ -146,6 +146,14 @@ export default function Home() {
     }
   }, [recoverableMeetings, recoveryScanFailed, recoveryScanCoverage]);
 
+  // Leaving Home cancels the pending jump to the recovered meeting.
+  const openRecovered = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const onHome = useRef(true);
+  useEffect(() => {
+    onHome.current = true;
+    return () => { onHome.current = false; clearTimeout(openRecovered.current); };
+  }, []);
+
   // Handle recovery with toast notifications and navigation
   const handleRecovery = async (meetingId: string, options?: import('@/hooks/useTranscriptRecovery').RecoverOptions) => {
     const result = await recoverMeeting(meetingId, options);
@@ -170,8 +178,9 @@ export default function Home() {
         setShowRecoveryDialog(false);
         sessionStorage.removeItem('recovery_dialog_shown');
 
-        if (result.meetingId && !recordingBusy.current) {
-          setTimeout(() => {
+        if (result.meetingId && !recordingBusy.current && onHome.current) {
+          clearTimeout(openRecovered.current);
+          openRecovered.current = setTimeout(() => {
             if (!recordingBusy.current) router.push(`/meeting-details?id=${result.meetingId}`);
           }, 2000);
         }

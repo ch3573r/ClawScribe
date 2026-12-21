@@ -225,7 +225,7 @@ function summaryPanel(t, initial = {}) {
   });
   let props = {
     details: { transcriptChanged: false }, meeting: { id: 'test-meeting', created_at: '2026-01-01' },
-    aiSummary: { markdown: 'Saved notes' }, modelConfig: {}, summaryStatus: 'idle', transcripts: [{}], saveState: 'saved',
+    aiSummary: { markdown: 'Saved notes' }, summaryRef: { current: {} }, modelConfig: {}, summaryStatus: 'idle', transcripts: [{}], saveState: 'saved',
     onGenerateSummary: async () => {}, onSaveSummary: async () => {}, customPrompt: '', getSummaryStatusMessage: () => '',
     ...initial,
   };

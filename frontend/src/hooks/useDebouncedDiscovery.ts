@@ -13,10 +13,11 @@ export function useDebouncedDiscovery<T>(
   const text = query.trim();
   const lane = useRef<ReturnType<typeof createSearchLane<T>> | null>(null);
   lane.current ??= createSearchLane<T>();
-  const [settled, setSettled] = useState<{ text: string; run: typeof run; revision: unknown; data: T | null; error: boolean } | null>(null);
+  const [settled, setSettled] = useState<{ text: string; run: typeof run; data: T | null; error: boolean } | null>(null);
 
   useEffect(() => {
-    setSettled(null);
+    // A new revision repeats the search; its earlier answer stays until then.
+    setSettled(value => value?.text === text && value.run === run ? value : null);
     if (!active || !text) return;
     const controller = new AbortController();
     const schedule = lane.current!;
@@ -24,7 +25,7 @@ export function useDebouncedDiscovery<T>(
     const search = createLatestSearch<T | null>({
       empty: null,
       run: query => schedule(controller.signal, () => run(query)),
-      onResults: data => setSettled({ text, run, revision, data, error }),
+      onResults: data => setSettled({ text, run, data, error }),
       onSearching: () => {},
       onError: () => { error = true; },
     });
@@ -32,6 +33,6 @@ export function useDebouncedDiscovery<T>(
     return () => { controller.abort(); search.cancel(); };
   }, [active, text, run, revision]);
 
-  const current = active && settled?.text === text && settled.run === run && settled.revision === revision ? settled : null;
+  const current = active && settled?.text === text && settled.run === run ? settled : null;
   return { data: current?.data ?? null, loading: active && !!text && !current, error: current?.error ?? false };
 }

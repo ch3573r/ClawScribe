@@ -31,7 +31,7 @@ function surface(file,name,props={},indexStatus={semantic_enabled:false,semantic
     '@/services/knowledgeService':{knowledgeService:{indexStatus:async()=>indexStatus,history:async()=>[]}},
     '@/components/ui/popover':{Popover:'popover',PopoverTrigger:'trigger',PopoverContent:'content'},
     '@/hooks/useKnowledgeSearch':{useKnowledgeSearch:scope=>({scope,messages:[],threads:[],cancel(){},search(){}})},
-    '@/hooks/useLibrarySearch':{useLibrarySearch:(query,active,scope)=>({results:query && active ? sidebar.search?.(query,scope) ?? {titles:[],passages:[],limited:false} : null,searching:false,error:''})},
+    '@/hooks/useLibrarySearch':{useLibrarySearch:(query,active,scope)=>({results:query && active ? sidebar.search?.(query,scope) ?? {titles:[],passages:[],limited:false} : null,searching:false,error:sidebar.searchError ?? ''})},
     './SearchResults':{SearchResults:'results'},'./KnowledgeChat':{KnowledgeChat:'chat'},'./EvidencePreview':{EvidencePreview:'preview'},
   });
   return {...hooks,render:()=>hooks.render(()=>exports[name](props))};
@@ -264,4 +264,15 @@ test('transcript results omit empty panels and explain fallback without internal
   const copy=text(app.render());
   assert.match(copy,/search model is unavailable/);assert.match(copy,/Results use keyword search/);
   assert.doesNotMatch(copy,/model_unavailable/);app.unmount();
+});
+
+test('archive keeps its matches on screen when a repeated search fails',()=>{
+  const sidebar={search:()=>({titles:[{id:'a'}],passages:[],limited:false})};
+  const app=surface('src/app/meetings/page.tsx','default',{},undefined,sidebar);
+  nodes(app.render()).find(node=>node.type==='title-filter').props.onChange({target:{value:'plan'}});
+  sidebar.searchError='Could not search your saved meetings. Try again.';
+  const tree=app.render();
+  assert.match(text(tree),/Could not search/);
+  assert.deepEqual(Array.from(nodes(tree).find(node=>node.type==='archive-rows').props.meetings,meeting=>meeting.id),['a']);
+  app.unmount();
 });

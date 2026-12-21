@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import type { EditorSummary, MeetingDetails, MeetingSummary, Summary, SummaryDataResponse } from '@/types';
 import { readMeetingSummary, summaryDetails } from '@/lib/meeting-summary';
 import type { SummaryJobSnapshot } from '@/lib/summary-job-status';
-import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
+import type { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { CurrentMeeting, useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
@@ -53,6 +53,14 @@ export function useMeetingData({ meeting, summaryData, summaryJob }: UseMeetingD
     if (publishedTitle.current.id !== meeting.id) publishedTitle.current = { id: meeting.id, title: meeting.title };
     if (draft.state === 'saved' && publishedTitle.current.title !== meetingTitle) updateSidebar(meetingTitle);
   }, [draft.state, meeting.id, meeting.title, meetingTitle, updateSidebar]);
+
+  // A rename elsewhere, such as in the sidebar, arrives as a new meeting title.
+  // A title being edited here wins and is saved over it.
+  useEffect(() => {
+    if (draft.edits.title !== undefined) return;
+    publishedTitle.current = { id: meeting.id, title: meeting.title };
+    setMeetingTitle(meeting.title ?? '+ New Call');
+  }, [draft, meeting.id, meeting.title]);
 
   const handleTitleChange = useCallback((title: string) => {
     setMeetingTitle(title);

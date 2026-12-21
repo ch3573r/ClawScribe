@@ -72,19 +72,24 @@ const baseline = `${rustString('SCOPE_CTE')} SELECT c.id,v.vector,s.id
   FROM knowledge_vectors v JOIN knowledge_chunks c ON c.id=v.chunk_id JOIN knowledge_sources s ON s.id=c.source_id
   WHERE ${rustString('SCOPED_SOURCE')} AND v.space=? AND s.semantic_space=? AND s.semantic_revision=s.revision
   AND c.revision=s.revision AND c.generation=s.generation AND c.id>? ORDER BY c.id LIMIT ?`;
-const bySource = rustString('SEMANTIC_SOURCE_PAGE');
+const bySource = rustString('SEMANTIC_SOURCE_SCAN');
 
 const median = samples => samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)].toFixed(2);
-function measure(label, sql, scopeParams) {
+// A paged query takes the last ID and a page size; the source scan reads each source in one pass.
+function measure(label, sql, scopeParams, paged = true) {
   const page = db.prepare(sql);
   page.setReturnArrays(true);
-  const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...scopeParams()[0], '', pageSize).map(row => row.detail);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...scopeParams()[0], ...(paged ? ['', pageSize] : [])).map(row => row.detail);
   const samples = [];
   let count = 0;
   for (let run = 0; run < 4; run++) {
     count = 0;
     const start = performance.now();
     for (const params of scopeParams()) {
+      if (!paged) {
+        count += page.all(...params).length;
+        continue;
+      }
       let after = '';
       while (true) {
         const rows = page.all(...params, after, pageSize);
@@ -119,7 +124,7 @@ const selectedParams = size => sourceList.all(...scopeParams(size), space).map((
 const directCount = () => db.prepare('SELECT count(*) AS count FROM knowledge_vectors').get().count;
 const previousVectors = directCount();
 // One sample tests old-format rows directly after migration, before rebuilding any sources.
-const migrated = measure('Source query / migrated sample', bySource, () => selectedParams(5));
+const migrated = measure('Source query / migrated sample', bySource, () => selectedParams(5), false);
 if (migrated !== expected(5) || directCount() !== previousVectors) throw new Error('Migration changed old vectors');
 
 // In this fixture repeated samples recur before the production 64-entry cache evicts them.
@@ -136,6 +141,6 @@ const saved = previousVectors - packedVectors;
 console.log(`Repeated short rows: ${previousVectors} → ${packedVectors} stored vectors; ${(100 * saved / previousVectors).toFixed(1)}% fewer inputs and ${(saved * 1536 / 1024 ** 2).toFixed(1)} MiB of vector payload avoided (before alias overhead).`);
 if (saved !== meetings * (chunksPerMeeting / 6 - 4)) throw new Error('Unexpected alias count');
 for (const size of sizes) {
-  const scopedCount = measure(`Source query / ${size} meetings`, bySource, () => selectedParams(size));
+  const scopedCount = measure(`Source query / ${size} meetings`, bySource, () => selectedParams(size), false);
   if (scopedCount !== expected(size)) throw new Error(`Incorrect scoped result count for ${size} meetings`);
 }

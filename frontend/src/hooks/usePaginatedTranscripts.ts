@@ -30,6 +30,8 @@ interface UsePaginatedTranscriptsReturn {
     loadMore: () => Promise<void>;
     reset: () => void;
     refetch: () => Promise<void>;
+    /** Repeat the read that set `error`. */
+    retry: () => Promise<void>;
     patchTranscriptText: (patches: TranscriptTextPatch[]) => void;
     revealSource: (id: string, index: number) => Promise<void>;
     updateSpeaker: (transcriptId: string, speaker: string | null) => Promise<void>;
@@ -86,6 +88,7 @@ export function usePaginatedTranscripts({
     const offsetRef = useRef(0);
     const generationRef = useRef(0);
     const isLoadingRef = useRef(false);
+    const nextPageFailed = useRef(false);
     const editVersion = useRef(0);
     const recentEdits = useRef(new Map<string, { version: number; patch: TranscriptTextPatch }>());
     const revealedRows = useRef<Transcript[]>([]);
@@ -190,6 +193,7 @@ export function usePaginatedTranscripts({
         } catch (err) {
             if (generation !== generationRef.current) return [];
             console.error('Failed to load transcripts:', err);
+            nextPageFailed.current = append;
             setError('Failed to load transcripts');
             return [];
         }
@@ -216,7 +220,7 @@ export function usePaginatedTranscripts({
     }, [meetingId, patchRows]);
 
     // A synchronous lock prevents duplicate pages before React renders the loading state.
-    const loadMore = useCallback(async () => {
+    const loadNextPage = useCallback(async () => {
         if (isLoadingRef.current || !hasMore || !meetingId || isLoading) return;
         const generation = generationRef.current;
         isLoadingRef.current = true;
@@ -231,6 +235,11 @@ export function usePaginatedTranscripts({
         }
     }, [hasMore, meetingId, loadTranscriptsAtOffset, isLoading]);
 
+    // Scrolling asks again on every render. After a failure only `retry` does.
+    const loadMore = useCallback(async () => {
+        if (!error) await loadNextPage();
+    }, [error, loadNextPage]);
+
     // Invalidates every earlier page, including source pages and previous refetches.
     const refetch = useCallback(async () => {
         const generation = ++generationRef.current;
@@ -242,6 +251,7 @@ export function usePaginatedTranscripts({
         setIsLoading(true);
         setIsLoadingMore(false);
         setError(null);
+        nextPageFailed.current = false;
         setTimelineComplete(false);
         setTimelineSegments([]);
         const firstPage = Promise.all([loadMetadata(generation), loadTranscriptsAtOffset(0, false, generation)]);
@@ -255,6 +265,13 @@ export function usePaginatedTranscripts({
             }
         }
     }, [meetingId, loadMetadata, loadTranscriptsAtOffset, loadTimeline]);
+
+    const retry = useCallback(async () => {
+        if (!nextPageFailed.current) return refetch();
+        nextPageFailed.current = false;
+        setError(null);
+        await loadNextPage();
+    }, [loadNextPage, refetch]);
 
     const updateSpeaker = useCallback(async (transcriptId: string, speaker: string | null) => {
         if (!meetingId) return;
@@ -358,6 +375,7 @@ export function usePaginatedTranscripts({
         loadMore,
         reset,
         refetch,
+        retry,
         patchTranscriptText,
         revealSource,
         updateSpeaker,
