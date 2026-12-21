@@ -5,6 +5,7 @@
 // and transcription. Mirrors ParakeetEngine for parity; reuses Parakeet's
 // DownloadProgress/ModelStatus value types to avoid divergence.
 
+use crate::audio::vocabulary_settings::SavedVocabulary;
 use crate::nemotron_engine::model::NemotronModel;
 use crate::parakeet_engine::parakeet_engine::{DownloadProgress, ModelStatus};
 use anyhow::{anyhow, Result};
@@ -104,6 +105,7 @@ pub struct ModelInfo {
 
 pub struct NemotronEngine {
     models_dir: PathBuf,
+    vocabulary: Option<Arc<SavedVocabulary>>,
     current_model: Arc<RwLock<Option<NemotronModel>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -123,6 +125,7 @@ async fn verify_variant(variant: &NemotronVariant, folder: &std::path::Path) -> 
 
 impl NemotronEngine {
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
+        let vocabulary = SavedVocabulary::beside_models(models_dir.as_deref());
         let models_dir = if let Some(dir) = models_dir {
             dir.join("nemotron")
         } else {
@@ -147,6 +150,7 @@ impl NemotronEngine {
 
         Ok(Self {
             models_dir,
+            vocabulary,
             current_model: Arc::new(RwLock::new(None)),
             current_model_name: Arc::new(RwLock::new(None)),
             available_models: Arc::new(RwLock::new(HashMap::new())),
@@ -278,6 +282,7 @@ impl NemotronEngine {
                 language.as_deref(),
                 sys_locale::get_locale().as_deref(),
             )?;
+        let vocabulary = self.vocabulary.clone();
         let mut guard = self.current_model.clone().write_owned().await;
         crate::audio::inference::run(move |cancelled| {
             let model = guard
@@ -291,6 +296,7 @@ impl NemotronEngine {
                         requested_language
                     )
                 })?;
+            model.set_vocabulary(&vocabulary.map(|saved| saved.words()).unwrap_or_default());
             model
                 .transcribe_samples_cancellable(samples, slot, &cancelled)
                 .map_err(|e| anyhow!("Nemotron transcription failed: {}", e))

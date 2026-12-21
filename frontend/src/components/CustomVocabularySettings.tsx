@@ -91,7 +91,7 @@ export function CustomVocabularySettings() {
   }
 
   return (
-    <SettingsCard title="Custom vocabulary" description="Corrects similar words to your spelling. Whisper also uses the first terms in the list to guide recognition." aria-busy={loading || saving}>
+    <SettingsCard title="Custom vocabulary" description="Helps local transcription recognize these words, and corrects similar words to your spelling. Whisper uses only the first terms in the list to guide recognition." aria-busy={loading || saving}>
       <SettingsRow title="Suggest words from my corrections" htmlFor="learn-vocabulary"
         description="After you correct a name or term, offer to add its spelling here. Nothing is added until you confirm.">
         <Switch id="learn-vocabulary" checked={learn} onCheckedChange={enabled => {

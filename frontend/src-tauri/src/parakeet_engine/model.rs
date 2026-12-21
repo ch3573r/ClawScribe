@@ -9,8 +9,11 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use regex::Regex;
 
+use crate::audio::phrase_bias::{self, PhraseBias, Transducer};
+
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 pub type DecoderState = (Array3<f32>, Array3<f32>);
 
@@ -77,7 +80,11 @@ struct DecodedLogits {
     duration_skip: Option<usize>,
 }
 
-fn decode_step_logits(logits: &[f32], vocab_size: usize, blank_idx: i32) -> DecodedLogits {
+fn decode_step_logits(
+    logits: &[f32],
+    vocab_size: usize,
+    choose: &mut dyn FnMut(&[f32]) -> i32,
+) -> DecodedLogits {
     // For TDT models, split output into vocab logits and duration logits:
     // output[:vocab_size] = vocabulary logits
     // output[vocab_size:] = duration logits
@@ -89,12 +96,7 @@ fn decode_step_logits(logits: &[f32], vocab_size: usize, blank_idx: i32) -> Deco
         (logits, None)
     };
 
-    let token = vocab_logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(idx, _)| idx as i32)
-        .unwrap_or(blank_idx);
+    let token = choose(vocab_logits);
 
     let duration_skip = duration_logits.map(|d| {
         let dur_idx = d
@@ -305,6 +307,8 @@ pub struct ParakeetModel {
     vocab_size: usize,
     pub(crate) directml_registered: bool,
     pub(super) encoder_length_clamped: bool,
+    /// The listed words and their form in this model's tokens.
+    vocabulary: (Vec<String>, Option<Arc<PhraseBias>>),
 }
 
 impl Drop for ParakeetModel {
@@ -349,7 +353,16 @@ impl ParakeetModel {
             vocab_size,
             directml_registered,
             encoder_length_clamped: false,
+            vocabulary: (Vec::new(), None),
         })
+    }
+
+    /// Prefer these words while decoding. Repeating the same list is free.
+    pub fn set_vocabulary(&mut self, words: &[String]) {
+        if self.vocabulary.0 != words {
+            let bias = PhraseBias::new(words, &self.vocab, self.blank_idx).map(Arc::new);
+            self.vocabulary = (words.to_vec(), bias);
+        }
     }
 
     fn decoder_directml_enabled(precision_suffix: Option<&str>, use_directml: bool) -> bool {
@@ -607,14 +620,13 @@ impl ParakeetModel {
 
     fn decode_step(
         &mut self,
-        prev_tokens: &[i32],
+        target_token: i32, // the previous token, or blank at the start
         state: &mut DecoderState,
         encoder_step: ArrayView3<'_, f32>, // [1, hidden, 1]
+        choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<DecodedLogits, ParakeetError> {
         log::trace!("Running Parakeet decoder inference...");
 
-        // Get last token or blank_idx if empty
-        let target_token = prev_tokens.last().copied().unwrap_or(self.blank_idx);
         let target_data = [target_token];
         let target_length_data = [1i32];
 
@@ -639,14 +651,14 @@ impl ParakeetModel {
             self.vocab_size
         );
 
-        // Squeeze batch dimension and compute argmax directly on the borrowed view.
+        // Squeeze batch dimension and choose a token directly on the borrowed view.
         let logits = logits.remove_axis(ndarray::Axis(0));
         let logits_slice = logits.as_slice().ok_or_else(|| {
             ParakeetError::Shape(ndarray::ShapeError::from_kind(
                 ndarray::ErrorKind::IncompatibleShape,
             ))
         })?;
-        let decoded = decode_step_logits(logits_slice, self.vocab_size, self.blank_idx);
+        let decoded = decode_step_logits(logits_slice, self.vocab_size, choose);
 
         // Only update LSTM state when a non-blank token is emitted.
         if decoded.token != self.blank_idx {
@@ -713,47 +725,21 @@ impl ParakeetModel {
         // Ensure standard layout once so every time step can be borrowed as a
         // contiguous `[1, hidden, 1]` view without cloning inside the decode loop.
         let encodings = encodings.as_standard_layout();
-        let mut prev_state = self.create_decoder_state()?;
-        let mut tokens = Vec::new();
-        let mut timestamps = Vec::new();
-
-        let mut t = 0;
-        let mut emitted_tokens = 0;
-
-        while t < encodings_len {
-            let encoder_step = encodings
-                .slice(ndarray::s![t, ..])
-                .insert_axis(ndarray::Axis(0))
-                .insert_axis(ndarray::Axis(2));
-            let decoded = self.decode_step(&tokens, &mut prev_state, encoder_step)?;
-
-            if decoded.token != self.blank_idx {
-                tokens.push(decoded.token);
-                timestamps.push(t);
-                emitted_tokens += 1;
-            }
-
-            if let Some(mut skip) = decoded.duration_skip {
-                // TDT: advance by the model's predicted duration (frames to skip).
-                // Ensure forward progress on blank-with-zero-duration, and cap
-                // same-frame emissions to avoid runaway repetition.
-                if skip == 0
-                    && (decoded.token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP)
-                {
-                    skip = 1;
-                }
-                if skip > 0 {
-                    t += skip;
-                    emitted_tokens = 0;
-                }
-            } else {
-                // RNN-T greedy: advance one frame on blank or after emission cap.
-                if decoded.token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP {
-                    t += 1;
-                    emitted_tokens = 0;
-                }
-            }
-        }
+        let start = DecodePosition {
+            state: self.create_decoder_state()?,
+            last_token: self.blank_idx,
+            frame: 0,
+            emitted: 0,
+        };
+        let (blank, bias) = (self.blank_idx, self.vocabulary.1.clone());
+        let mut decoder = FrameDecoder {
+            model: self,
+            encodings: encodings.view(),
+        };
+        let (tokens, timestamps): (Vec<_>, Vec<_>) =
+            phrase_bias::decode(&mut decoder, start, blank, bias.as_deref())?
+                .into_iter()
+                .unzip();
 
         // NEW: Log if no tokens were decoded (helps debugging empty transcriptions)
         if tokens.is_empty() {
@@ -842,11 +828,72 @@ impl ParakeetModel {
     }
 }
 
+#[derive(Clone)]
+struct DecodePosition {
+    state: DecoderState,
+    last_token: i32,
+    frame: usize,
+    emitted: usize,
+}
+
+/// Greedy decoding over one segment's encoder frames.
+struct FrameDecoder<'a> {
+    model: &'a mut ParakeetModel,
+    encodings: ArrayView2<'a, f32>,
+}
+
+impl Transducer for FrameDecoder<'_> {
+    type Position = DecodePosition;
+    type Error = ParakeetError;
+
+    fn frame(&self, position: &DecodePosition) -> Option<usize> {
+        (position.frame < self.encodings.nrows()).then_some(position.frame)
+    }
+
+    fn step(
+        &mut self,
+        position: &mut DecodePosition,
+        choose: &mut dyn FnMut(&[f32]) -> i32,
+    ) -> Result<i32, ParakeetError> {
+        let encoder_step = self
+            .encodings
+            .slice(ndarray::s![position.frame, ..])
+            .insert_axis(ndarray::Axis(0))
+            .insert_axis(ndarray::Axis(2));
+        let decoded = self.model.decode_step(
+            position.last_token,
+            &mut position.state,
+            encoder_step,
+            choose,
+        )?;
+        let blank = decoded.token == self.model.blank_idx;
+        if !blank {
+            position.last_token = decoded.token;
+            position.emitted += 1;
+        }
+        // Blank with no duration must still advance, and repeated emissions on
+        // one frame are capped to avoid runaway repetition.
+        let must_advance = blank || position.emitted >= MAX_TOKENS_PER_STEP;
+        let skip = match decoded.duration_skip {
+            // TDT: advance by the model's predicted duration.
+            Some(skip) if skip > 0 => skip,
+            // RNN-T, or a TDT duration of zero.
+            _ => usize::from(must_advance),
+        };
+        if skip > 0 {
+            position.frame += skip;
+            position.emitted = 0;
+        }
+        Ok(decoded.token)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_encoder_frames, decode_step_logits, raise_quiet_segment, shift_timestamps,
-        transcribe_with_empty_retry, DecodedLogits, ParakeetError, TimestampedResult, SAMPLE_RATE,
+        bounded_encoder_frames, decode_step_logits, phrase_bias, raise_quiet_segment,
+        shift_timestamps, transcribe_with_empty_retry, DecodedLogits, ParakeetError,
+        TimestampedResult, SAMPLE_RATE,
     };
     use ndarray::Array;
 
@@ -1116,7 +1163,9 @@ mod tests {
         // TDT: 4 vocab logits + 5 duration logits; vocab argmax = 2, duration argmax = 3 -> skip 3.
         let tdt_logits = [0.1, 0.5, 2.4, -1.0, 0.0, 0.2, 0.3, 1.9, 0.4];
         assert_eq!(
-            decode_step_logits(&tdt_logits, 4, 3),
+            decode_step_logits(&tdt_logits, 4, &mut |logits| {
+                phrase_bias::argmax(logits).unwrap_or(3)
+            }),
             DecodedLogits {
                 token: 2,
                 duration_skip: Some(3),
@@ -1126,7 +1175,9 @@ mod tests {
         // TDT with blank token and duration index 0 -> skip 0 (caller enforces forward progress).
         let tdt_blank = [-0.5, 0.1, 0.2, 3.0, 5.0, 0.1, 0.1, 0.1, 0.1];
         assert_eq!(
-            decode_step_logits(&tdt_blank, 4, 3),
+            decode_step_logits(&tdt_blank, 4, &mut |logits| {
+                phrase_bias::argmax(logits).unwrap_or(3)
+            }),
             DecodedLogits {
                 token: 3,
                 duration_skip: Some(0),
@@ -1136,7 +1187,9 @@ mod tests {
         // TDT duration index past TDT_DURATIONS falls back to skip 1.
         let tdt_extra_dur = [0.1, 0.9, 0.2, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0];
         assert_eq!(
-            decode_step_logits(&tdt_extra_dur, 4, 3),
+            decode_step_logits(&tdt_extra_dur, 4, &mut |logits| {
+                phrase_bias::argmax(logits).unwrap_or(3)
+            }),
             DecodedLogits {
                 token: 1,
                 duration_skip: Some(1),
@@ -1146,7 +1199,9 @@ mod tests {
         // RNN-T: vocab-only logits -> duration_skip is None.
         let rnnt_logits = [0.1, 1.5, 0.4, 0.2];
         assert_eq!(
-            decode_step_logits(&rnnt_logits, 4, 3),
+            decode_step_logits(&rnnt_logits, 4, &mut |logits| {
+                phrase_bias::argmax(logits).unwrap_or(3)
+            }),
             DecodedLogits {
                 token: 1,
                 duration_skip: None,
@@ -1155,7 +1210,9 @@ mod tests {
 
         // Empty logits fall back to blank_idx.
         assert_eq!(
-            decode_step_logits(&[], 4, 3),
+            decode_step_logits(&[], 4, &mut |logits| {
+                phrase_bias::argmax(logits).unwrap_or(3)
+            }),
             DecodedLogits {
                 token: 3,
                 duration_skip: None,

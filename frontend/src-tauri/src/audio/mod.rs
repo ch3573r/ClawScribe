@@ -5,6 +5,7 @@ pub mod decoder;
 pub mod encode;
 pub mod ffmpeg;
 pub mod vad;
+pub(crate) mod phrase_bias;
 pub mod vocabulary;
 pub mod vocabulary_settings;
 

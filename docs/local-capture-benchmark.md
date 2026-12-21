@@ -205,6 +205,10 @@ Report the input level and engine with each result.
   a prompt. Measure both name recovery and insertions of terms that were never
   spoken, including silence and unrelated passages. Keep vocabulary and output
   local to that experiment.
+- Parakeet and Nemotron take the vocabulary into the decoder. The ignored test
+  `compare_recognition_with_and_without_vocabulary` prints both transcripts for
+  a folder of local speech and one installed model. Rerun it, with unrelated
+  passages and silence, before changing a limit in `audio/phrase_bias.rs`.
 - A lower bitrate should meet the same word, timing, and audible playback
   criteria across quiet replies and overlap. Compare bytes alongside quality.
   The raw capture spool uses the same 48 kHz PCM at every AAC bitrate.

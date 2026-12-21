@@ -2,6 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const MAX_SECTION_BYTES: usize = 256 * 1024 * 1024;
 
@@ -15,7 +16,10 @@ pub enum Request {
         precision_suffix: Option<String>,
         use_directml: bool,
     },
-    Transcribe,
+    /// Carries the word list each time, so a respawned worker needs no setup.
+    Transcribe {
+        vocabulary: Arc<[String]>,
+    },
     Shutdown,
 }
 
@@ -132,6 +136,12 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn transcribe(words: &[&str]) -> Request {
+        Request::Transcribe {
+            vocabulary: words.iter().map(|word| word.to_string()).collect(),
+        }
+    }
+
     #[test]
     fn request_and_response_round_trip() {
         let requests = [
@@ -140,11 +150,11 @@ mod tests {
                 precision_suffix: Some("int8".into()),
                 use_directml: true,
             },
-            Request::Transcribe,
+            transcribe(&["Kubernetes", "Žižek"]),
             Request::Shutdown,
         ];
         for request in requests {
-            let samples = if matches!(request, Request::Transcribe) {
+            let samples = if matches!(request, Request::Transcribe { .. }) {
                 vec![0.0, -0.25, 0.5]
             } else {
                 vec![]
@@ -182,7 +192,7 @@ mod tests {
     #[test]
     fn every_truncated_section_is_rejected() {
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &Request::Transcribe, &[0.5]).unwrap();
+        write_frame(&mut bytes, &transcribe(&[]), &[0.5]).unwrap();
         for length in 1..bytes.len() {
             assert!(read_frame::<Request>(&mut &bytes[..length]).is_err());
         }
@@ -198,7 +208,7 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
-        let json = serde_json::to_vec(&Request::Transcribe).unwrap();
+        let json = serde_json::to_vec(&transcribe(&[])).unwrap();
         let mut bytes = (json.len() as u32).to_le_bytes().to_vec();
         bytes.extend(json);
         bytes.extend(oversized);
@@ -211,19 +221,19 @@ mod tests {
     #[test]
     fn zero_length_pcm_is_valid() {
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &Request::Transcribe, &[]).unwrap();
+        write_frame(&mut bytes, &transcribe(&[]), &[]).unwrap();
         assert_eq!(
             read_frame::<Request>(&mut &bytes[..]).unwrap(),
-            Some((Request::Transcribe, vec![]))
+            Some((transcribe(&[]), vec![]))
         );
     }
 
     #[test]
     fn wire_lengths_and_samples_are_little_endian() {
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &Request::Transcribe, &[0.5]).unwrap();
-        let mut expected = vec![12, 0, 0, 0];
-        expected.extend_from_slice(b"\"Transcribe\"");
+        write_frame(&mut bytes, &transcribe(&[]), &[0.5]).unwrap();
+        let mut expected = vec![32, 0, 0, 0];
+        expected.extend_from_slice(br#"{"Transcribe":{"vocabulary":[]}}"#);
         expected.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 63]);
         assert_eq!(bytes, expected);
     }
@@ -232,7 +242,7 @@ mod tests {
     fn malformed_json_and_unaligned_pcm_are_rejected() {
         assert!(read_frame::<Request>(&mut &[1, 0, 0, 0, b'{'][..]).is_err());
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &Request::Transcribe, &[]).unwrap();
+        write_frame(&mut bytes, &transcribe(&[]), &[]).unwrap();
         let end = bytes.len();
         bytes[end - 4..].copy_from_slice(&1u32.to_le_bytes());
         bytes.push(0);

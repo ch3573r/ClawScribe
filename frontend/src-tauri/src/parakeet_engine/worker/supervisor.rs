@@ -361,12 +361,14 @@ impl TranscriptionWorker {
     pub fn transcribe(
         &mut self,
         samples: Vec<f32>,
+        vocabulary: Arc<[String]>,
         timeout: Duration,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TimestampedResult, WorkerError> {
         // Share one immutable segment with the IO thread and its possible retry.
         let samples = Arc::new(samples);
-        let first = self.transcribe_once(samples.clone(), timeout, is_cancelled);
+        let first =
+            self.transcribe_once(samples.clone(), vocabulary.clone(), timeout, is_cancelled);
         match first {
             Err(WorkerError::Crashed | WorkerError::TimedOut) => {
                 if is_cancelled() {
@@ -375,7 +377,7 @@ impl TranscriptionWorker {
                 // The failed exchange already stopped the child. A new
                 // child is loaded by transcribe_once, with CPU forced
                 // for this and all later loads after a DirectML worker failure.
-                self.transcribe_once(samples, timeout, is_cancelled)
+                self.transcribe_once(samples, vocabulary, timeout, is_cancelled)
             }
             result => result,
         }
@@ -384,6 +386,7 @@ impl TranscriptionWorker {
     fn transcribe_once(
         &mut self,
         samples: Arc<Vec<f32>>,
+        vocabulary: Arc<[String]>,
         timeout: Duration,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TimestampedResult, WorkerError> {
@@ -409,7 +412,12 @@ impl TranscriptionWorker {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let using_directml = self.directml_registered;
-        let response = self.exchange(Request::Transcribe, samples, remaining, is_cancelled);
+        let response = self.exchange(
+            Request::Transcribe { vocabulary },
+            samples,
+            remaining,
+            is_cancelled,
+        );
         if using_directml
             && !remaining.is_zero()
             && matches!(response, Err(WorkerError::Crashed | WorkerError::TimedOut))
@@ -573,6 +581,10 @@ mod job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words() -> Arc<[String]> {
+        ["Kubernetes".to_string()].into()
+    }
 
     #[cfg(windows)]
     fn automatic_probe_can_run(app_data: &std::path::Path) -> bool {
@@ -749,6 +761,7 @@ while ($true) {{
     }} else {{
         $encodedPcm = if ($pcmLength -gt 0) {{ [Convert]::ToBase64String($pcm) }} else {{ '' }}
         Add-Content -LiteralPath ($state + '.pcm') -Value $encodedPcm
+        Add-Content -LiteralPath ($state + '.words') -Value ($request.Transcribe.vocabulary -join ',')
         if ($mode -eq 'stall') {{ Start-Sleep -Seconds 60 }}
         if ($mode -eq 'crash-always') {{ exit 9 }}
         if (($mode -eq 'crash-once' -or $mode -eq 'timeout-once' -or $mode -eq 'reload-stall') -and -not [IO.File]::Exists($state)) {{
@@ -832,7 +845,7 @@ while ($true) {{
             worker.load(spec(true), &|| false).unwrap();
             assert_eq!(worker.session_status(), (true, 1));
             let result = worker
-                .transcribe(vec![0.0, 0.5], Duration::from_secs(8), &|| false)
+                .transcribe(vec![0.0, 0.5], words(), Duration::from_secs(8), &|| false)
                 .unwrap();
             assert_eq!(result.text, "test");
             assert_eq!(result.tokens, ["test"]);
@@ -842,6 +855,12 @@ while ($true) {{
             let attempts = pcm.lines().collect::<Vec<_>>();
             assert_eq!(attempts.len(), 2);
             assert_eq!(attempts[0], attempts[1]);
+            // The respawned worker gets the word list again.
+            let sent = std::fs::read_to_string(state.with_extension("words")).unwrap();
+            assert_eq!(
+                sent.lines().collect::<Vec<_>>(),
+                ["Kubernetes", "Kubernetes"]
+            );
             assert!(!worker.last_load.as_ref().unwrap().use_directml);
             assert_eq!(worker.session_status(), (false, 2));
             assert!(!automatic_probe_can_run(directory.path()));
@@ -871,7 +890,7 @@ while ($true) {{
         worker.load(spec(true), &|| false).unwrap();
         assert_eq!(
             worker
-                .transcribe(vec![0.5], Duration::from_secs(10), &|| {
+                .transcribe(vec![0.5], words(), Duration::from_secs(10), &|| {
                     state.with_extension("pcm").exists()
                 })
                 .unwrap_err(),
@@ -915,7 +934,7 @@ while ($true) {{
         let started = Instant::now();
         assert_eq!(
             worker
-                .transcribe(vec![], Duration::from_secs(8), &|| false)
+                .transcribe(vec![], words(), Duration::from_secs(8), &|| false)
                 .unwrap_err(),
             WorkerError::TimedOut
         );
@@ -933,7 +952,7 @@ while ($true) {{
         worker.load(spec(false), &|| false).unwrap();
         assert_eq!(
             worker
-                .transcribe(vec![], Duration::from_secs(10), &|| false)
+                .transcribe(vec![], words(), Duration::from_secs(10), &|| false)
                 .unwrap_err(),
             WorkerError::Protocol
         );
@@ -949,7 +968,7 @@ while ($true) {{
         let mut worker = fake("crash-always", &directory.path().join("state"));
         worker.load(spec(true), &|| false).unwrap();
         assert!(matches!(
-            worker.transcribe(vec![], Duration::from_secs(10), &|| false),
+            worker.transcribe(vec![], words(), Duration::from_secs(10), &|| false),
             Err(WorkerError::Crashed)
         ));
         assert_eq!(worker.spawned, 2);
@@ -967,7 +986,7 @@ while ($true) {{
         worker.kill_child().unwrap();
         assert_eq!(
             worker
-                .transcribe(vec![], Duration::from_secs(10), &|| false)
+                .transcribe(vec![], words(), Duration::from_secs(10), &|| false)
                 .unwrap()
                 .text,
             "test"
@@ -975,7 +994,7 @@ while ($true) {{
         worker.stop_child();
         assert_eq!(
             worker
-                .transcribe(vec![], Duration::from_secs(10), &|| false)
+                .transcribe(vec![], words(), Duration::from_secs(10), &|| false)
                 .unwrap()
                 .text,
             "test"
@@ -996,7 +1015,7 @@ while ($true) {{
             worker.load(spec(true), &|| false).unwrap();
             assert_eq!(
                 worker
-                    .transcribe(vec![], Duration::from_secs(10), &|| false)
+                    .transcribe(vec![], words(), Duration::from_secs(10), &|| false)
                     .unwrap_err(),
                 expected
             );
@@ -1017,9 +1036,12 @@ while ($true) {{
             let mut worker = fake("not-reading", &directory.path().join("state"));
             worker.load(spec(false), &|| false).unwrap();
             let started = Instant::now();
-            let result = worker.transcribe(vec![0.0; 262_144], Duration::from_millis(250), &|| {
-                cancel && started.elapsed() >= Duration::from_millis(100)
-            });
+            let result = worker.transcribe(
+                vec![0.0; 262_144],
+                words(),
+                Duration::from_millis(250),
+                &|| cancel && started.elapsed() >= Duration::from_millis(100),
+            );
             assert_eq!(
                 result.unwrap_err(),
                 if cancel {
