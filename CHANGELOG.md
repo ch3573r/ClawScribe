@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.73.1
+
+- Stopping during startup closes capture and prevents call detection from automatically restarting the recording. Quit waits for finalization.
+- Interrupted recording recovery compares the draft and folder transcripts. If they disagree, save a draft copy before recovering the folder version.
+- Restoring a transcript revision also restores its completeness warning. Saving recovered notes keeps summary history without carrying over stale sources.
+- Changing the selected Codex or Claude Code destination requires fresh approval for automatic notes. See the [release notes](docs/releases/0.73.1.md).
+
 ## 0.73.0-preview.1
 
 - Recording: Stop frees the recorder before the audio is encoded and the meeting page shows that the audio is still being saved; audio is no longer lost when system playback resumes after silence; the recording follows a change of the Windows default output device; a failed live segment is tried once more; Stop says how much audio is missing.
