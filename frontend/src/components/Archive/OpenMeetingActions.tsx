@@ -71,6 +71,8 @@ export function OpenMeetingActions() {
   const [filters, setFilters] = useState(previousFilters);
   const [result, setResult] = useState<ActionPage | null>(null);
   const [page, setPage] = useState(0);
+  // The filters and page that `result` answers.
+  const [shown, setShown] = useState<{ filters: typeof filters; page: number } | null>(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -116,6 +118,7 @@ export function OpenMeetingActions() {
           return;
         }
         setResult(rows);
+        setShown({ filters, page });
         setLoading(false);
       }).catch(failure => {
         if (active) {
@@ -127,7 +130,10 @@ export function OpenMeetingActions() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [filters, page, revision]);
 
-  const available = loading || error ? [] : result?.rows ?? [];
+  // After a failed refresh the rows still answer these filters. Keep them, and
+  // any edit open in them; hide only rows that belong to other filters.
+  const failed = !!error && !(shown?.filters === filters && shown.page === page);
+  const available = loading || failed ? [] : result?.rows ?? [];
   const selectable = available.filter(row => canSelectForExport(row.action));
   const groups = groupSelectedActions(available, selected);
   const selectedCount = groups.reduce((sum, group) => sum + group.actionIds.length, 0);
@@ -314,7 +320,7 @@ export function OpenMeetingActions() {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>}
-      {result && !error && <ul className="divide-y divide-border" hidden={loading}>
+      {result && !failed && <ul className="divide-y divide-border" hidden={loading}>
         {result.rows.map(row => {
           const key = actionRowKey(row.meetingId, row.action.id);
           return <ActionListRow key={key} row={row} selected={selected.has(key)} disabled={saving || loading}
@@ -331,7 +337,7 @@ export function OpenMeetingActions() {
       </ul>}
       {(page > 0 || result?.hasMore) && <div className="flex justify-end gap-2">
         <Button variant="outline" size="sm" disabled={page === 0 || loading || saving} onClick={() => changePage(page - 1)}>Previous</Button>
-        <Button variant="outline" size="sm" disabled={!result?.hasMore || loading || saving || !!error} onClick={() => changePage(page + 1)}>Next</Button>
+        <Button variant="outline" size="sm" disabled={!result?.hasMore || loading || saving || failed} onClick={() => changePage(page + 1)}>Next</Button>
       </div>}
     </div>
     {review?.kind === "planner" && <PlannerExportPreview open actionGroups={review.groups}

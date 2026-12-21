@@ -117,8 +117,8 @@ export function MeetingTrash() {
       isOpen={!!target}
       title={`Permanently delete “${target?.title || "Untitled meeting"}”?`}
       text={target?.delete_recording_on_purge
-        ? "Delete the meeting, its transcript, notes, and verified recording files. This action cannot be undone."
-        : "Delete the meeting, its transcript, and notes. Any recording files will stay on disk. This action cannot be undone."}
+        ? "Delete the meeting, its transcript, notes, and verified recording files. Saved answers to questions that searched this meeting are removed too. This action cannot be undone."
+        : "Delete the meeting, its transcript, and notes. Saved answers to questions that searched this meeting are removed too. Any recording files will stay on disk. This action cannot be undone."}
       confirmLabel={busy ? "Deleting…" : "Delete permanently"}
       confirmDisabled={busy}
       returnFocus={heading}

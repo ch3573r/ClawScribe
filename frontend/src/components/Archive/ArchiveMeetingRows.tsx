@@ -55,7 +55,9 @@ export function useArchiveMetadata(active: boolean, revision: number, librarySiz
     try {
       const rows = await invoke<ArchiveRow[]>("list_archive_rows");
       if (latest !== request.current) return;
-      setMetadata(new Map(rows.map(row => [row.id, row])));
+      // Most refreshes find nothing new; keeping the map keeps every row as it is.
+      setMetadata(current => current && JSON.stringify([...current.values()]) === JSON.stringify(rows)
+        ? current : new Map(rows.map(row => [row.id, row])));
       setError(false);
     } catch {
       if (latest === request.current) setError(true);

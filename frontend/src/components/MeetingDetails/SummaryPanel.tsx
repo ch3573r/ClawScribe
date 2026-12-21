@@ -4,7 +4,7 @@ import type { SummaryJobSnapshot } from '@/lib/summary-job-status';
 
 import { Input } from '@/components/ui/input';
 import type { EditorSummary, MeetingSummary, Summary, Transcript } from '@/types';
-import { BlockNoteSummaryView, BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
+import type { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { MeetingChat } from './MeetingChat';
 import { ActionIcon } from './ActionIcon';
 import { Textarea } from '@/components/ui/textarea';
@@ -15,7 +15,7 @@ import { SummaryGeneratorButtonGroup } from './SummaryGeneratorButtonGroup';
 import { SummaryUpdaterButtonGroup } from './SummaryUpdaterButtonGroup';
 import { TextReplaceDialog } from './TextReplaceDialog';
 import { SummarySources, ResolvedSummarySource } from './SummarySources';
-import { useCallback, useEffect, useRef, useState, RefObject } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, RefObject } from 'react';
 import { toast } from 'sonner';
 import { Languages, ChevronDown, ChevronUp, Loader2, Search, Sparkles, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -42,6 +42,10 @@ import {
 } from '@/lib/summary-language-preferences';
 
 import type { SummaryDraft, SaveState } from '@/lib/meetingDrafts';
+
+// The editor is the largest part of this page's code; the transcript does not wait for it.
+const BlockNoteSummaryView = lazy(() => import('@/components/AISummary/BlockNoteSummaryView')
+  .then(module => ({ default: module.BlockNoteSummaryView })));
 
 interface SummaryPanelProps {
   bindings?: PlayerBindings;
@@ -374,7 +378,8 @@ export function SummaryPanel({
       const matches = collectSummaryRanges(root, findQuery);
       setFindMatches(matches);
       setActiveFindIndex(index => index < matches.length ? index : 0);
-      if (scrollForQueryRef.current === findQuery) {
+      // Keep the pending scroll until the editor is there to be searched.
+      if (scrollForQueryRef.current === findQuery && (matches.length || summaryRef.current)) {
         scrollForQueryRef.current = null;
         scrollToSummaryMatch(summaryScrollRef.current, matches[0]);
       }
@@ -384,7 +389,7 @@ export function SummaryPanel({
     const observer = new window.MutationObserver(refresh);
     observer.observe(root, { childList: true, characterData: true, subtree: true });
     return () => observer.disconnect();
-  }, [isFindOpen, findQuery, hasSummary]);
+  }, [isFindOpen, findQuery, hasSummary, summaryRef]);
 
   useEffect(() => {
     if (!isFindOpen || findMatches.length === 0) return;
@@ -614,9 +619,9 @@ export function SummaryPanel({
           : aiSummary && <div className="mx-auto w-full max-w-[45rem] px-6 py-5">
               <SummarySources meetingId={meeting.id} revision={aiSummary} onReveal={onRevealSource} onPlay={onPlaySource} onNavigate={onNavigateSource}>
                 <div ref={summarySearchRootRef} className="[&_*::highlight(clawscribe-summary-find)]:bg-warning [&_*::highlight(clawscribe-summary-find)]:text-foreground [&_*::highlight(clawscribe-summary-find-current)]:bg-primary [&_*::highlight(clawscribe-summary-find-current)]:text-primary-foreground">
-                <SummarySurface><BlockNoteSummaryView key={`${meeting.id}:${summaryRevision}`} saveState={saveState} onDraftChange={onSummaryDraft} ref={summaryRef}
+                <SummarySurface><Suspense fallback={<Loader2 role="status" aria-label="Loading notes" className="size-4 animate-spin text-muted-foreground" />}><BlockNoteSummaryView key={`${meeting.id}:${summaryRevision}`} saveState={saveState} onDraftChange={onSummaryDraft} ref={summaryRef}
                   summaryData={aiSummary} readOnly={isSummaryLoading || savingRecovery} onSave={onSaveSummary} onSummaryChange={onSummaryChange} status={summaryStatus} error={summaryError}
-                  meeting={{ id: meeting.id, title: meetingTitle, created_at: meeting.created_at }} /></SummarySurface>
+                  meeting={{ id: meeting.id, title: meetingTitle, created_at: meeting.created_at }} /></Suspense></SummarySurface>
                 </div>
               </SummarySources>
             </div>}

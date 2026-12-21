@@ -104,6 +104,7 @@ function MeetingDetailsContent() {
     loadedCount,
     loadMore,
     refetch,
+    retry,
     patchTranscriptText,
     revealSource,
     updateSpeaker,
@@ -137,14 +138,6 @@ function MeetingDetailsContent() {
       folder_path: metadata.folder_path, // For retranscription feature
     }));
   }, [metadata, transcripts, meetingId, currentMeetingTitle, setCurrentMeeting]);
-
-  // Handle transcript loading errors
-  useEffect(() => {
-    if (transcriptError) {
-      console.error("Error loading transcripts:");
-      setError(transcriptError);
-    }
-  }, [transcriptError]);
 
   // Extract fetchMeetingDetails for use in child components (now refetches via hook)
   const fetchMeetingDetails = useCallback(async () => {
@@ -186,11 +179,13 @@ function MeetingDetailsContent() {
     });
   }, [summaryUpdates]);
 
-  if (error) {
+  // A failed read replaces the page only while there is nothing to show yet.
+  const loadError = error ?? (meetingDetails?.id === meetingId ? null : transcriptError);
+  if (loadError) {
     return (
       <div className="flex h-full items-center justify-center">
         <div className="text-center">
-          <p className="text-destructive mb-4">{error}</p>
+          <p className="text-destructive mb-4">{loadError}</p>
           <Button onClick={() => router.push('/')}>
             Go back
           </Button>
@@ -211,6 +206,10 @@ function MeetingDetailsContent() {
   return <div className="flex h-full min-h-0 flex-col">
     {recoveryMessage && <div role="alert" className="shrink-0 border-b border-warning-border/40 bg-warning px-4 py-3 text-sm text-foreground">
       <strong>Meeting needs review. </strong>{recoveryMessage}
+    </div>}
+    {transcriptError && <div role="alert" className="flex shrink-0 items-center justify-between gap-3 border-b border-warning-border/40 bg-warning px-4 py-2 text-sm text-foreground">
+      <span>Part of this meeting could not be loaded.</span>
+      <Button variant="outline" size="sm" onClick={() => void retry()}>Try again</Button>
     </div>}
     {capture?.meetingId === meetingId && capture.details && <RecordingCaptureDetails details={capture.details} />}
     <div className="min-h-0 flex-1 [container-name:meeting-details] [container-type:size]"><PageContent

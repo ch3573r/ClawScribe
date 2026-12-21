@@ -1,7 +1,8 @@
 import { useCallback, RefObject } from 'react';
 import type { Transcript, MeetingMetadata, MeetingSummary } from '@/types';
-import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
+import type { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { isEditorSummary } from '@/lib/meeting-summary';
+import { readySummaryEditor } from '@/lib/summary-editor';
 import { toast } from 'sonner';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { summaryClipboard, transcriptClipboard, writeClipboard } from '@/lib/clipboard-format';
@@ -72,9 +73,10 @@ export function useCopyOperations({
       console.log('🔍 Copy Summary - Starting...');
 
       // Try to get markdown from BlockNote editor first
-      if (blockNoteSummaryRef.current?.getMarkdown) {
+      const editor = await readySummaryEditor(blockNoteSummaryRef, aiSummary !== null);
+      if (editor?.getMarkdown) {
         console.log('📝 Trying to get markdown from ref...');
-        summaryMarkdown = await blockNoteSummaryRef.current.getMarkdown();
+        summaryMarkdown = await editor.getMarkdown();
         console.log('📝 Got markdown from ref, length:', summaryMarkdown.length);
       }
 

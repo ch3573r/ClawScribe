@@ -48,14 +48,19 @@ export function useLibrarySearch(query: string, active: boolean, scope?: Knowled
   const [loadingPage, setLoadingPage] = useState<Search | null>(null);
 
   useEffect(() => {
-    setSearch(null);
+    // A change in the background runs the same search again. Its earlier results
+    // stay until the new ones arrive, so rows and selection do not disappear.
+    const same = (value: Search | null) => value?.text === text && value.scopeKey === scopeKey;
+    setSearch(value => same(value) ? value : null);
     if (!active || !text || !valid) return;
     let error = "";
     const job = createLatestSearch<LibraryResults | null>({
       run: query => invoke<LibraryResults>("search_saved_meetings", { query, scope: JSON.parse(scopeKey), onePerMeeting }),
       empty: null,
       onSearching: () => {},
-      onResults: results => setSearch({ text, scopeKey, results, error }),
+      onResults: results => setSearch(value => ({
+        text, scopeKey, error, results: results ?? (value && same(value) ? value.results : null),
+      })),
       onError: () => { error = "Could not search your saved meetings. Try again."; },
     });
     void job.search(text);

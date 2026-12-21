@@ -273,3 +273,27 @@ test('a failed full timeline read reports the failure while retaining the paged 
   assert.deepEqual(view.errors, ['Failed to load speaker timeline. Reopen the meeting to retry.']);
   view.unmount();
 });
+
+test('a failed next page keeps the loaded rows, stops automatic reads and can be retried', async () => {
+  const view = createView();
+  view.render();
+  resolveInitial(view.requests);
+  await flush();
+  const next = view.render().loadMore();
+  view.requests.at(-1).reject(new Error('locked'));
+  await next;
+  const failed = view.render();
+  assert.equal(failed.error, 'Failed to load transcripts');
+  assert.equal(failed.loadedCount, 1);
+  const reads = view.requests.length;
+  await failed.loadMore();
+  assert.equal(view.requests.length, reads, 'scrolling does not repeat a failed read');
+  const retried = failed.retry();
+  assert.equal(view.requests.length, reads + 1);
+  assert.equal(view.requests.at(-1).args.offset, 1, 'only the missing page is read again');
+  view.requests.at(-1).resolve(page([row('second')]));
+  await retried;
+  assert.equal(view.render().error, null);
+  assert.equal(view.render().loadedCount, 2);
+  view.unmount();
+});

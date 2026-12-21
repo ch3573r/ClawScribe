@@ -163,7 +163,8 @@ function homeRecovery(t, initialMeetings, scan) {
   } });
   t.after(() => { hooks.unmount(); globalThis.sessionStorage = previousStorage; });
   const timeouts = [];
-  t.mock.method(globalThis, 'setTimeout', callback => { timeouts.push(callback); });
+  t.mock.method(globalThis, 'setTimeout', callback => timeouts.push(callback));
+  t.mock.method(globalThis, 'clearTimeout', id => { if (id) timeouts[id - 1] = () => {}; });
   let recoverableMeetings = initialMeetings;
   let scanFailed = false;
   const check = async () => {
@@ -206,7 +207,7 @@ function homeRecovery(t, initialMeetings, scan) {
     }) },
   });
   const recovery = () => nodes(hooks.render(Home)).find(node => node.type === 'TranscriptRecovery').props;
-  return { recovery, storage, timeouts, routes, recoveryErrors };
+  return { recovery, storage, timeouts, routes, recoveryErrors, leave: hooks.unmount };
 }
 
 test('Home keeps recovery open for the next interrupted recording and clears its session flag after the last', async t => {
@@ -224,6 +225,22 @@ test('Home keeps recovery open for the next interrupted recording and clears its
   assert.equal(timeouts.length, 1);
   timeouts[0]();
   assert.deepEqual(routes, ['/meeting-details?id=second']);
+});
+
+test('leaving Home cancels the pending jump to a recovered meeting', async t => {
+  const early = homeRecovery(t, [{ meetingId: 'early' }]);
+  early.recovery();
+  const pending = early.recovery().onRecover('early');
+  early.leave();
+  await pending;
+  assert.equal(early.timeouts.length, 0, 'a recovery that ends after leaving plans no jump');
+  const { recovery, timeouts, routes, leave } = homeRecovery(t, [{ meetingId: 'only' }]);
+  recovery();
+  await recovery().onRecover('only');
+  assert.equal(timeouts.length, 1);
+  leave();
+  timeouts[0]();
+  assert.deepEqual(routes, []);
 });
 
 test('closing a failed recovery scan on Home keeps the dialog closed', async t => {

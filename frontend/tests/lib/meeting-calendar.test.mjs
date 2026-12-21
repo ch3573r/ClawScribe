@@ -183,6 +183,39 @@ test('sign-out clears cached Microsoft series events and ignores an in-flight Ho
   assert.deepEqual(Array.from(render().entries, entry => entry.event.id), [imported.id]);
 });
 
+test('a failed Microsoft calendar refresh keeps the known events', async t => {
+  const links = withStorage(t);
+  const hooks = createHookHarness();
+  const previousDocument = globalThis.document;
+  globalThis.document = new EventTarget();
+  t.after(() => hooks.unmount());
+  t.after(() => { globalThis.document = previousDocument; });
+  let refresh;
+  Object.assign(globalThis.window, { setInterval: run => { refresh = run; return 1; }, clearInterval() {} });
+  const known = event('known', {
+    start: new Date(Date.now() + 60_000).toISOString(), end: new Date(Date.now() + 120_000).toISOString(),
+  });
+  let reads = 0;
+  const { useUpcomingEvents } = loadTsModule('src/hooks/useUpcomingEvents.ts', {
+    react: hooks.react, sonner: {},
+    '@/lib/meetingCalendar': links,
+    '@/hooks/useICalendar': { useICalendar: () => ({ events: [], sources: [] }) },
+    '@/hooks/usePendingCalendar': { useNextCalendarChoice: links.getNextCalendarChoice },
+    '@/services/microsoftExportService': { microsoftExportService: {
+      connectionStatus: async () => ({ state: 'connected' }),
+      listCalendarEvents: async () => { if (++reads > 1) throw new Error('offline'); return [known]; },
+    } },
+  });
+  const ids = () => Array.from(hooks.render(useUpcomingEvents).entries, entry => entry.event.id);
+  ids();
+  await flush();
+  assert.deepEqual(ids(), ['known']);
+  refresh();
+  await flush();
+  assert.equal(reads, 2);
+  assert.deepEqual(ids(), ['known']);
+});
+
 test('starting one recording preserves an explicit choice made for the next recording during startup', t => {
   const links = withStorage(t);
   const first = links.calendarLinkFromEvent(event('first'));

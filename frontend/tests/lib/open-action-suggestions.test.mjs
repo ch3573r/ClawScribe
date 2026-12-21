@@ -29,6 +29,7 @@ function openActions(t, initialRows, { handle = async () => null, page: extra = 
   t.after(() => { board.unmount(); globalThis.window = previous; });
   const calls = [];
   const toasts = [];
+  let changed;
   let page = { rows: initialRows, series: [], hasMore: false, skippedMeetings: 0, exportHistoryUnavailable: 0, ...extra };
   const { OpenMeetingActions } = loadTsModule('src/components/Archive/OpenMeetingActions.tsx', {
     react: board.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
@@ -38,9 +39,10 @@ function openActions(t, initialRows, { handle = async () => null, page: extra = 
       success: message => toasts.push(['success', message]), error: message => toasts.push(['error', message]),
       info() {}, warning() {}, dismiss() {},
     } },
-    '@tauri-apps/api/event': { listen: async () => () => {} },
+    '@tauri-apps/api/event': { listen: async (_event, callback) => { changed = callback; return () => {}; } },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       calls.push([command, JSON.parse(JSON.stringify(args))]);
+      if (command === 'list_open_reviewed_actions' && page.failure) throw page.failure;
       return command === 'list_open_reviewed_actions' ? page : handle(command, args);
     } },
     ...Object.fromEntries(['button Button', 'checkbox Checkbox', 'date-input DateInput', 'input Input', 'label Label', 'page-section PageSection']
@@ -59,7 +61,7 @@ function openActions(t, initialRows, { handle = async () => null, page: extra = 
   });
   const tick = async () => { timers.splice(0).forEach(callback => callback()); await flush(); await flush(); };
   const lists = () => calls.filter(([command]) => command === 'list_open_reviewed_actions');
-  return { render, tick, calls, toasts, lists, setPage: next => { page = { ...page, ...next }; } };
+  return { change: () => changed(), render, tick, calls, toasts, lists, setPage: next => { page = { ...page, ...next }; } };
 }
 
 const button = (parts, label) => parts.find(node => node.type === 'Button' && text(node) === label);
@@ -330,4 +332,22 @@ test('the meeting dialog and Open actions share the exported wording', () => {
     assert.match(source, /exportedActionNotice\(/, file);
     assert.doesNotMatch(source, /Change or complete it there/, `${file} repeats the wording`);
   }
+});
+
+test('a failed quiet refresh keeps the rows; a failed filter change hides them', async t => {
+  const view = openActions(t, [row(saved('kept'))]);
+  view.render();
+  await view.tick();
+  assert.ok(view.render().row('kept'));
+  view.setPage({ failure: 'Could not read the actions.' });
+  view.change();
+  view.render();
+  await view.tick();
+  const { tree, row: find } = view.render();
+  assert.ok(find('kept'), 'the row and any edit open in it stay');
+  assert.match(tree.filter(node => node.props?.role === 'alert').map(text).join(' '), /Could not read/);
+  tree.find(node => node.type === 'Input').props.onChange({ target: { value: 'other' } });
+  view.render();
+  await view.tick();
+  assert.equal(view.render().row('kept'), undefined);
 });

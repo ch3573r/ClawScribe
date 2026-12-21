@@ -350,7 +350,7 @@ export default function MeetingsPage() {
             </div>
           )}
           {matchIds.length > 0 && <Button variant="outline" size="sm" className="mb-3" onClick={() => askAboutMatches({ ids: matchIds, project: projectFilter, from, to, question: query.trim(), notes: noteSelection.references(matchIds.flatMap(id => excerpts.get(id)?.saved ?? [])) })}>Ask about these results</Button>}
-          {!invalidDates && !searching && !searchError && (!hasQuery || visibleMeetings.length > 0 || (!results?.limited && !results?.saved_next)) && <PageSection className="min-w-0 rounded-lg border border-border bg-card shadow-sm" aria-label={hasQuery ? "Matching meetings" : "Saved meetings"}>
+          {!invalidDates && !searching && (!searchError || visibleMeetings.length > 0) && (!hasQuery || visibleMeetings.length > 0 || (!results?.limited && !results?.saved_next)) && <PageSection className="min-w-0 rounded-lg border border-border bg-card shadow-sm" aria-label={hasQuery ? "Matching meetings" : "Saved meetings"}>
             {hasQuery && visibleMeetings.length > 0 && <h2 className="border-b border-border px-6 py-3 text-sm font-semibold">Matching meetings</h2>}
             {visibleMeetings.length > 0 ? (
               <ArchiveMeetingRows
