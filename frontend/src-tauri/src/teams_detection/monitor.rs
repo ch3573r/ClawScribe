@@ -588,6 +588,25 @@ impl Tracker {
         true
     }
 
+    fn cancel_start(&mut self, call: &CallWindow, serial: u64) {
+        if let Some(observed) = self
+            .seen
+            .calls
+            .get_mut(&call.key)
+            .filter(|c| c.serial == serial)
+        {
+            observed.dismissed = true;
+            // An automatic retry stays armed while the next attempt is running.
+            if self
+                .retry
+                .as_ref()
+                .is_some_and(|retry| retry.key == call.key)
+            {
+                self.retry = None;
+            }
+        }
+    }
+
     /// The recording this call started is running; remember it for stopping.
     /// A recording started through Join and record (`joined`) is always
     /// stopped when its call ends; others only with automatic stop on.
@@ -898,7 +917,8 @@ async fn begin<R: Runtime>(
         StartOutcome::Busy => {
             tracker().start_deferred(&call, serial);
         }
-        StartOutcome::Failed { retryable: false } => {
+        StartOutcome::Cancelled | StartOutcome::Failed { retryable: false } => {
+            tracker().cancel_start(&call, serial);
             if let Some(id) = join_id {
                 join::cancel(app, &id);
             }
@@ -1618,6 +1638,26 @@ mod tests {
         let key = prompt.key.clone();
         let (call, serial, revision) = failing.confirm(&key).unwrap();
         assert!(failing.may_begin(&call, serial, revision, true, true));
+    }
+
+    #[test]
+    fn stop_during_an_automatic_retry_does_not_reopen_the_microphone() {
+        let mut tracker = Tracker::new(settings(Mode::Auto, false));
+        let revision = tracker.revision();
+        let scan = snapshot(&[meet()], &["9-a"], &[]);
+        let Decision::Start { call, serial } = tracker.observe(revision, Some(&scan), IDLE) else {
+            panic!()
+        };
+        assert!(tracker.retry_later(&call, serial, revision));
+        tracker.retry.as_mut().unwrap().not_before = Instant::now();
+        let Decision::Start { serial, .. } = tracker.observe(revision, Some(&scan), IDLE) else {
+            panic!()
+        };
+        tracker.cancel_start(&call, serial);
+        assert_eq!(
+            tracker.observe(revision, Some(&scan), IDLE),
+            Decision::Nothing
+        );
     }
 
     #[test]

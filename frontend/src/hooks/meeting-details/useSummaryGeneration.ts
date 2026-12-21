@@ -423,6 +423,11 @@ export function useSummaryGeneration({
     summaryError,
     isCheckingModels,
     jobUpdate,
+    clearFailedJob: () => {
+      setJobUpdate(null);
+      setSummaryStatus('completed');
+      setSummaryError(null);
+    },
     handleGenerateSummary,
     handleRegenerateSummary,
     handleRetryTranslation,

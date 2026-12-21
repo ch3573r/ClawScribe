@@ -1495,6 +1495,13 @@ impl CodexProviderConfig {
 }
 
 impl CodexAppServerProvider {
+    pub(super) fn custom_home_key(&self) -> Option<String> {
+        self.codex_home
+            .as_deref()
+            .map(codex_path_key)
+            .filter(|home| *home != codex_path_key(&default_isolated_codex_home()))
+    }
+
     pub fn new(config: CodexProviderConfig, app_server_binary: PathBuf) -> Result<Self, String> {
         let codex_home = config.effective_codex_home();
         if let Some(home) = &codex_home {
@@ -1953,7 +1960,12 @@ pub async fn codex_save_config<R: Runtime>(
     // The isolated profile folder is the one setting that names a place on disk:
     // it is created, and a `config.toml` is written in it. It must be a local
     // folder that is neither the user's own Codex profile nor a system folder.
-    let mut full = load_processing_config(&app).unwrap_or_default();
+    let _route = super::automatic::ROUTE_CHANGE_LOCK.lock().await;
+    // A validated save can repair unreadable settings, but cannot carry an
+    // approval or a custom-folder grant over from an unknown route.
+    let saved = load_processing_config(&app);
+    let repairing = saved.is_err();
+    let mut full = saved.unwrap_or_default();
     let mut config = config;
     let mut taken = None;
     if let Some(value) = config
@@ -1985,8 +1997,29 @@ pub async fn codex_save_config<R: Runtime>(
             taken = Some(grant);
         }
     }
+    let previous = normalize_codex_config(full.processing.codex);
     full.processing.codex = normalize_codex_config(config);
-    if let Err(error) = save_processing_config(&app, &full) {
+    let next = &full.processing.codex;
+    let changed = repairing
+        || previous.model.trim() != next.model.trim()
+        || previous
+            .effective_codex_home()
+            .as_deref()
+            .map(codex_path_key)
+            != next.effective_codex_home().as_deref().map(codex_path_key)
+        || previous
+            .codex_binary_path
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            != next.codex_binary_path.as_deref().unwrap_or_default().trim();
+    let approval = if changed {
+        super::automatic::invalidate_selected_provider(&app, super::llm_client::LLMProvider::Codex)
+            .await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = approval.and_then(|_| save_processing_config(&app, &full)) {
         if let Some(grant) = &taken {
             crate::file_grants::give_back(crate::file_grants::Purpose::CodexHome, grant);
         }

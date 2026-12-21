@@ -64,6 +64,7 @@ function MeetingDetailsContent() {
     };
     const subscriptions = [
       listen('retranscription-complete', refreshMeeting),
+      listen('transcript-text-edited', refreshMeeting),
       listen('transcript-files-synchronized', refreshMeeting),
       listen<AudioFinishedPayload>(AUDIO_FINISHED_EVENT, event => {
         if (!meetingId || event.payload?.meeting_id !== meetingId) return;
@@ -225,6 +226,19 @@ function MeetingDetailsContent() {
     summaryJob={summaryJob}
     subscribeToSummary={summaryUpdates.subscribe}
     refreshSummary={summaryUpdates.refresh}
+    onSummaryAdopted={(version, markdown, hasPrevious) => {
+      // Replace the failed snapshot before refreshing. A failed read keeps
+      // the last known content, which must now be the committed excerpts.
+      setSummaryView(previous => {
+        if (previous.snapshot?.recovery_version !== version) return previous;
+        const content = { markdown };
+        return {
+          snapshot: { status: 'completed', data: content, has_previous_result: hasPrevious },
+          content, contentKey: JSON.stringify(content),
+        };
+      });
+      summaryUpdates.refresh();
+    }}
     onMeetingUpdated={async () => {
       // Refetch meeting details to get updated title from backend
       await fetchMeetingDetails();

@@ -32,6 +32,7 @@ pub struct SummaryResponse {
     pub transcript_changed: Option<bool>,
     pub(crate) progress: Option<super::context_budget::ReductionProgress>,
     pub partial_notes: Option<String>,
+    pub recovery_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,6 +110,38 @@ pub async fn api_save_meeting_summary<R: Runtime>(
             Err("Could not save the meeting summary".into())
         }
     }
+}
+
+#[tauri::command]
+pub async fn api_adopt_partial_summary<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    version: String,
+    notes: String,
+    markdown: String,
+) -> Result<bool, String> {
+    let _install_guard = crate::updates::admit_work()?;
+    if markdown.trim().is_empty()
+        || markdown
+            .to_ascii_lowercase()
+            .contains("#clawscribe-source-")
+    {
+        return Err("No readable excerpt notes to save.".into());
+    }
+    super::processor::validate_saved_summary(&serde_json::json!({"markdown": markdown}))?;
+    let has_previous = SummaryProcessesRepository::adopt_partial(
+        state.db_manager.pool(),
+        &meeting_id,
+        &version,
+        &notes,
+        &markdown,
+    )
+    .await
+    .map_err(|_| "Could not save the recovered notes.")?
+    .ok_or("The recovered notes changed. Refresh the meeting and try again.")?;
+    let _ = app.emit(super::automatic::CHANGED_EVENT, &meeting_id);
+    Ok(has_previous)
 }
 
 #[tauri::command]
@@ -306,6 +339,9 @@ pub async fn api_get_summary<R: Runtime>(
 
     match SummaryProcessesRepository::get_summary_status_data(pool, &meeting_id).await {
         Ok(Some((process, partial_notes))) => {
+            let recovery_version = partial_notes
+                .as_ref()
+                .and_then(|_| SummaryProcessesRepository::recovery_version(&process));
             let (mut status, mut error) =
                 summary_job_status(&meeting_id, process.status, process.error);
 
@@ -351,6 +387,7 @@ pub async fn api_get_summary<R: Runtime>(
                     .map(|(generated, current)| generated != current),
                 progress: SummaryService::progress(&meeting_id),
                 partial_notes,
+                recovery_version,
                 has_previous_result: process.previous_result.is_some(),
                 status,
                 meeting_name,
@@ -375,6 +412,7 @@ pub async fn api_get_summary<R: Runtime>(
                 status: "idle".to_string(),
                 progress: None,
                 partial_notes: None,
+                recovery_version: None,
                 meeting_name,
                 meeting_id,
                 start: None,

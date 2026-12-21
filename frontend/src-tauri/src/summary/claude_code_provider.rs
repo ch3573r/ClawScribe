@@ -115,6 +115,17 @@ pub async fn claude_code_save_config<R: Runtime>(
     file.as_file()
         .sync_all()
         .map_err(|_| "Could not save Claude Code settings")?;
+    let _route = super::automatic::ROUTE_CHANGE_LOCK.lock().await;
+    // A validated replacement can also repair an unreadable saved config.
+    if !provider_from_data(&data)
+        .is_ok_and(|old| old.program_key() == config.program_path.as_deref())
+    {
+        super::automatic::invalidate_selected_provider(
+            &app,
+            super::llm_client::LLMProvider::ClaudeCode,
+        )
+        .await?;
+    }
     file.persist(config_path(&data))
         .map_err(|_| "Could not save Claude Code settings")?;
     Ok(config)
@@ -580,6 +591,14 @@ fn batch_argument(arg: &str) -> Result<String, String> {
 }
 
 impl ClaudeCodeProvider {
+    pub(super) fn program_key(&self) -> Option<&str> {
+        self.config
+            .program_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    }
+
     /// This provider, bound to the approved account for automatic notes.
     pub(crate) fn requiring_account(mut self, hash: &str) -> Self {
         self.required_account = Some(hash.to_owned());

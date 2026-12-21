@@ -36,7 +36,7 @@ function formatCachedTranscripts(transcripts: StoredTranscript[]) {
     id: t.id?.toString() || `${Date.now()}-${index}`,
     text: t.text,
     timestamp: t.timestamp,
-    sequence_id: t.sequenceId ?? t.sequence_id ?? index,
+    sequence_id: t.sequenceId ?? t.sequence_id,
     chunk_start_time: t.chunk_start_time,
     is_partial: t.is_partial ?? false,
     confidence: t.confidence,
@@ -167,6 +167,7 @@ export interface RecoveredMeeting {
 export interface RecoverOptions {
   /** Save the transcript without rebuilding the audio, after a failed attempt. */
   transcriptOnly?: boolean;
+  copyDraftAndUseDisk?: boolean;
 }
 
 export type ScanCoverage = Pick<DiskScan, 'truncated' | 'incomplete' | 'unreachableRoots'>;
@@ -274,7 +275,10 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
   const saveOfflineTranscript = useCallback(async (meetingId: string, fileCopy = false): Promise<OfflineTranscriptSaveResult> => {
     const candidate = currentCandidate(meetingId);
-    if (!candidate.folderUnverified) throw new Error('Check the recording again before saving the transcript.');
+    // A text export never resolves the candidate or changes the library.
+    if (!candidate.folderUnverified && !(fileCopy && candidate.source === 'browser' && !candidate.disk?.registeredMeetingId)) {
+      throw new Error('Check the recording again before saving the transcript.');
+    }
     let transcripts;
     try {
       transcripts = formatCachedTranscripts(await indexedDBService.getTranscripts(meetingId));
@@ -319,10 +323,15 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         transcripts: formatCachedTranscripts(await indexedDBService.getTranscripts(meetingId)),
       } : null;
       if (currentCandidate(meetingId) !== candidate) throw new Error('The recording list changed. Review the draft again.');
+      if (cached && options.copyDraftAndUseDisk) {
+        const saved = await invoke<boolean>('save_recovery_transcript_copy', { transcripts: cached.transcripts });
+        if (!saved) throw new Error('RECOVERY_TRANSCRIPT_CONFLICT');
+        if (currentCandidate(meetingId) !== candidate) throw new Error('The recording list changed. Review the draft again.');
+      }
       const recovered = await invoke<NativeRecoveryResult>('recover_interrupted_recording', {
         folder: folder ?? null,
         meetingTitle: metadata?.title ?? candidate.title,
-        cached,
+        cached: cached && options.copyDraftAndUseDisk ? { ...cached, useDiskAfterCopy: true } : cached,
         // Only sent when asked for, after an attempt to rebuild the audio failed.
         ...(options.transcriptOnly ? { transcriptOnly: true } : {}),
       });

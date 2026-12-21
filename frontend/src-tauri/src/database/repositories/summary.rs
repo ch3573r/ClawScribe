@@ -583,6 +583,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopting_current_excerpts_resolves_failure_without_inheriting_old_sources() {
+        let pool = crate::database::transcript_edits::tests::fixture().await;
+        let id = "review-test";
+        let revision = crate::summary::sources::prepare_snapshot(&pool, id, String::new(), true)
+            .await
+            .unwrap()
+            .revision
+            .unwrap();
+        type Repo = SummaryProcessesRepository;
+        Repo::create_or_reset_process(&pool, id).await.unwrap();
+        let old = serde_json::json!({"markdown":"Previous", "generation":{}, "summary_sources":[], "follow_up_email":"Old", "structured_meeting_output":{}});
+        Repo::update_process_completed(&pool, id, old.clone(), 1, 1.0)
+            .await
+            .unwrap();
+        Repo::create_or_reset_process(&pool, id).await.unwrap();
+        Repo::fail_with_partial(&pool, id, "Failed", revision, "Excerpt")
+            .await
+            .unwrap();
+        let failed = Repo::get_summary_data_for_meeting(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let version = Repo::recovery_version(&failed).unwrap();
+        for (key, text) in [("stale", "Excerpt"), (version.as_str(), "Wrong")] {
+            assert_eq!(
+                Repo::adopt_partial(&pool, id, key, text, "Excerpt")
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            Repo::adopt_partial(&pool, id, &version, "Excerpt", "Excerpt")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            Repo::adopt_partial(&pool, id, &version, "Excerpt", "Excerpt")
+                .await
+                .unwrap(),
+            None
+        );
+        let (saved, partial) = Repo::get_summary_status_data(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, "completed");
+        assert!(partial.is_none() && saved.error.is_none() && saved.metadata.is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved.previous_result.unwrap()).unwrap(),
+            old
+        );
+        let result: Value = serde_json::from_str(&saved.result.unwrap()).unwrap();
+        assert_eq!(result["markdown"], "Excerpt");
+        assert_eq!(result["transcript_content_revision"], revision);
+        assert!(result["user_edited_at"].is_string());
+        assert_eq!(result.as_object().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn full_and_partial_notes_follow_transcript_content_across_metadata_edits() {
         let pool = crate::database::transcript_edits::tests::fixture().await;
         let meeting = "review-test";
@@ -967,6 +1028,14 @@ impl SummaryProcessesRepository {
         pool: &SqlitePool,
         meeting_id: &str,
     ) -> Result<Option<(SummaryProcess, Option<String>)>, sqlx::Error> {
+        let mut conn = pool.acquire().await?;
+        Self::read_status(&mut conn, meeting_id).await
+    }
+
+    async fn read_status(
+        conn: &mut sqlx::SqliteConnection,
+        meeting_id: &str,
+    ) -> Result<Option<(SummaryProcess, Option<String>)>, sqlx::Error> {
         // Return notes, status, and revision validity from the same snapshot.
         // Legacy partials keep their original revision check until regenerated.
         let row = sqlx::query(r#"
@@ -982,7 +1051,7 @@ impl SummaryProcessesRepository {
             WHERE p.meeting_id = ? AND m.deleted_at IS NULL AND (m.id IS NOT NULL OR EXISTS (
                 SELECT 1 FROM transcript_chunks t WHERE t.meeting_id = p.meeting_id
             ))
-        "#).bind(meeting_id).fetch_optional(pool).await?;
+        "#).bind(meeting_id).fetch_optional(conn).await?;
         row.as_ref()
             .map(|row| {
                 Ok((
@@ -991,6 +1060,48 @@ impl SummaryProcessesRepository {
                 ))
             })
             .transpose()
+    }
+
+    pub(crate) fn recovery_version(process: &SummaryProcess) -> Option<String> {
+        let revision = process.current_content_revision?;
+        let started = process.start_time.unwrap_or(process.created_at);
+        Some(format!("{revision}:{}", started.to_rfc3339()))
+    }
+
+    /// Adoption replaces a result, unlike an editor save which inherits its sources.
+    pub(crate) async fn adopt_partial(
+        pool: &SqlitePool,
+        meeting: &str,
+        version: &str,
+        notes: &str,
+        markdown: &str,
+    ) -> Result<Option<bool>, sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some((process, Some(current))) = Self::read_status(&mut tx, meeting).await? else {
+            return Ok(None);
+        };
+        if current != notes || Self::recovery_version(&process).as_deref() != Some(version) {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let saved = serde_json::json!({
+            "markdown": markdown,
+            "transcript_content_revision": process.current_content_revision,
+            "user_edited_at": now.to_rfc3339(),
+        });
+        let has_previous = sqlx::query_scalar::<_, bool>(r#"
+            UPDATE summary_processes SET
+                previous_result = CASE WHEN TRIM(result) NOT IN ('', 'null', '{}') THEN result ELSE previous_result END,
+                previous_result_at = CASE WHEN TRIM(result) NOT IN ('', 'null', '{}') THEN updated_at ELSE previous_result_at END,
+                status = 'completed', result = ?, updated_at = ?, end_time = ?, error = NULL,
+                metadata = NULL, result_backup = NULL, result_backup_timestamp = NULL,
+                automatic_origin = NULL, automatic_request_fingerprint = NULL, automatic_resume_attempted = 0,
+                chunk_count = 0, processing_time = 0
+            WHERE meeting_id = (SELECT id FROM active_meetings WHERE id = ?)
+            RETURNING previous_result IS NOT NULL
+        "#).bind(saved.to_string()).bind(now).bind(now).bind(meeting).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(has_previous)
     }
 
     pub(crate) async fn can_start_automatic_process(

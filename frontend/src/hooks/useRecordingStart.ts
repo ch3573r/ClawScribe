@@ -25,10 +25,14 @@ export const DEVICE_PREFERENCES_UNAVAILABLE = 'recording_device_preferences_unav
 export const START_REQUEST_EXPIRED = 'recording_request_expired';
 export const START_BUSY = 'recording_start_busy';
 
+function startWasStopped(message: string) {
+  return message === 'recording_start_cancelled' || message === 'recording_start_stopping';
+}
+
 export function reportStartFailure(error: unknown): void {
   const message = startErrorText(error);
   const modelFailure = liveModelStartFailure(error);
-  if (message === START_REQUEST_EXPIRED) return;
+  if (message === START_REQUEST_EXPIRED || startWasStopped(message)) return;
   if (message === START_BUSY) {
     toast.info('Recording is busy. During a save, choose Start after saving to record again.');
     return;
@@ -106,6 +110,12 @@ export function useStartRecordingSession(setIsMeetingActive?: (active: boolean) 
       }).catch(() => {});
       return sessionId;
     } catch (error) {
+      const message = startErrorText(error);
+      if (startWasStopped(message)) {
+        // A published prefix already belongs to the native stop/save lifecycle.
+        if (message === 'recording_start_cancelled') setStatus(RecordingStatus.IDLE);
+        throw error;
+      }
       setStatus(RecordingStatus.ERROR, 'Could not start the recording.');
       // A delayed retry requires a new native request and fresh call evidence.
       if (!requestId) {
@@ -134,6 +144,7 @@ export function useRecordingStart(setIsMeetingActive: (active: boolean) => void)
     try {
       return await start('home_page', undefined, title);
     } catch (error) {
+      if (startWasStopped(startErrorText(error))) return;
       if (error === START_BUSY) reportStartFailure(error);
       if (!liveModelStartFailure(error) && error !== START_BUSY) throw error;
     }

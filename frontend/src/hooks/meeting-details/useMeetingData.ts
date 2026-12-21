@@ -70,6 +70,17 @@ export function useMeetingData({ meeting, summaryData, summaryJob }: UseMeetingD
     await draft.flush();
     if (!draft.dirty()) setAiSummary(summary);
   }, [draft, handleSummaryDraft]);
+  const adoptRecovery = useCallback(async (notes: string, version: string, markdown: string) => {
+    if (restoring.current) throw new Error('A summary change is still saving.');
+    restoring.current = true;
+    setIsRestoring(true);
+    try {
+      await draft.drain();
+      const hasPrevious = await invoke<boolean>('api_adopt_partial_summary', { meetingId: meeting.id, version, notes, markdown });
+      if (!draft.edits.summary) setSummaryRevision(value => value + 1);
+      return hasPrevious;
+    } finally { restoring.current = false; setIsRestoring(false); }
+  }, [draft, meeting.id]);
   const flushPendingChanges = useCallback(() => draft.drain(), [draft]);
   const saveAllChanges = useCallback(async () => {
     if (manualSave.current) return;
@@ -104,6 +115,6 @@ export function useMeetingData({ meeting, summaryData, summaryJob }: UseMeetingD
     setMeetingTitle, setIsEditingTitle, setAiSummary,
     handleTitleChange, handleSummaryChange, handleSummaryDraft, handleSaveSummary,
     handleSaveMeetingTitle: flushPendingChanges, flushPendingChanges, saveAllChanges,
-    updateMeetingTitle, restorePreviousSummary,
+    updateMeetingTitle, restorePreviousSummary, adoptRecovery,
   };
 }

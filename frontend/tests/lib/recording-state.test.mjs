@@ -17,7 +17,7 @@ function createView(delaySubscriptions = false, snapshotOverride) {
   for (const name of ['Started', 'Stopped', 'Paused', 'Resumed']) {
     service[`onRecording${name}`] = callback => {
       callbacks[name] = name === 'Started'
-        ? (mode, sessionId, generation = recordingGeneration(sessionId)) => callback(mode, sessionId, generation)
+        ? (mode, sessionId, generation = recordingGeneration(sessionId), metadata) => callback(mode, sessionId, generation, metadata)
         : name === 'Stopped'
           ? payload => callback(payload ? {
             ...payload, recording_generation: payload.recording_generation ?? recordingGeneration(payload.session_id),
@@ -174,6 +174,23 @@ test('elapsed ticks update the clock without changing the lifecycle context valu
     view.callbacks.Stopped({ session_id: 'session-current', library_save_failed: false });
     assert.equal(view.renderProviders().children.value, 0);
   } finally { view.unmount(); }
+});
+
+test('a stopped startup prefix takes ownership without checking for a live session', async t => {
+  let checks = 0;
+  const view = createView(false, async () => { checks++; throw new Error('Already stopping'); });
+  t.after(() => view.unmount());
+  view.render();
+  await flush();
+  view.render().setStatus('starting');
+  view.callbacks['recording-start-stopping']();
+  assert.match(view.render().statusMessage, /Stopping/);
+  view.callbacks.Started('live', 'session-current', '2', { startup_stopping: true });
+  await flush();
+  assert.equal(checks, 0);
+  assert.equal(view.render().isStopping, true);
+  view.callbacks.Stopped({ session_id: 'session-current', library_save_failed: false });
+  assert.equal(view.render().status, 'idle');
 });
 
 test('a native stop shows progress until the matching library commit and ignores late progress', async () => {

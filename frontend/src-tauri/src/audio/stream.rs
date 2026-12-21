@@ -441,9 +441,11 @@ impl AudioStream {
         );
 
         // Build the appropriate stream based on sample format
-        let stream = Self::build_stream(&cpal_device, &config, state, capture)?;
+        state.check_startup()?;
+        let stream = Self::build_stream(&cpal_device, &config, state.clone(), capture)?;
 
-        // Start the stream
+        // A Stop can also arrive while the driver is building the stream.
+        state.check_startup()?;
         stream.play()?;
         info!(
             "CPAL stream started for device: {}",
@@ -471,12 +473,14 @@ impl AudioStream {
 
         // Create Core Audio capture
         info!("🔊 Stream: Calling CoreAudioCapture::new()...");
+        state.check_startup()?;
         let capture_impl = CoreAudioCapture::new().map_err(|e| {
             error!("❌ Stream: CoreAudioCapture::new() failed: {}", e);
             anyhow::anyhow!("Failed to create Core Audio capture: {}", e)
         })?;
 
         info!("✅ Stream: CoreAudioCapture created, calling stream()...");
+        state.check_startup()?;
         let core_stream = capture_impl.stream().map_err(|e| {
             error!("❌ Stream: capture_impl.stream() failed: {}", e);
             anyhow::anyhow!("Failed to create Core Audio stream: {}", e)
@@ -719,6 +723,7 @@ impl AudioStreamManager {
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
         mut first_source_started: impl FnMut(),
     ) -> Result<()> {
+        self.state.check_startup()?;
         let microphone_first = microphone_device.is_some();
         if let Some(device) = microphone_device {
             self.start_source(device, DeviceType::Microphone, recording_sender.clone())
@@ -727,11 +732,18 @@ impl AudioStreamManager {
         }
 
         if let Some(device) = system_device {
+            if self.state.startup_stopped() && microphone_first {
+                return Ok(()); // Drain the microphone prefix, don't open another source.
+            }
             if self
                 .start_source(device.clone(), DeviceType::System, recording_sender)
                 .await
                 .is_err()
             {
+                if self.state.startup_stopped() && microphone_first {
+                    return Ok(());
+                }
+                self.state.check_startup()?;
                 self.state.mark_source_missing(device, DeviceType::System);
                 self.state.report_warning(
                     "Could not capture system audio from the selected output. Retry the connection or choose a different output for your next recording.",

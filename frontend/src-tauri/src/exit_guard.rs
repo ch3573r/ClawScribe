@@ -135,7 +135,17 @@ pub fn handle_exit_request<R: Runtime>(
     code: Option<i32>,
     prevent_exit: impl FnOnce(),
 ) -> bool {
-    let decision = gate().request(code, crate::audio::recording_commands::capture_active());
+    use crate::audio::recording_commands::{capture_active, is_starting};
+    let decision = {
+        let mut gate = gate();
+        // Read starting first: activation publishes capture before clearing it.
+        let decision = gate.request(code, is_starting() || capture_active());
+        if decision == ExitDecision::Allow {
+            // Close admission even when Quit wins the race with a fresh Start.
+            gate.state = GateState::Released;
+        }
+        decision
+    };
     match decision {
         ExitDecision::Allow => false,
         ExitDecision::Defer => {

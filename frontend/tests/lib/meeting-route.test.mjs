@@ -33,7 +33,7 @@ function createView({ fromRecording = false, outcome = null } = {}) {
     } },
     '@tauri-apps/api/core': { invoke(command, args) {
       calls.push({ command, args });
-      if (command === 'get_recording_outcome') return Promise.resolve(outcome);
+      if (command === 'get_recording_outcome') return Promise.resolve(outcome && { ...outcome });
       if (command === 'api_get_summary') {
         const request = deferred();
         summaries.set(args.meetingId, request);
@@ -129,6 +129,23 @@ test('a restored meeting with a successful recording outcome and no folder has n
   await flush();
   assert.equal(view.content().meeting.folder_path, undefined);
   assert.equal(view.render().props.children.some(child => child?.props?.role === 'alert'), false);
+});
+
+test('restoring a transcript refreshes the completeness warning in the open meeting', async t => {
+  const outcome = { transcription_incomplete: false };
+  const view = createView({ outcome });
+  t.after(view.unmount);
+  view.render();
+  view.loadMetadata();
+  await flush();
+  const warning = () => view.render().props.children.some(child => child?.props?.role === 'alert');
+  assert.equal(warning(), false);
+  for (const incomplete of [true, false]) {
+    outcome.transcription_incomplete = incomplete;
+    view.emit('transcript-text-edited', { meeting_id: 'first' });
+    await flush();
+    assert.equal(warning(), incomplete);
+  }
 });
 
 test('a summary that arrives after navigation cannot appear in or overwrite the next meeting', async () => {

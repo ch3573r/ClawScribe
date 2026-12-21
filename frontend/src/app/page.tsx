@@ -147,7 +147,7 @@ export default function Home() {
   }, [recoverableMeetings, recoveryScanFailed, recoveryScanCoverage]);
 
   // Handle recovery with toast notifications and navigation
-  const handleRecovery = async (meetingId: string, options?: { transcriptOnly?: boolean }) => {
+  const handleRecovery = async (meetingId: string, options?: import('@/hooks/useTranscriptRecovery').RecoverOptions) => {
     const result = await recoverMeeting(meetingId, options);
 
     if (result.success) {

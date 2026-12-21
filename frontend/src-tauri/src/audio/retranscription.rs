@@ -1766,6 +1766,8 @@ mod tests {
     #[tokio::test]
     async fn restore_after_a_completed_publication_returns_the_previous_provenance() {
         let (pool, folder) = publication_fixture().await;
+        sqlx::query("INSERT INTO recording_outcomes (meeting_id, transcription_incomplete) VALUES ('review-test', 1) ON CONFLICT(meeting_id) DO UPDATE SET transcription_incomplete = 1")
+            .execute(&pool).await.unwrap();
         std::fs::write(
             folder.path().join("metadata.json"),
             serde_json::json!({
@@ -1822,6 +1824,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(outcome.capture_incomplete && !outcome.recording_files_incomplete);
+        assert!(outcome.transcription_incomplete);
         let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts")
             .fetch_one(&pool)
             .await
@@ -1831,6 +1834,10 @@ mod tests {
         // Restoring again returns to the newer settings, not to a guess.
         restore(&pool, "review-test", &roots).await.unwrap();
         sync(&pool, "review-test", &roots).await.unwrap();
+        let outcome = super::super::outcome::RecordingOutcome::read(folder.path())
+            .unwrap()
+            .unwrap();
+        assert!(!outcome.transcription_incomplete && outcome.capture_incomplete);
         let metadata = recorded_metadata(folder.path());
         assert_eq!(metadata["transcription_provider"], "localWhisper");
         assert_eq!(metadata["transcription_model"], "tiny");

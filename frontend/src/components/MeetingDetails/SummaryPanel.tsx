@@ -82,6 +82,7 @@ interface SummaryPanelProps {
   onPromptChange: (value: string) => void;
   onPromptBlur: () => void;
   onSaveSummary: (summary: EditorSummary) => Promise<void>;
+  onAdoptRecovery: (notes: string, version: string, markdown: string) => Promise<void>;
   onSummaryChange: (summary: Summary) => void;
   summaryError: string | null;
   jobSnapshot: SummaryJobSnapshot | null;
@@ -134,6 +135,7 @@ export function SummaryPanel({
   onStopGeneration,
   customPrompt, contextLoading, onPromptChange, onPromptBlur,
   onSaveSummary,
+  onAdoptRecovery,
   onSummaryChange,
   summaryError,
   jobSnapshot,
@@ -173,7 +175,7 @@ export function SummaryPanel({
   const [findMatches, setFindMatches] = useState<Range[]>([]);
   const [activeFindIndex, setActiveFindIndex] = useState(0);
   const scrollForQueryRef = useRef<string | null>(null);
-  const [recoveryCandidate, setRecoveryCandidate] = useState<string | null>(null);
+  const [recoveryCandidate, setRecoveryCandidate] = useState<{ notes: string; version: string } | null>(null);
   const [appliedRecovery, setAppliedRecovery] = useState<string | null>(null);
   const [savingRecovery, setSavingRecovery] = useState(false);
   const [recoveryError, setRecoveryError] = useState('');
@@ -314,16 +316,19 @@ export function SummaryPanel({
     : null;
   const generationDisabled = contextLoading || isModelConfigLoading || checkingModels || savingRecovery;
   const recoveredNotes = jobState === 'failed' ? jobSnapshot?.partial_notes : null;
-  const canUseRecovery = !isSummaryLoading && !checkingModels && !isSaving && Boolean(recoveredNotes);
+  const recoveryVersion = jobSnapshot?.recovery_version;
+  const canUseRecovery = !isSummaryLoading && !checkingModels && !isSaving && Boolean(recoveredNotes && recoveryVersion);
+  const currentRecovery = recoveryCandidate?.notes === recoveredNotes && recoveryCandidate?.version === recoveryVersion;
 
   const applyRecoveredNotes = async () => {
-    if (!canUseRecovery || !recoveryCandidate || recoveryCandidate !== recoveredNotes || recoveryPending.current) return;
+    if (!canUseRecovery || !recoveryCandidate || !currentRecovery || recoveryPending.current) return;
     recoveryPending.current = true;
     setSavingRecovery(true);
     setRecoveryError('');
     try {
-      await onSaveSummary(recoveredSummary(recoveryCandidate));
-      setAppliedRecovery(recoveryCandidate);
+      const { notes, version } = recoveryCandidate;
+      await onAdoptRecovery(notes, version, recoveredSummary(notes).markdown ?? '');
+      setAppliedRecovery(version);
       setRecoveryCandidate(null);
       toast.success('Recovered notes saved as summary');
     } catch {
@@ -627,8 +632,8 @@ export function SummaryPanel({
                 <h3 className="text-sm font-semibold">Recovered excerpt notes</h3>
                 <div className="flex flex-wrap gap-1">
                   <Button variant="ghost" size="sm" onClick={() => void copyRecoveredNotes()}>Copy</Button>
-                  {appliedRecovery !== recoveredNotes && <Button ref={recoveryButton} variant="outline" size="sm" disabled={!canUseRecovery || savingRecovery}
-                    onClick={() => { setRecoveryError(''); setRecoveryCandidate(recoveredNotes); }}>Use as summary</Button>}
+                  {recoveryVersion && appliedRecovery !== recoveryVersion && <Button ref={recoveryButton} variant="outline" size="sm" disabled={!canUseRecovery || savingRecovery}
+                    onClick={() => { setRecoveryError(''); setRecoveryCandidate({ notes: recoveredNotes, version: recoveryVersion }); }}>Use as summary</Button>}
                 </div>
               </div>
               <p className="my-2 text-xs text-muted-foreground">These notes cover the excerpts that finished.</p>
@@ -650,7 +655,7 @@ export function SummaryPanel({
           {recoveryError && <p role="alert" className="text-sm text-destructive">{recoveryError}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={savingRecovery} onClick={() => setRecoveryCandidate(null)}>Cancel</Button>
-            <Button type="button" disabled={!canUseRecovery || savingRecovery || recoveryCandidate !== recoveredNotes}
+            <Button type="button" disabled={!canUseRecovery || savingRecovery || !currentRecovery}
               onClick={() => void applyRecoveredNotes()}>{savingRecovery ? 'Saving…' : 'Use as summary'}</Button>
           </DialogFooter>
         </DialogContent>

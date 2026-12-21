@@ -22,6 +22,7 @@ const TITLE_LIMIT: usize = 60;
 pub enum RecordingState {
     Stopped,
     Starting,
+    Cancelling,
     Recording,
     Pausing,
     Paused,
@@ -121,13 +122,14 @@ pub(crate) fn recording_intent_handler<R: Runtime>(
         if handle_saving_intent(&app_clone, want_recording) {
             return;
         }
+        let native_start = crate::audio::recording_commands::is_starting();
         let recording = crate::is_recording().await;
-        let starting = crate::start_request::is_pending();
+        let starting = native_start || crate::start_request::is_pending();
         if want_recording == Some(recording || starting) {
             log::info!("Recording request ignored: state already matches");
             return;
         }
-        if recording {
+        if recording || (native_start && want_recording == Some(false)) {
             stop_active_recording(&app_clone, "Tray toggle").await;
         } else if starting {
             log::info!("Recording request ignored: a start is already under way");
@@ -186,7 +188,7 @@ async fn request_start<R: Runtime>(app: &AppHandle<R>, source: StartSource) {
             );
             update_tray_menu_async(app).await;
         }
-        Some(StartOutcome::Started { .. }) => {}
+        Some(StartOutcome::Started { .. } | StartOutcome::Cancelled) => {}
         Some(StartOutcome::Busy) => {
             if matches!(source, StartSource::AfterSave { .. }) {
                 queued_start_failed(app);
@@ -214,7 +216,14 @@ async fn request_start<R: Runtime>(app: &AppHandle<R>, source: StartSource) {
 /// Stops and saves through the same native command as the Stop button.
 async fn stop_active_recording<R: Runtime>(app: &AppHandle<R>, origin: &str) {
     // Immediately show the stopping state.
-    set_tray_state(app, RecordingState::Stopping);
+    set_tray_state(
+        app,
+        if crate::audio::recording_commands::is_starting() {
+            RecordingState::Cancelling
+        } else {
+            RecordingState::Stopping
+        },
+    );
     log::info!("{origin}: stopping recording...");
 
     let stop_result = crate::audio::recording_commands::stop_recording(app.clone()).await;
@@ -282,8 +291,6 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     if crate::audio::recording_commands::is_stopping() {
         return;
     }
-    // Immediately show stopping state
-    set_tray_state(app, RecordingState::Stopping);
 
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -327,6 +334,9 @@ pub fn set_tray_state<R: Runtime>(app: &AppHandle<R>, state: RecordingState) {
 /// The recorder's own state, read without logging. A start the core has asked
 /// the window for counts as starting until capture runs or the request ends.
 async fn get_current_recording_state() -> RecordingState {
+    if crate::audio::recording_commands::startup_stopping() {
+        return RecordingState::Cancelling;
+    }
     if crate::audio::recording_commands::is_stopping() {
         return RecordingState::Stopping;
     }
@@ -405,12 +415,24 @@ fn build_menu<R: Runtime>(
                     );
                 }
             }
-            RecordingState::Starting => {
+            RecordingState::Cancelling => {
                 builder = builder.item(
-                    &MenuItemBuilder::new("🔄 Starting Recording...")
+                    &MenuItemBuilder::new("Stopping recording…")
                         .enabled(false)
                         .build(app)?,
                 );
+            }
+            RecordingState::Starting => {
+                builder = builder.item(
+                    &MenuItemBuilder::new("Starting recording…")
+                        .enabled(false)
+                        .build(app)?,
+                );
+                if crate::audio::recording_commands::is_starting() {
+                    builder = builder.item(
+                        &MenuItemBuilder::with_id("stop_recording", "Stop recording").build(app)?,
+                    );
+                }
             }
             RecordingState::Recording => {
                 builder = builder
@@ -530,6 +552,8 @@ const LIFECYCLE_SAFETY_CHECK: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrayView {
     state: RecordingState,
+    // A pending UI request and a stoppable native start share the same label.
+    native_start: bool,
     /// Recording time without pauses, in whole minutes.
     minutes: Option<u64>,
     title: Option<String>,
@@ -599,7 +623,9 @@ async fn lifecycle_loop<R: Runtime>(app: AppHandle<R>) {
             view.state == RecordingState::Stopping,
         ));
         if shown.as_ref() != Some(&view) {
-            let state_changed = shown.as_ref().map_or(true, |old| old.state != view.state);
+            let state_changed = shown.as_ref().map_or(true, |old| {
+                old.state != view.state || old.native_start != view.native_start
+            });
             let prompt_changed = shown
                 .as_ref()
                 .map_or(false, |old| old.prompt != view.prompt);
@@ -651,6 +677,8 @@ async fn read_view() -> (TrayView, Option<Instant>) {
     (
         TrayView {
             state,
+            native_start: state == RecordingState::Starting
+                && crate::audio::recording_commands::is_starting(),
             minutes,
             title,
             prompt: crate::teams_detection::monitor::pending_prompt(),
@@ -682,7 +710,10 @@ fn icon_for<R: Runtime>(app: &AppHandle<R>, state: RecordingState) -> Option<Ima
             Some(Badge::Recording)
         }
         RecordingState::Paused => Some(Badge::Paused),
-        RecordingState::Stopped | RecordingState::Starting | RecordingState::Stopping => None,
+        RecordingState::Stopped
+        | RecordingState::Starting
+        | RecordingState::Cancelling
+        | RecordingState::Stopping => None,
     };
     Some(match badge {
         Some(badge) => {
@@ -747,6 +778,7 @@ fn tooltip_text(view: &TrayView) -> String {
     let mut text = match view.state {
         RecordingState::Stopped => APP_NAME.to_string(),
         RecordingState::Starting => format!("{APP_NAME}: starting recording"),
+        RecordingState::Cancelling => format!("{APP_NAME}: stopping recording"),
         RecordingState::Recording | RecordingState::Pausing | RecordingState::Resuming => {
             match view.minutes {
                 Some(minutes) => format!("{APP_NAME}: recording, {}", elapsed_text(minutes)),
@@ -854,6 +886,7 @@ mod tests {
     fn view(state: RecordingState, minutes: Option<u64>, title: Option<&str>) -> TrayView {
         TrayView {
             state,
+            native_start: false,
             minutes,
             title: title.map(str::to_string),
             prompt: None,

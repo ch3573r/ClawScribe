@@ -53,7 +53,7 @@ struct RecordingLifecycle {
     // over a replacement session.
     recording_epoch: std::sync::atomic::AtomicU64,
     live_transcription: AtomicBool,
-    recording_job: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    recording_job: Mutex<Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
     recording_manager: Mutex<Option<RecordingManager>>,
     transcription_task: Mutex<Option<transcription::TranscriptionTask>>,
     active_capture: Mutex<Option<ActiveRecording>>,
@@ -103,17 +103,12 @@ mod stop_tests {
     }
 
     #[test]
-    fn a_stop_that_waited_behind_a_stop_that_gave_up_takes_over() {
-        // Did not wait: always goes on to its own checks.
-        assert!(stop_should_continue(false, false, 3, 3));
-        assert!(stop_should_continue(false, true, 3, 3));
-        // Waited and the first Stop finished the recording: nothing to do.
-        assert!(!stop_should_continue(true, false, 3, 3));
-        // Waited and the first Stop gave up: the same recording still runs, so this Stop takes over.
-        assert!(stop_should_continue(true, true, 3, 3));
-        // Waited and a different recording has started since: never touched.
-        assert!(!stop_should_continue(true, true, 3, 4));
-        assert!(!stop_should_continue(true, false, 3, 4));
+    fn stop_only_takes_over_the_same_active_epoch() {
+        // Failed Start or completed Stop: nothing to take over, even without waiting.
+        assert!(!stop_should_continue(false, 3, 3));
+        assert!(stop_should_continue(true, 3, 3));
+        assert!(!stop_should_continue(true, 3, 4));
+        assert!(!stop_should_continue(false, 3, 4));
     }
     #[tokio::test]
     async fn shared_start_preparation_binds_fresh_producer_ids_and_owned_failure_cleanup() {
@@ -373,13 +368,78 @@ async fn claiming_and_releasing_starting_state_wakes_the_tray() {
         .unwrap();
 }
 
-struct StartingState;
+// A Stop arriving before activation belongs to this attempt, even if it fails
+// and a replacement starts before the waiter is scheduled again.
+#[derive(Default)]
+struct StartAttempt {
+    capture: Arc<RecordingState>,
+    changed: tokio::sync::Notify,
+    settled_epoch: Mutex<Option<u64>>,
+}
+
+impl StartAttempt {
+    fn request_stop(&self) {
+        self.capture.stop_startup();
+        self.changed.notify_waiters();
+    }
+
+    async fn settled(&self) -> u64 {
+        loop {
+            let changed = self.changed.notified();
+            if let Some(epoch) = *self.settled_epoch.lock().unwrap_or_else(|e| e.into_inner()) {
+                return epoch;
+            }
+            changed.await;
+        }
+    }
+
+    async fn stop_requested(&self) {
+        let changed = self.changed.notified();
+        if !self.capture.startup_stopped() {
+            changed.await;
+        }
+    }
+}
+
+static START_ATTEMPT: Mutex<Option<Arc<StartAttempt>>> = Mutex::new(None);
+struct StartingState(Arc<StartAttempt>);
+pub(crate) fn startup_stopping() -> bool {
+    START_ATTEMPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|attempt| attempt.capture.startup_stopped())
+}
+
 impl StartingState {
+    fn finish(self, result: Result<String, String>) -> Result<String, String> {
+        let attempt = self.0.clone();
+        // Stop records its intent under the same lock Drop uses to retire this
+        // attempt. Even a concurrent driver error must not rearm call detection.
+        drop(self);
+        if attempt.capture.startup_stopped() {
+            return Err(if result.is_ok() {
+                crate::start_request::STOPPING
+            } else {
+                crate::start_request::CANCELLED
+            }
+            .into());
+        }
+        result
+    }
+
     fn claim() -> Result<Self, String> {
-        if capture_active() || RECORDING.is_starting.swap(true, Ordering::AcqRel) {
+        let mut slot = START_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+        if capture_active() || slot.is_some() {
             return Err("Recording already in progress".into());
         }
-        let guard = Self;
+        RECORDING.is_starting.store(true, Ordering::Release);
+        let guard = Self(Arc::default());
+        *slot = Some(guard.0.clone());
+        drop(slot);
+        if crate::exit_guard::exit_in_progress() {
+            return Err("The app is closing.".into());
+        }
         #[cfg(windows)]
         crate::windows_lifecycle::begin_start()?;
         crate::tray::wake_lifecycle();
@@ -388,7 +448,16 @@ impl StartingState {
 }
 impl Drop for StartingState {
     fn drop(&mut self) {
+        let mut slot = START_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .0
+            .settled_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(recording_epoch());
+        *slot = None;
         RECORDING.is_starting.store(false, Ordering::Release);
+        drop(slot);
+        self.0.changed.notify_waiters();
         #[cfg(windows)]
         crate::windows_lifecycle::start_settled();
         crate::tray::wake_lifecycle();
@@ -580,19 +649,10 @@ async fn acquire_stop_owner(
     }
 }
 
-/// Whether a Stop that has the lock should go on. One that did not wait always
-/// does. One that waited goes on only if the recording it was asked to stop is
-/// still running: the Stop it waited for may have finished it (nothing left to
-/// do, so report "not stopped by this call") or may have given up (the
-/// recording is still running, so this Stop takes over). A recording that
-/// started in between is never touched.
-fn stop_should_continue(
-    waited: bool,
-    recording_now: bool,
-    epoch_at_request: u64,
-    epoch_now: u64,
-) -> bool {
-    !waited || (recording_now && epoch_at_request == epoch_now)
+/// Activation publishes the epoch before the active flag. Read active first
+/// even for uncontended Stops, so a failed start cannot admit a replacement.
+fn stop_should_continue(recording_now: bool, epoch_at_request: u64, epoch_now: u64) -> bool {
+    recording_now && epoch_at_request == epoch_now
 }
 pub(crate) fn active_bookmark_session() -> Option<String> {
     let guard = RECORDING.active_capture.lock().ok()?;
@@ -648,15 +708,19 @@ const EARLY_MODEL_VALIDATION_WAIT: std::time::Duration = std::time::Duration::fr
 async fn begin_model_validation<R: Runtime>(
     app: &AppHandle<R>,
     transcribes: bool,
+    job: Arc<tokio::sync::OwnedSemaphorePermit>,
+    lifecycle: Arc<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Option<ModelValidation>, LiveModelFailure> {
     if !transcribes {
         return Ok(None);
     }
     let task_app = app.clone();
-    let mut task =
-        tokio::spawn(
-            async move { transcription::validate_transcription_model_ready(&task_app).await },
-        );
+    let mut task = tokio::spawn(async move {
+        // A timeout or stream-start failure detaches the loader. Keep
+        // both permits until the actual load has returned.
+        let _ownership = (job, lifecycle);
+        transcription::validate_transcription_model_ready(&task_app).await
+    });
     match tokio::time::timeout(EARLY_MODEL_VALIDATION_WAIT, &mut task).await {
         Ok(finished) => finished
             .map_err(|_| LiveModelFailure::LoadFailed)?
@@ -665,11 +729,115 @@ async fn begin_model_validation<R: Runtime>(
     }
 }
 
-async fn finish_model_validation(pending: Option<ModelValidation>) -> Result<(), LiveModelFailure> {
-    match pending {
-        Some(task) => task.await.map_err(|_| LiveModelFailure::LoadFailed)?,
-        None => Ok(()),
+async fn finish_model_validation(
+    pending: Option<ModelValidation>,
+    attempt: &StartAttempt,
+    saves_audio: bool,
+    manager: &mut RecordingManager,
+) -> Result<(), LiveModelFailure> {
+    let Some(mut task) = pending else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        finished = &mut task => finished.map_err(|_| LiveModelFailure::LoadFailed)?,
+        _ = attempt.stop_requested() => {
+            if saves_audio {
+                return Err(LiveModelFailure::LoadFailed);
+            }
+            // Admission is already closed. Release the devices during the grace
+            // period; the normal Stop owner will drain only the captured prefix.
+            let mut streams = manager.take_streams();
+            let release = tokio::task::spawn_blocking(move || streams.stop_streams());
+            let (released, model) = tokio::join!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), release),
+                tokio::time::timeout(std::time::Duration::from_secs(60), task),
+            );
+            if !matches!(released, Ok(Ok(Ok(())))) {
+                warn!("An audio device did not release cleanly during startup");
+            }
+            model
+                .map_err(|_| LiveModelFailure::LoadFailed)?
+                .map_err(|_| LiveModelFailure::LoadFailed)?
+        }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stop_during_model_load_waits_for_settlement_not_the_loader() {
+    let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+    let starting = StartingState::claim().unwrap();
+    let attempt = starting.0.clone();
+    let mut manager = RecordingManager::with_state(attempt.capture.clone());
+    manager.get_state().start_recording().unwrap();
+    let waiter = attempt.clone();
+    let stop = tokio::spawn(async move {
+        waiter.request_stop();
+        waiter.settled().await
+    });
+    let (release, held) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        held.await.unwrap();
+        Ok(())
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        finish_model_validation(Some(task), &attempt, true, &mut manager),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(!stop.is_finished());
+    assert_eq!(
+        starting.finish(Ok("prefix".into())).unwrap_err(),
+        crate::start_request::STOPPING
+    );
+    assert_eq!(stop.await.unwrap(), recording_epoch());
+    release.send(()).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn startup_stop_blocks_device_open_and_freezes_transcript_only_capture() {
+    let early = StartAttempt::default();
+    let mut manager = RecordingManager::with_state(early.capture.clone());
+    early.request_stop();
+    let mut stop = Box::pin(early.settled());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    assert!(manager
+        .start_recording(None, None, true)
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("cancelled"));
+    assert!(manager.get_meeting_folder().is_none());
+
+    let attempt = StartAttempt::default();
+    let mut manager = RecordingManager::with_state(attempt.capture.clone());
+    let state = manager.get_state().clone();
+    state.start_recording().unwrap();
+    assert!(state.admit_capture(Instant::now(), 480, 48_000).is_some());
+    let (release, held) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        held.await.unwrap();
+        Ok(())
+    });
+    attempt.request_stop();
+    let mut stop = Box::pin(attempt.settled());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    let mut validation = Box::pin(finish_model_validation(
+        Some(task),
+        &attempt,
+        false,
+        &mut manager,
+    ));
+    assert!(futures_util::poll!(&mut validation).is_pending());
+    assert!(state.admit_capture(Instant::now(), 480, 48_000).is_none());
+    assert!(!capture_halted_during_start(&state));
+    release.send(()).unwrap();
+    assert!(validation.await.is_ok());
 }
 
 const CAPTURE_HALTED_DURING_START: &str =
@@ -693,11 +861,12 @@ async fn finish_recording_start<R: Runtime>(
     app: &AppHandle<R>,
     manager: &mut RecordingManager,
     pending: Option<ModelValidation>,
+    attempt: &StartAttempt,
     mode: super::recording_mode::RecordingMode,
     auto_save: bool,
 ) -> Result<super::recording_mode::RecordingMode, String> {
-    let validation = finish_model_validation(pending).await;
     let saves_audio = mode.saves_audio(auto_save);
+    let validation = finish_model_validation(pending, attempt, saves_audio, manager).await;
     if capture_halted_during_start(manager.get_state()) {
         manager.abort_start(saves_audio).await;
         return Err(CAPTURE_HALTED_DURING_START.to_string());
@@ -708,7 +877,14 @@ async fn finish_recording_start<R: Runtime>(
             return Ok(super::recording_mode::RecordingMode::AudioOnly);
         }
         manager.abort_start(false).await;
-        report_model_validation_failure(app, error);
+        if attempt.capture.startup_stopped() {
+            let _ = app.emit(
+                "recording-start-feedback",
+                "Recording stopped before speech recognition was ready. No transcript or audio was saved.",
+            );
+        } else {
+            report_model_validation_failure(app, error);
+        }
         return Err(error.code());
     }
     Ok(mode)
@@ -782,7 +958,8 @@ fn activate_recording<R: Runtime>(
     sink: super::recording_manager::LiveTranscriptSink,
     recording_name: Option<String>,
 ) {
-    let controls_session = auto_open_floating_controls.then(|| sink.session_id.clone());
+    let controls_session = (auto_open_floating_controls && !sink.capture.startup_stopped())
+        .then(|| sink.session_id.clone());
     let folder = publish_active_recording(&sink, recording_name);
     start_health_watch(sink.session_id.clone(), folder, transcribes);
     RECORDING
@@ -1077,9 +1254,18 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<String, String> {
-    let start_timer = Instant::now();
     start_allowed()?;
-    let _starting = StartingState::claim()?;
+    let starting = StartingState::claim()?;
+    let result = start_default(app, meeting_name, &starting.0).await;
+    starting.finish(result)
+}
+
+async fn start_default<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_name: Option<String>,
+    attempt: &StartAttempt,
+) -> Result<String, String> {
+    let start_timer = Instant::now();
     info!("Starting recording with default devices");
 
     let mode = super::recording_mode::load(&app)?;
@@ -1091,8 +1277,11 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         "Local summary stopped because a recording started. Generate it again afterwards.",
     )
     .await?;
+    attempt.capture.check_startup().map_err(|e| e.to_string())?;
     let _ = crate::summary::summary_engine::force_shutdown_sidecar().await;
-    let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    let job = Arc::new(job);
+    let engine_lifecycle_guard = Arc::new(super::common::acquire_engine_lifecycle_lock().await);
+    attempt.capture.check_startup().map_err(|e| e.to_string())?;
 
     // Check if already recording
     let current_recording_state = RECORDING.is_recording.load(Ordering::SeqCst);
@@ -1107,10 +1296,19 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Loading the speech model takes seconds, so it runs while the streams
     // open. A missing model is still reported before the microphone opens.
     info!("🔍 Validating transcription model availability before starting recording...");
-    let model_validation = match begin_model_validation(&app, mode.transcribes()).await {
+    let model_validation = match begin_model_validation(
+        &app,
+        mode.transcribes(),
+        job.clone(),
+        engine_lifecycle_guard.clone(),
+    )
+    .await
+    {
         Ok(pending) => pending,
         Err(validation_error) => {
-            report_model_validation_failure(&app, validation_error);
+            if !attempt.capture.startup_stopped() {
+                report_model_validation_failure(&app, validation_error);
+            }
             return Err(validation_error.code());
         }
     };
@@ -1119,7 +1317,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     info!("🚀 Starting async recording initialization");
 
     // Create new recording manager
-    let mut manager = RecordingManager::new();
+    let mut manager = RecordingManager::with_state(attempt.capture.clone());
     manager.set_mode(mode);
 
     // Load recording preferences to get save path, auto_save, and device preferences.
@@ -1214,8 +1412,15 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         .await
         .map_err(|e| format!("Failed to start recording: {}", e))?;
     let requested_mode = mode;
-    let mode =
-        finish_recording_start(&app, &mut manager, model_validation, mode, auto_save).await?;
+    let mode = finish_recording_start(
+        &app,
+        &mut manager,
+        model_validation,
+        attempt,
+        mode,
+        auto_save,
+    )
+    .await?;
     let recording_id = manager.recording_id().map(str::to_owned);
     let recording_folder = manager
         .get_meeting_folder()
@@ -1262,6 +1467,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             "session_id": live_session_id,
             "recording_generation": recording_generation,
             "recording_mode": mode,
+            "startup_stopping": attempt.capture.startup_stopped(),
             "recording_id": recording_id,
             "folder_path": recording_folder,
             "meeting_name": recording_name,
@@ -1269,9 +1475,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             "workers": if mode.transcribes() { 1 } else { 0 }
         }),
     )
-    .map_err(|e| e.to_string())?;
+    .unwrap_or_else(|_| warn!("Could not announce the active recording"));
 
-    if mode != requested_mode {
+    if mode != requested_mode && !attempt.capture.startup_stopped() {
         if let Some(state) = active_capture(&live_session_id) {
             state.report_warning("Speech recognition could not start. Audio is still recording. Choose Transcribe after saving the meeting.");
         }
@@ -1330,9 +1536,29 @@ pub(crate) async fn start_selected_session<R: Runtime>(
     meeting_name: Option<String>,
     options: SelectedStart<'_>,
 ) -> Result<String, String> {
-    let start_timer = Instant::now();
     start_allowed()?;
-    let _starting = StartingState::claim()?;
+    let starting = StartingState::claim()?;
+    let result = start_selected(
+        app,
+        mic_device_name,
+        system_device_name,
+        meeting_name,
+        options,
+        &starting.0,
+    )
+    .await;
+    starting.finish(result)
+}
+
+async fn start_selected<R: Runtime>(
+    app: AppHandle<R>,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+    meeting_name: Option<String>,
+    options: SelectedStart<'_>,
+    attempt: &StartAttempt,
+) -> Result<String, String> {
+    let start_timer = Instant::now();
     let (custom_title, invalid_custom_title) =
         prepare_recording_title(options.custom_title.as_deref());
     info!("Starting recording with selected devices");
@@ -1349,8 +1575,11 @@ pub(crate) async fn start_selected_session<R: Runtime>(
         "Local summary stopped because a recording started. Generate it again afterwards.",
     )
     .await?;
+    attempt.capture.check_startup().map_err(|e| e.to_string())?;
     let _ = crate::summary::summary_engine::force_shutdown_sidecar().await;
-    let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    let job = Arc::new(job);
+    let engine_lifecycle_guard = Arc::new(super::common::acquire_engine_lifecycle_lock().await);
+    attempt.capture.check_startup().map_err(|e| e.to_string())?;
 
     // Check if already recording
     let current_recording_state = RECORDING.is_recording.load(Ordering::SeqCst);
@@ -1365,10 +1594,19 @@ pub(crate) async fn start_selected_session<R: Runtime>(
     // Loading the speech model takes seconds, so it runs while the streams
     // open. A missing model is still reported before the microphone opens.
     info!("🔍 Validating transcription model availability before starting recording...");
-    let model_validation = match begin_model_validation(&app, mode.transcribes()).await {
+    let model_validation = match begin_model_validation(
+        &app,
+        mode.transcribes(),
+        job.clone(),
+        engine_lifecycle_guard.clone(),
+    )
+    .await
+    {
         Ok(pending) => pending,
         Err(validation_error) => {
-            report_model_validation_failure(&app, validation_error);
+            if !attempt.capture.startup_stopped() {
+                report_model_validation_failure(&app, validation_error);
+            }
             return Err(validation_error.code());
         }
     };
@@ -1398,7 +1636,7 @@ pub(crate) async fn start_selected_session<R: Runtime>(
     info!("🚀 Starting async recording initialization with custom devices");
 
     // Create new recording manager
-    let mut manager = RecordingManager::new();
+    let mut manager = RecordingManager::with_state(attempt.capture.clone());
     manager.set_mode(mode);
     manager.set_summary_language(options.summary_language.as_deref());
     manager.set_follow_default_output(cfg!(windows) && system_device_name.is_none());
@@ -1533,7 +1771,7 @@ pub(crate) async fn start_selected_session<R: Runtime>(
                 }
             })?;
         let mode =
-            finish_recording_start(&app, &mut manager, model_validation, mode, auto_save).await?;
+            finish_recording_start(&app, &mut manager, model_validation, attempt, mode, auto_save).await?;
         let (live_startup, live_sink) = match prepare_live_recording(
             &app.state::<crate::knowledge::KnowledgeState>(),
             &mut manager,
@@ -1614,6 +1852,7 @@ pub(crate) async fn start_selected_session<R: Runtime>(
             "session_id": live_session_id,
             "recording_generation": recording_generation,
             "recording_mode": mode,
+            "startup_stopping": attempt.capture.startup_stopped(),
             "recording_id": recording_id,
             "folder_path": recording_folder,
             "meeting_name": recording_name,
@@ -1624,13 +1863,13 @@ pub(crate) async fn start_selected_session<R: Runtime>(
     .unwrap_or_else(|_| warn!("Could not announce the started recording to the window"));
     drop(calendar_edits);
 
-    if invalid_custom_title {
+    if invalid_custom_title && !attempt.capture.startup_stopped() {
         let _ = app.emit(
             "recording-warning",
             "The meeting title was skipped. Enter a title of 1 to 160 characters while recording.",
         );
     }
-    if mode != requested_mode {
+    if mode != requested_mode && !attempt.capture.startup_stopped() {
         if let Some(state) = active_capture(&live_session_id) {
             state.report_warning("Speech recognition could not start. Audio is still recording. Choose Transcribe after saving the meeting.");
         }
@@ -1742,10 +1981,26 @@ async fn stop_recording_session<R: Runtime>(
     // All entry points share one owner through drain, save and completion.
     // A caller that waited takes over only if the Stop it waited for gave up
     // and left the same recording running.
-    let epoch_at_request = RECORDING.recording_epoch.load(Ordering::Acquire);
+    let (starting, epoch) = {
+        let slot = START_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+        let starting = slot
+            .as_ref()
+            .filter(|_| expected_session.is_none() && suspend_attempt.is_none());
+        if let Some(attempt) = starting {
+            attempt.request_stop();
+        }
+        (starting.cloned(), recording_epoch())
+    };
+    let epoch_at_request = match starting {
+        Some(attempt) => {
+            crate::tray::wake_lifecycle();
+            let _ = app.emit("recording-start-stopping", ());
+            attempt.settled().await
+        }
+        _ => epoch,
+    };
     let (_owner, waited) = acquire_stop_owner(&RECORDING.stop_owner).await;
     if !stop_should_continue(
-        waited,
         RECORDING.is_recording.load(Ordering::SeqCst),
         epoch_at_request,
         RECORDING.recording_epoch.load(Ordering::Acquire),
@@ -1766,11 +2021,6 @@ async fn stop_recording_session<R: Runtime>(
     }
     if waited {
         info!("The Stop this one waited for did not finish; stopping the recording now");
-    }
-    // Check if recording is active
-    if !RECORDING.is_recording.load(Ordering::SeqCst) {
-        info!("Recording was not active");
-        return Ok(false);
     }
     // Validate inside the shared stop-owner guard. A delayed call detector or
     // floating window request cannot take ownership of a later recording.
@@ -3720,8 +3970,9 @@ mod reconnect_tests {
         startup.commit();
         store_recording_manager(manager);
         publish_active_recording(&sink, None);
-        *RECORDING.recording_job.lock().unwrap() =
-            Some(crate::audio::inference::claim_job().expect("the recording slot is free"));
+        *RECORDING.recording_job.lock().unwrap() = Some(Arc::new(
+            crate::audio::inference::claim_job().expect("the recording slot is free"),
+        ));
         RECORDING.is_recording.store(true, Ordering::SeqCst);
         if let Some(gate) = gate {
             test_gate::set(&folder, gate);
@@ -4296,7 +4547,8 @@ pub(super) mod smoke_hooks {
         *RECORDING
             .recording_job
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(crate::audio::inference::claim_job()?);
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(crate::audio::inference::claim_job()?));
         RECORDING.live_transcription.store(false, Ordering::SeqCst);
         RECORDING.is_recording.store(true, Ordering::SeqCst);
         Ok((audio, recording_id, folder))
@@ -4308,7 +4560,7 @@ pub(super) mod smoke_hooks {
         manager: Option<RecordingManager>,
         active: Option<ActiveRecording>,
         last_outcome: Option<LastStopOutcome>,
-        job: Option<tokio::sync::OwnedSemaphorePermit>,
+        job: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         is_recording: bool,
         live_transcription: bool,
     }

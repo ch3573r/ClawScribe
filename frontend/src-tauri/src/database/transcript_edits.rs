@@ -357,9 +357,19 @@ pub(crate) async fn restore_previous(
         .execute(&mut *tx)
         .await
         .map_err(error)?;
+    // Legacy revisions lack this field. In that case preserve the current
+    // warning rather than guessing. Audio and capture belong to the meeting.
+    if let Some(incomplete) = restored
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|metadata| metadata["transcription_incomplete"].as_bool())
+    {
+        sqlx::query("INSERT INTO recording_outcomes (meeting_id, transcription_incomplete) VALUES (?, ?)
+            ON CONFLICT(meeting_id) DO UPDATE SET transcription_incomplete = excluded.transcription_incomplete")
+            .bind(meeting).bind(incomplete).execute(&mut *tx).await.map_err(error)?;
+    }
     if has_folder {
-        // Files stay flagged until the restored metadata is published. Capture
-        // gaps and the other recorded outcomes are left exactly as they were.
+        // Files stay flagged until the restored metadata is published.
         sqlx::query(
             "INSERT INTO recording_outcomes (meeting_id, recording_files_incomplete) VALUES (?, 1)
              ON CONFLICT(meeting_id) DO UPDATE SET recording_files_incomplete = 1",
@@ -641,7 +651,8 @@ fn read_file_provenance(folder: &Path) -> Option<Provenance> {
 
 /// The provenance to store with a revision that archives the current text: an
 /// unpublished payload describes the current rows; otherwise the recording
-/// folder's metadata does. `None` means unknown.
+/// folder's metadata does. Keep the existing flat JSON shape; even when the
+/// provider is unknown the archived text still has a completeness flag.
 pub(crate) async fn revision_provenance(
     conn: &mut SqliteConnection,
     meeting: &str,
@@ -661,10 +672,17 @@ pub(crate) async fn revision_provenance(
             .provenance(),
         None => files,
     };
-    provenance
-        .map(|value| serde_json::to_string(&value))
-        .transpose()
-        .map_err(error)
+    let incomplete = sqlx::query_scalar::<_, bool>(
+        "SELECT transcription_incomplete FROM recording_outcomes WHERE meeting_id = ?",
+    )
+    .bind(meeting)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(error)?
+    .unwrap_or(false);
+    let mut metadata = serde_json::to_value(provenance).map_err(error)?;
+    metadata["transcription_incomplete"] = serde_json::json!(incomplete);
+    Ok(Some(metadata.to_string()))
 }
 
 #[derive(Serialize, Deserialize)]

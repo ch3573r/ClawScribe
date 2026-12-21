@@ -185,6 +185,8 @@ pub(crate) struct CaptureHealth {
 pub struct RecordingState {
     // Core recording state
     is_recording: AtomicBool,
+    // One-way: a cancelled startup may drain its prefix but never admit new samples.
+    startup_stopped: AtomicBool,
     capture_incomplete: AtomicBool,
     // Set for every capture gap that is not counted sample loss.
     capture_incomplete_other: AtomicBool,
@@ -251,8 +253,26 @@ impl RecordingState {
         Arc::new(Self::default())
     }
 
+    pub(super) fn stop_startup(&self) {
+        self.startup_stopped.store(true, Ordering::Release);
+        self.recording_end
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn startup_stopped(&self) -> bool {
+        self.startup_stopped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn check_startup(&self) -> Result<()> {
+        anyhow::ensure!(!self.startup_stopped(), "Recording start cancelled.");
+        Ok(())
+    }
+
     // Recording control
     pub fn start_recording(&self) -> Result<()> {
+        self.check_startup()?;
         *self.latest_levels.lock().unwrap() = LiveLevels::default();
         self.capture_incomplete.store(false, Ordering::Release);
         self.capture_incomplete_other
@@ -355,7 +375,7 @@ impl RecordingState {
     }
 
     pub fn is_active(&self) -> bool {
-        self.is_recording() && !self.is_paused()
+        self.is_recording() && !self.is_paused() && !self.startup_stopped()
     }
 
     pub(super) fn resume_revision(&self) -> u64 {
@@ -724,7 +744,7 @@ impl RecordingState {
     }
 
     pub fn send_audio_chunk(&self, chunk: AudioChunk) -> Result<()> {
-        if self.is_paused() || !self.is_recording() {
+        if !self.is_active() {
             return Ok(());
         }
         let sender = self
@@ -1057,6 +1077,7 @@ impl Default for RecordingState {
             live_transcription_disabled: AtomicBool::new(false),
             speech_clock_ms: AtomicU64::new(0),
             is_recording: AtomicBool::new(false),
+            startup_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             resume_revision: AtomicU64::new(0),
             capture_epoch: Instant::now(),
