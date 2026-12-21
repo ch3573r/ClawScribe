@@ -42,7 +42,7 @@ interface TranscriptRecoveryProps {
   onRetryScan: () => void;
   /** Scan again with wider limits (up to 30 seconds). */
   onScanAgain?: () => void;
-  onRecover: (meetingId: string, options?: { transcriptOnly?: boolean }) => Promise<unknown>;
+  onRecover: (meetingId: string, options?: import('@/hooks/useTranscriptRecovery').RecoverOptions) => Promise<unknown>;
   onDelete: (meetingId: string) => Promise<void>;
   /** "Keep, do not ask again" for a recording found on disk. */
   onKeep?: (meetingId: string) => Promise<void>;
@@ -119,7 +119,11 @@ export function TranscriptRecovery({
     setIsRecovering(true);
     setSavingWithoutAudio(transcriptOnly);
     try {
-      await (transcriptOnly ? onRecover(selectedMeetingId, { transcriptOnly: true }) : onRecover(selectedMeetingId));
+      if (conflict) {
+        await onRecover(selectedMeetingId, { copyDraftAndUseDisk: true, transcriptOnly });
+      } else {
+        await (transcriptOnly ? onRecover(selectedMeetingId, { transcriptOnly: true }) : onRecover(selectedMeetingId));
+      }
       setFailure(null);
     } catch (error) {
       console.error('Meeting recovery failed:', error);
@@ -194,8 +198,16 @@ export function TranscriptRecovery({
   const deleteBlocked = !!selectedMeeting?.disk?.registeredMeetingId;
   const folderUnverified = selectedMeeting?.folderUnverified === true;
   const canSaveToLibrary = folderUnverified && hasStableRecordingId(selectedMeeting.meetingId);
-  const selectedFailure = failure && failure.meetingId === selectedMeetingId ? failure.message : null;
-  const hasTranscript = !!selectedMeeting && (selectedMeeting.transcriptCount > 0 ||
+  const rawFailure = failure && failure.meetingId === selectedMeetingId ? failure.message : null;
+  const availablePrefix = 'RECOVERY_TRANSCRIPT_AVAILABLE:';
+  const targetedTranscript = rawFailure?.startsWith(availablePrefix);
+  const selectedFailure = targetedTranscript && rawFailure ? rawFailure.slice(availablePrefix.length) : rawFailure;
+  const conflict = selectedFailure === 'RECOVERY_TRANSCRIPT_CONFLICT';
+  const unreadable = selectedFailure === 'RECOVERY_TRANSCRIPT_UNREADABLE';
+  const failureMessage = unreadable
+    ? 'Could not read the folder transcript. Check transcripts.json (maximum 64 MiB) and retry. The original files and draft were kept.'
+    : conflict ? 'The draft and recording folder have different transcripts. Save a text copy of the draft first. Recovery will use the folder transcript.' : selectedFailure;
+  const hasTranscript = !!selectedMeeting && (targetedTranscript || selectedMeeting.transcriptCount > 0 || (selectedMeeting.disk?.transcriptLines ?? 0) > 0 ||
     (preview?.meetingId === selectedMeetingId && preview?.hasTranscript === true));
   // After a failed attempt, the transcript can be saved on its own. A meeting
   // already in the library only needs its audio repaired.
@@ -359,7 +371,7 @@ export function TranscriptRecovery({
                       </p>
                     )}
                     {selectedFailure && (
-                      <p role="alert" className="text-sm text-destructive mt-2 break-words">{selectedFailure}</p>
+                      <p role="alert" className="text-sm text-destructive mt-2 break-words">{failureMessage}</p>
                     )}
                   </div>
 
@@ -475,7 +487,13 @@ export function TranscriptRecovery({
                   </>
                 )}
               </Button>
-              {offerTranscriptOnly && (
+              {offerTranscriptOnly && selectedMeeting?.source === 'browser' && !conflict &&
+                preview?.meetingId === selectedMeetingId && preview?.hasTranscript && (
+                <Button variant="outline" onClick={() => handleSaveTranscript(true)} disabled={busy}>
+                  {isSavingTranscript ? 'Saving draft…' : 'Save draft copy…'}
+                </Button>
+              )}
+              {offerTranscriptOnly && !unreadable && (
                 <Button variant="outline" onClick={() => handleRecover(true)} disabled={busy}>
                   {savingWithoutAudio ? 'Saving transcript…' : 'Save transcript without audio'}
                 </Button>
@@ -492,7 +510,7 @@ export function TranscriptRecovery({
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4 mr-2" />
-                    {selectedFailure ? 'Retry' : 'Recover'}
+                    {conflict ? 'Save copy and recover…' : selectedFailure ? 'Retry' : 'Recover'}
                   </>
                 )}
               </Button>

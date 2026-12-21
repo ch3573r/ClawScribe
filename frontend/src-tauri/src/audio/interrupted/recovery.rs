@@ -1,7 +1,7 @@
 use super::{
     audio_evidence, folder_key, is_recording_marker, meeting_files, pending_audio_ids,
     recovered_provenance, registered_map, registered_rows, repair_saved_recording,
-    snapshot_summary, verify_pending_audio_inputs, RecoveryCacheEntry, REGISTERED_BUDGET,
+    verify_pending_audio_inputs, RecoveryCacheEntry, REGISTERED_BUDGET,
 };
 use crate::audio::{
     incremental_saver::{
@@ -31,7 +31,7 @@ const AUDIO_NOT_FOUND: &str = "No recorded audio was found in the recording fold
 /// The encoder-free WAV fallback has a 32-bit length: float mono samples.
 const WAV_FALLBACK_LIMIT_BYTES: u64 = u32::MAX as u64 - 36;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CachedTranscript {
     id: String,
@@ -41,6 +41,8 @@ pub(crate) struct CachedTranscript {
     last_updated: i64,
     #[serde(default)]
     had_audio: bool,
+    #[serde(default)]
+    use_disk_after_copy: bool,
     transcripts: Vec<Value>,
 }
 
@@ -237,6 +239,90 @@ async fn recover_detached(
     })
 }
 
+const TRANSCRIPT_CONFLICT: &str = "RECOVERY_TRANSCRIPT_CONFLICT";
+
+// IDs and display clocks differ between stores. Match an ordered subsequence,
+// consuming each occurrence once, and respect any shared timeline anchors.
+fn contains_rows(long: &[Value], short: &[Value]) -> bool {
+    let mut rows = long.iter();
+    short.iter().all(|expected| {
+        rows.any(|row| {
+            row["text"] == expected["text"]
+                && ["sequence_id", "audio_start_time", "audio_end_time"]
+                    .iter()
+                    .all(|&key| match (row[key].as_f64(), expected[key].as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() < 0.000001,
+                        _ => true,
+                    })
+                && match (row["speaker"].as_str(), expected["speaker"].as_str()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        })
+    })
+}
+
+fn recovery_segments(
+    folder: &Path,
+    cached: Option<CachedTranscript>,
+) -> Result<(Vec<crate::api::TranscriptSegment>, bool), String> {
+    // The scan budget is for browsing many folders. Allow a larger, still
+    // bounded read for one chosen recording. Never treat rejection as absence.
+    let path = folder.join("transcripts.json");
+    let mut disk = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        _ => super::read_json(&path, 4 * super::MAX_SNAPSHOT_BYTES)
+            .and_then(|mut s| s.get_mut("segments")?.as_array_mut().map(std::mem::take))
+            .ok_or("RECOVERY_TRANSCRIPT_UNREADABLE")?,
+    };
+    let nonblank = |row: &Value| {
+        row["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    let mut incomplete = disk.iter().any(|row| !row["text"].is_string());
+    disk.retain(nonblank);
+    for row in &mut disk {
+        row["timestamp"] = Value::String(row["display_time"].as_str().unwrap_or_default().into());
+    }
+    let mut cache = cached.unwrap_or_default();
+    cache.transcripts.retain(nonblank);
+    let disk_covers = contains_rows(&disk, &cache.transcripts);
+    let cache_covers = contains_rows(&cache.transcripts, &disk);
+    if !disk_covers && !cache_covers && !cache.use_disk_after_copy {
+        return Err(TRANSCRIPT_CONFLICT.into());
+    }
+    // Retain readable text even when a segment's id or optional timing is
+    // malformed. Prefer an intact cache if it covers every such row.
+    let segments = disk
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            crate::api::TranscriptSegment::deserialize(&row).unwrap_or_else(|_| {
+                incomplete = true;
+                crate::api::TranscriptSegment {
+                    id: format!("recovered-{index}"),
+                    text: row["text"].as_str().unwrap().into(),
+                    timestamp: row["timestamp"].as_str().unwrap().into(),
+                    speaker: row["speaker"].as_str().map(str::to_owned),
+                    audio_start_time: None,
+                    audio_end_time: None,
+                    duration: None,
+                    word_timestamps: None,
+                }
+            })
+        })
+        .collect();
+    if cache_covers && (!disk_covers || incomplete) {
+        match crate::api::parse_recording_transcripts(cache.transcripts) {
+            Ok(rows) => return Ok((rows, incomplete)),
+            Err(error) if !disk_covers => return Err(error),
+            Err(_) => (),
+        }
+    }
+    Ok((segments, incomplete))
+}
+
 async fn recover_new(
     pool: &SqlitePool,
     folder: String,
@@ -272,25 +358,8 @@ async fn recover_new(
     let (transcripts, transcript_count, disk_audio, audio_inputs_safe, mut outcome) =
         tokio::task::spawn_blocking(move || {
             let audio_inputs_safe = verify_pending_audio_inputs(&inspect).is_ok();
-            let (segments, count, fallback) = if let Some(cache) = cached {
-                let count = cache.transcripts.len();
-                (
-                    crate::api::parse_recording_transcripts(cache.transcripts)?,
-                    count,
-                    false,
-                )
-            } else {
-                let (count, _) = snapshot_summary(&inspect);
-                if count == 0 {
-                    (Vec::new(), 0, false)
-                } else {
-                    let (rows, fallback) = crate::api::select_recording_transcripts(
-                        crate::api::read_recording_snapshot(Some(&inspect)),
-                        Vec::new(),
-                    )?;
-                    (rows, count as usize, fallback)
-                }
-            };
+            let (segments, fallback) = recovery_segments(&inspect, cached)?;
+            let count = segments.len();
             let (final_audio, (spool_chunks, spool_bytes), (checkpoints, checkpoint_bytes)) =
                 audio_evidence(&inspect);
             let disk_audio = DiskAudio {
@@ -344,10 +413,20 @@ async fn recover_new(
         !from_cache && handoff_complete,
     ) {
         Ok(outcome) => outcome,
-        Err(error) if error == AUDIO_REQUIRED && audio.status == "failed" => {
-            let free = crate::audio::disk_space::free_space_bounded(Path::new(&folder)).await;
-            let cause = audio_failure_cause(disk_audio.capture_bytes, free, &audio.message);
-            return Err(audio_required_message(&cause, transcript_count > 0));
+        Err(error) if error == AUDIO_REQUIRED => {
+            let message = if audio.status == "failed" {
+                let free = crate::audio::disk_space::free_space_bounded(Path::new(&folder)).await;
+                let cause = audio_failure_cause(disk_audio.capture_bytes, free, &audio.message);
+                audio_required_message(&cause, transcript_count > 0)
+            } else {
+                error
+            };
+            // Targeted recovery can read a larger snapshot than the initial scan.
+            return Err(if transcript_count > 0 {
+                format!("RECOVERY_TRANSCRIPT_AVAILABLE:{message}")
+            } else {
+                message
+            });
         }
         Err(error) => return Err(error),
     };
@@ -582,6 +661,7 @@ mod tests {
             started_at,
             last_updated: started_at + 1_000,
             had_audio: false,
+            use_disk_after_copy: false,
             transcripts: vec![
                 json!({"id":"synthetic-row", "text":"Synthetic words", "timestamp":"00:00"}),
             ],
@@ -723,10 +803,16 @@ mod tests {
         std::fs::create_dir(&spool).unwrap();
         let chunk = spool.join("00000000000000000000.chunk");
         std::fs::write(&chunk, b"torn capture").unwrap();
+        // The scan and browser both see zero rows, but targeted recovery has text.
+        let path = folder.join("transcripts.json");
+        let mut snapshot = std::fs::read(&path).unwrap();
+        snapshot.resize(super::super::MAX_SNAPSHOT_BYTES as usize + 1, b' ');
+        std::fs::write(path, snapshot).unwrap();
+        assert_eq!(super::super::snapshot_summary(&folder).0, 0);
         let draft = || CachedTranscript {
             id: id.clone(),
             had_audio: true,
-            ..cache(1)
+            ..Default::default()
         };
 
         let error = run_recovery(&app, &folder, Some(draft()))
@@ -734,7 +820,8 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.ends_with("save the transcript without audio."),
+            error.starts_with("RECOVERY_TRANSCRIPT_AVAILABLE:")
+                && error.ends_with("save the transcript without audio."),
             "{error}"
         );
         assert!(!error.contains("Reconnect"), "{error}");
@@ -786,12 +873,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recovery_keeps_the_ordered_superset_or_requires_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, folder) = draft_folder(root.path(), "live");
+        let mut browser = cache(1);
+        browser.transcripts.clear();
+        assert_eq!(
+            recovery_segments(&folder, Some(browser)).unwrap().0.len(),
+            1
+        );
+        let mut longer = cache(1);
+        longer
+            .transcripts
+            .push(json!({"id":"late", "text":"Later", "timestamp":"00:03"}));
+        assert_eq!(recovery_segments(&folder, Some(longer)).unwrap().0.len(), 2);
+        std::fs::write(
+            folder.join("transcripts.json"),
+            json!({"segments":[
+                {"id":"a","text":"Synthetic words","sequence_id":2}, {"id":"b","text":"Later"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            recovery_segments(&folder, Some(cache(1))).unwrap().0[1].text,
+            "Later"
+        );
+        let mut conflict = cache(1);
+        conflict.transcripts[0]["sequence_id"] = json!(1);
+        assert_eq!(
+            recovery_segments(&folder, Some(conflict)).err().unwrap(),
+            TRANSCRIPT_CONFLICT
+        );
+        let mut copied = cache(1);
+        copied.transcripts[0]["text"] = json!("Different");
+        copied.use_disk_after_copy = true;
+        assert_eq!(
+            recovery_segments(&folder, Some(copied)).unwrap().0[0].text,
+            "Synthetic words"
+        );
+    }
+
+    #[test]
+    fn damaged_snapshot_keeps_readable_words_and_does_not_hide_the_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("transcripts.json");
+        let read = || recovery_segments(root.path(), Some(cache(1)));
+        std::fs::write(&path, r#"{"segments":[{"text":"Synthetic words"}]}"#).unwrap();
+        let (rows, incomplete) = read().unwrap();
+        assert!(incomplete);
+        assert_eq!(rows[0].id, "synthetic-row");
+        std::fs::write(
+            &path,
+            r#"{"segments":[{"text":"Synthetic words"},{"text":"Later"}]}"#,
+        )
+        .unwrap();
+        let (rows, incomplete) = read().unwrap();
+        assert!(incomplete);
+        assert_eq!(rows[1].text, "Later");
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read().err().unwrap(), "RECOVERY_TRANSCRIPT_UNREADABLE");
+    }
+
     #[tokio::test]
     async fn a_transcript_only_save_needs_a_transcript() {
         let _serial = inference::GLOBAL_JOB_TEST_LOCK.lock().await;
         let root = tempfile::tempdir().unwrap();
         let app = test_app(root.path()).await;
         let (id, folder) = draft_folder(root.path(), "live");
+        std::fs::remove_file(folder.join("transcripts.json")).unwrap();
         let draft = CachedTranscript {
             id,
             had_audio: true,
@@ -927,7 +1078,10 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(error, AUDIO_REQUIRED);
+        assert_eq!(
+            error,
+            format!("RECOVERY_TRANSCRIPT_AVAILABLE:{AUDIO_REQUIRED}")
+        );
         let pool = app
             .state::<crate::state::AppState>()
             .db_manager

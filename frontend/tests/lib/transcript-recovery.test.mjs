@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createHookHarness } from './hook-harness.mjs';
 import { loadTsModule } from './load-ts-module.mjs';
 
-function recoveryHarness({ status = 'success', hasAudio = status !== 'none', transcripts = [], failSave = false, failRead = false } = {}) {
+function recoveryHarness({ status = 'success', hasAudio = status !== 'none', transcripts = [], failSave = false, failRead = false, copyDraft } = {}) {
   const hooks = createHookHarness();
   const calls = [];
   const saves = [];
@@ -14,6 +14,7 @@ function recoveryHarness({ status = 'success', hasAudio = status !== 'none', tra
       calls.push(command);
       if (command === 'has_audio_checkpoints') return hasAudio;
       if (command === 'find_interrupted_recordings') return { recordings: [], truncated: false, recordingActive: false };
+      if (command === 'save_recovery_transcript_copy') return copyDraft(args.transcripts);
       if (command === 'recover_interrupted_recording') {
         assert.equal(args.folder, metadata.folderPath);
         if (failSave) throw new Error('Synthetic database failure');
@@ -39,6 +40,44 @@ function recoveryHarness({ status = 'success', hasAudio = status !== 'none', tra
   const render = () => hooks.render(useTranscriptRecovery);
   return { calls, saves, render, hooks };
 }
+
+test('a failed verified recovery still allows a draft copy without resolving the meeting', async () => {
+  let accept = false;
+  const h = recoveryHarness({ failSave: true, transcripts: [{ text: 'Cached', timestamp: '00:01' }],
+    copyDraft: rows => { assert.equal(rows[0].text, 'Cached'); return accept; } });
+  await h.render().checkForRecoverableTranscripts();
+  await assert.rejects(h.render().recoverMeeting('interrupted'));
+  await assert.rejects(h.render().saveOfflineTranscript('interrupted'), /Check the recording/);
+  const copy = () => h.render().saveOfflineTranscript('interrupted', true);
+  assert.equal(await copy(), 'cancelled');
+  accept = true;
+  assert.equal(await copy(), 'file');
+  assert.equal(h.render().recoverableMeetings.length, 1);
+  assert.equal(h.calls.filter(call => call === 'recover_interrupted_recording').length, 1);
+  assert.ok(!h.calls.includes('markSaved'));
+});
+
+test('conflict recovery keeps a cancelled draft and copies the exact rows before using disk', async () => {
+  let copied;
+  let accept = false;
+  const h = recoveryHarness({
+    transcripts: [{ text: 'Only in the draft', timestamp: '00:01' }],
+    copyDraft: rows => { copied = rows; return accept; },
+  });
+  await h.render().checkForRecoverableTranscripts();
+  const retry = () => h.render().recoverMeeting('interrupted', { copyDraftAndUseDisk: true });
+  await assert.rejects(retry(), /RECOVERY_TRANSCRIPT_CONFLICT/);
+  assert.equal(h.render().recoverableMeetings.length, 1);
+  assert.ok(!h.calls.includes('recover_interrupted_recording') && !h.calls.includes('markSaved'));
+  accept = true;
+  await retry();
+  assert.equal(copied[0].text, 'Only in the draft');
+  assert.equal(copied[0].sequence_id, undefined);
+  assert.deepEqual(h.saves[0].cached.transcripts, copied);
+  assert.equal(h.saves[0].cached.useDiskAfterCopy, true);
+  assert.equal(h.render().recoverableMeetings.length, 0);
+  h.hooks.unmount();
+});
 
 for (const status of ['success', 'partial']) {
   test(`zero transcripts permits ${status} audio recovery and saves the folder for transcription`, async () => {
