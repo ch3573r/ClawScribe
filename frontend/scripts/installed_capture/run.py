@@ -242,7 +242,8 @@ def installer_payload(seven_zip, installer):
 def release_identity(args):
     require(re.fullmatch(r"[a-f0-9]{40}", args.commit) and re.fullmatch(r"\d+\.\d+\.\d+(-[\w.-]+)?", args.version)
             and re.fullmatch(r"[a-fA-F0-9]{64}", args.installer_sha256), "Invalid expected release identity.")
-    require(args.installer.name == f"ClawScribe_{args.version}_x64-setup.exe" and
+    # Installer names carry only the numeric version; the metadata keeps the preview suffix.
+    require(args.installer.name == f"ClawScribe_{args.version.split('-')[0]}_x64-setup.exe" and
             sha256(args.installer) == args.installer_sha256.lower(), "Candidate NSIS filename or SHA-256 mismatch.")
     meta = dict(line.split("=", 1) for line in args.metadata.read_text(encoding="utf-8-sig").splitlines() if line)
     require(meta.get("product") == "ClawScribe" and meta.get("version") == args.version
