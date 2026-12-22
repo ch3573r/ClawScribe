@@ -88,6 +88,7 @@ jobs:
     permissions:
       contents: write # create/update GitHub Releases when publish=true
       actions: read # find a passing Native library tests run for the build commit
+      pull-requests: read # find the pull request behind a merge commit
 
     steps:
       - name: Require the designated local build machine
@@ -137,7 +138,8 @@ jobs:
       # Reuse a successful native test step on the same-repository push or PR
       # head for this exact commit and feature set. The step name identifies
       # runs that checked out the PR head. Dispatch runs are excluded because
-      # the API does not expose their tested commit input.
+      # the API does not expose their tested commit input. A merge commit on main
+      # also accepts its pull request's run when both have the identical tree.
       - name: Find passing native library tests for the build commit
         id: native_tests
         if: ${{ !inputs['check-only'] }}
@@ -158,10 +160,13 @@ jobs:
                   repo: context.repo.repo,
                   workflow_id: 'native-library-tests.yml',
                   head_sha: commit,
-                  status: 'success',
-                  per_page: 20,
+                  per_page: 100,
                 });
-                for (const run of data.workflow_runs) {
+                // Not filtered by success: a failed run of this commit rules out every reuse.
+                const failed = data.total_count !== data.workflow_runs.length
+                  || data.workflow_runs.some(run => run.event !== 'workflow_dispatch'
+                    && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
+                for (const run of failed ? [] : data.workflow_runs) {
                   if (run.head_sha !== commit || run.conclusion !== 'success'
                       || run.path !== '.github/workflows/native-library-tests.yml'
                       || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`
@@ -179,6 +184,12 @@ jobs:
                     runUrl = run.html_url;
                     break;
                   }
+                }
+                // The run for a merge commit links its pull request's result
+                // instead of repeating the suite. Accept that result directly.
+                if (!failed && !runUrl) {
+                  const findTestedTree = require('./scripts/find-tested-tree.cjs');
+                  runUrl = await findTestedTree({ github, ...context.repo, commit });
                 }
               }
             } catch (error) {

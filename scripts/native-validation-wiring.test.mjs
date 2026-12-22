@@ -212,7 +212,7 @@ test('release reuse requires successful native tests on the exact same-repositor
   const request = lookup.match(/listWorkflowRuns\(\{([\s\S]+?)\}\)/)?.[1];
   assert.match(request, /workflow_id: 'native-library-tests\.yml'/);
   assert.match(request, /head_sha: commit/);
-  assert.match(request, /status: 'success'/);
+  assert.doesNotMatch(request, /status:/, 'a failed run of the commit must stay visible');
   assert.doesNotMatch(request, /\b(?:event|branch):/);
   assert.match(lookup, /feature === 'windows-gpu' && !measuringMai/);
   assert.match(lookup, /run\.head_sha !== commit \|\| run\.conclusion !== 'success'/);
@@ -224,6 +224,54 @@ test('release reuse requires successful native tests on the exact same-repositor
   assert.match(lookup, /testJob\?\.conclusion === 'success' && testStep\?\.conclusion === 'success'/);
   assert.match(lookup, /catch \(error\) \{\n.*the release runs the suite.*\n\s+runUrl = '';/);
   assert.match(stepBlock(releaseWorkflow, 'Run native summary and resource regression tests'), /steps\.native_tests\.outputs\.passed_run == ''/);
+});
+
+test('a failed native run of the build commit rules out every release reuse', async () => {
+  const script = stepBlock(releaseWorkflow, 'Find passing native library tests for the build commit').split('script: |\n')[1];
+  const lookup = Object.getPrototypeOf(async () => {}).constructor('github', 'context', 'core', 'require', 'process', script);
+  const commit = 'a'.repeat(40);
+  const run = (conclusion, event = 'push') => ({
+    id: 1, html_url: 'commit-run', head_sha: commit, conclusion, event,
+    path: '.github/workflows/native-library-tests.yml', head_repository: { full_name: 'o/r' },
+  });
+  const find = async (runs, testStep = 'success', total = runs.length) => {
+    let passed;
+    await lookup(
+      {
+        rest: { actions: { listWorkflowRuns: async () => ({ data: { total_count: total, workflow_runs: runs } }) } },
+        paginate: async () => [{ name: 'Native library tests', conclusion: 'success',
+          steps: [{ name: 'Run the native library tests', conclusion: testStep }] }],
+      },
+      { repo: { owner: 'o', repo: 'r' } },
+      { info() {}, warning(message) { assert.fail(message); }, setOutput(_name, value) { passed = value; } },
+      () => async () => 'pull-request-run',
+      { env: { BUILD_COMMIT: commit, REQUESTED_FEATURE: 'windows-gpu' } },
+    );
+    return passed;
+  };
+  assert.equal(await find([run('success')]), 'commit-run');
+  assert.equal(await find([run('success')], 'skipped'), 'pull-request-run');
+  assert.equal(await find([]), 'pull-request-run');
+  assert.equal(await find([run('cancelled')]), 'pull-request-run');
+  assert.equal(await find([run('failure')]), '');
+  assert.equal(await find([run('failure'), run('success')]), '');
+  assert.equal(await find([run('timed_out')]), '');
+  assert.equal(await find([run('success')], 'success', 2), '');
+  assert.equal(await find([run('failure', 'workflow_dispatch')]), 'pull-request-run');
+});
+
+test('main links a pull request result only for the identical tree and otherwise runs every native step', () => {
+  const lookup = stepBlock(nativeWorkflow, 'Find passing native library tests for the merged tree');
+  assert.match(lookup, /if: \$\{\{ github\.event_name == 'push' \}\}/);
+  assert.match(lookup, /catch \(error\) \{\n.*running the suite/);
+  for (const name of ['Verify the pinned native toolchain', 'Verify the Vulkan loader', 'Build llama-helper sidecar',
+    'Run the native library tests', 'Generate native test summary']) {
+    assert.match(stepBlock(nativeWorkflow, name), /if: \$\{\{ steps\.tested\.outputs\.run == '' \}\}/, name);
+  }
+  // The release accepts the same evidence, after the exact commit and inside its fail-closed lookup.
+  const release = stepBlock(releaseWorkflow, 'Find passing native library tests for the build commit');
+  const fallback = release.indexOf("require('./scripts/find-tested-tree.cjs')");
+  assert.ok(fallback > release.indexOf('listWorkflowRuns({') && fallback < release.indexOf('catch (error)'));
 });
 
 test('the native workflow verifies the pinned toolchain instead of installing it on every run', () => {
