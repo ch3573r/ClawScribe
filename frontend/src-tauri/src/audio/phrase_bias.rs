@@ -310,8 +310,11 @@ pub(crate) fn decode<T: Transducer>(
                 let start_gap = branch.spent;
                 if let Some((tokens, end)) = follow(model, bias, branch)? {
                     let ordinary = (token, frame);
-                    if !improves(model, bias, &tokens, start_gap, &end, ordinary, &position)? {
-                        break;
+                    match compare(model, bias, &tokens, start_gap, &end, ordinary, &position)? {
+                        // The model heard this listed term by itself.
+                        Verdict::Same => break,
+                        Verdict::Worse => continue,
+                        Verdict::Better => {}
                     }
                     output.extend(tokens);
                     position = end;
@@ -410,12 +413,18 @@ fn follow<T: Transducer>(
     }
 }
 
+enum Verdict {
+    Better,
+    Same,
+    Worse,
+}
+
 /// Whether a finished term says something else than the ordinary decoder does
 /// up to the same frame, without leaving out speech. The decoder keeps its own
 /// spelling when only case or spacing differ: the text correction fixes those,
 /// and steering would disturb the words that follow. A term that fits better at
 /// a later word is left for that word, so it cannot swallow the one before it.
-fn improves<T: Transducer>(
+fn compare<T: Transducer>(
     model: &mut T,
     bias: &PhraseBias,
     term: &[(i32, usize)],
@@ -423,7 +432,7 @@ fn improves<T: Transducer>(
     end: &T::Position,
     first: (i32, usize),
     after_first: &T::Position,
-) -> Result<bool, T::Error> {
+) -> Result<Verdict, T::Error> {
     let end = model.frame(end).unwrap_or(usize::MAX);
     let mut position = after_first.clone();
     let mut ordinary = vec![first];
@@ -447,7 +456,13 @@ fn improves<T: Transducer>(
     let ordinary = bias.letters(&ordinary);
     let heard = ordinary.chars().count();
     let said = term.chars().count();
-    Ok(!fits_later && !ordinary.starts_with(&term) && heard <= said + (said / 4).max(3))
+    Ok(if ordinary.starts_with(&term) {
+        Verdict::Same
+    } else if fits_later || heard > said + (said / 4).max(3) {
+        Verdict::Worse
+    } else {
+        Verdict::Better
+    })
 }
 
 /// Whether the model's own next token leaves the current word.
@@ -643,6 +658,22 @@ mod tests {
             let ub: Frame = &[(" the", 0.0), ("ub", gap)];
             assert_eq!(run(&[k, ub], Some(&bias)), expected);
         }
+    }
+
+    #[test]
+    fn a_dropped_term_leaves_the_other_candidates_a_chance() {
+        // " Az" is closer at first, but fits the next word better.
+        let first: Frame = &[(" C", 0.0), (" Az", 1.0), (" K", 2.0)];
+        let second: Frame = &[(" C", 0.0), (" Az", 0.5), ("ub", 1.0), ("ure", 1.0)];
+        let third: Frame = &[(" the", 0.0), ("er", 2.0)];
+        let frames = [first, second, third, NETES, THE];
+        let both = bias(&["Azure", "Kubernetes"]).unwrap();
+        assert_eq!(run(&frames, Some(&both)), " Kubernetes the");
+        // A listed term that the model hears by itself is not replaced.
+        let k: Frame = &[(" K", 0.0), (" Az", 1.0)];
+        let ub: Frame = &[("ub", 0.0), ("ure", 1.0)];
+        let heard = bias(&["Azure", "Kub"]).unwrap();
+        assert_eq!(run(&[k, ub, THE], Some(&heard)), " Kub the");
     }
 
     #[test]
