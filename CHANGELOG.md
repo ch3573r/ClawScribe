@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.74.0-preview.1
+
+- Custom vocabulary: Parakeet and Nemotron use the list while transcribing. Approved cloud uploads send it too: Azure Speech receives the whole list, Hosted Whisper the first terms. Uploads approved earlier must be approved again.
+- Faster meeting search on large libraries, and meetings open with less to load.
+- A failed refresh keeps the transcript, search results, calendar events and open actions on screen. A sidebar rename reaches the open meeting.
+- Windows GPU prerelease for manual evaluation. Stable updates remain on 0.73.1. Runtime/updater version: 0.74.0. Not checked in a running installed app. See the [preview notes](docs/releases/0.74.0-preview.1.md).
+
 ## 0.73.1
 
 - Stopping during startup closes capture and prevents call detection from automatically restarting the recording. Quit waits for finalization.

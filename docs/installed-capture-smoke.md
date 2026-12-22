@@ -60,12 +60,12 @@ output. The checkout must contain the release commit. Run the asset/signature
 checks described in [Windows releases](windows-release.md) for staged releases.
 
 ```powershell
-$version = '0.73.1'
+$version = '0.74.0-preview.1'
 $assets = '<local artifact directory>'
 $routes = '<private route JSON path>'
 $commit = '<40-character release commit>'
 $digest = '<verified 64-character NSIS SHA-256>'
-$setup = Join-Path $assets "ClawScribe_${version}_x64-setup.exe"
+$setup = Join-Path $assets "ClawScribe_$($version.Split('-')[0])_x64-setup.exe"
 $metadata = Join-Path $assets 'BUILD-METADATA.txt'
 python -B frontend/scripts/installed_capture/run.py --install --upgrade-from 0.65.1 `
     --version $version --commit $commit --installer-sha256 $digest `

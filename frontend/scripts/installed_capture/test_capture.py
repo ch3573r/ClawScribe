@@ -185,7 +185,7 @@ class Fixture(unittest.TestCase):
     def test_release_commit_and_installer_hash(self):
         version = json.loads((run.REPO / "frontend/package.json").read_text())["version"]
         commit = subprocess.check_output(["git", "-C", run.REPO, "rev-parse", "HEAD"], text=True).strip()
-        installer = self.base / f"ClawScribe_{version}_x64-setup.exe"
+        installer = self.base / f"ClawScribe_{version.split('-')[0]}_x64-setup.exe"
         installer.write_bytes(b"non-executable fixture")
         metadata = self.base / "build.txt"
         metadata.write_text(f"product=ClawScribe\nversion={version}\nbuild_commit={commit}\n")

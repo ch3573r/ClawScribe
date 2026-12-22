@@ -7,19 +7,16 @@ interviews, and recorded audio. It captures microphone and system audio from
 your own session, transcribes speech locally, and turns transcripts into
 reviewable meeting notes and action items. No meeting bot is required.
 
-**0.71.0** lets you mark a transcript passage as a task, in saved meetings
-and live while recording, so the summary model lists it as an action item,
-and reworks the bundled summary templates. It also brings everything from
-the 0.68.0 to 0.70.0 previews to stable. See the
-[release notes](docs/releases/0.71.0.md) and
+**0.73.1** protects recordings, transcripts and summaries during cancellation and
+recovery, and brings everything from the 0.72 and 0.73 previews to stable. See
+the [release notes](docs/releases/0.73.1.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
 
-**0.73.0-preview.1** fixes most findings of a product and reliability review:
-Stop frees the recorder before the audio is encoded, audio is no longer lost
-when playback resumes after silence, and a meeting can be kept on this PC. It
-is a prerelease for manual evaluation; the stable update stays on 0.71.0. See
-the [preview notes](docs/releases/0.73.0-preview.1.md). Its installer filenames
-use numeric version `0.73.0`, as required by existing preview updaters.
+**0.74.0-preview.1** uses your custom vocabulary while transcribing, not only
+afterwards, and makes meeting search about three times faster on large
+libraries. It is a prerelease for manual evaluation; the stable update stays on
+0.73.1. See the [preview notes](docs/releases/0.74.0-preview.1.md). Its installer
+filenames use numeric version `0.74.0`, as required by existing preview updaters.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),
