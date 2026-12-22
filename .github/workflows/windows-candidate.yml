@@ -7,8 +7,10 @@ on:
 
 permissions:
   contents: write
-  # The stage job looks up Native library tests runs for the build commit.
+  # The stage job looks up Native library tests runs for the build commit and
+  # the pull request behind a merge commit.
   actions: read
+  pull-requests: read
 
 concurrency:
   group: windows-candidate-${{ github.ref }}

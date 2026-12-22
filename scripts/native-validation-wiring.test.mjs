@@ -226,6 +226,20 @@ test('release reuse requires successful native tests on the exact same-repositor
   assert.match(stepBlock(releaseWorkflow, 'Run native summary and resource regression tests'), /steps\.native_tests\.outputs\.passed_run == ''/);
 });
 
+test('main links a pull request result only for the identical tree and otherwise runs every native step', () => {
+  const lookup = stepBlock(nativeWorkflow, 'Find passing native library tests for the merged tree');
+  assert.match(lookup, /if: \$\{\{ github\.event_name == 'push' \}\}/);
+  assert.match(lookup, /catch \(error\) \{\n.*running the suite/);
+  for (const name of ['Verify the pinned native toolchain', 'Verify the Vulkan loader', 'Build llama-helper sidecar',
+    'Run the native library tests', 'Generate native test summary']) {
+    assert.match(stepBlock(nativeWorkflow, name), /if: \$\{\{ steps\.tested\.outputs\.run == '' \}\}/, name);
+  }
+  // The release accepts the same evidence, after the exact commit and inside its fail-closed lookup.
+  const release = stepBlock(releaseWorkflow, 'Find passing native library tests for the build commit');
+  const fallback = release.indexOf("require('./scripts/find-tested-tree.cjs')");
+  assert.ok(fallback > release.indexOf('listWorkflowRuns({') && fallback < release.indexOf('catch (error)'));
+});
+
 test('the native workflow verifies the pinned toolchain instead of installing it on every run', () => {
   assert.ok(!/choco\s+install/i.test(nativeWorkflow), 'no package installs in the workflow');
   assert.ok(!nativeWorkflow.includes('dtolnay/rust-toolchain'), 'no per-run Rust install');
