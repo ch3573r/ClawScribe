@@ -231,7 +231,11 @@ that fits the term better. A blank is
 never overridden, so silence cannot produce a listed term. Whisper instead takes
 the first 16 terms (at most 192 bytes) as its initial prompt. The engines reread
 the saved list at most every three seconds, so an edit reaches a running
-recording. Cloud providers do not receive the list.
+recording. An approved cloud upload
+carries the list too: Azure Speech as `phraseList` (API version 2025-10-15 or
+later), Hosted Whisper as `prompt` with the local Whisper limits. The connection
+test in Settings does not send it. Its presence is part of the approved
+destination fingerprint, so approvals from before this change must be renewed.
 
 Live transcription snapshots the list for correction once and corrects before ingestion and
 emission; import and retranscription correct stitched segments before database

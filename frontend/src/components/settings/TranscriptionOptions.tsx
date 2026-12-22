@@ -258,7 +258,7 @@ export function TranscriptionOptions() {
         htmlFor="cloud-transcription"
         title={<BetaTitle>Cloud transcription</BetaTitle>}
         description={<>
-          Uploads meeting audio to a service you choose. Off keeps audio on this PC
+          Uploads meeting audio and your custom vocabulary to a service you choose. Off keeps both on this PC
           {cloudTranscriptionFailed && <Note>Could not read this setting. It stays off.</Note>}
           {cloudError && <Note>{cloudError}</Note>}
         </>}
@@ -276,9 +276,9 @@ export function TranscriptionOptions() {
           <DialogHeader>
             <DialogTitle>Enable cloud transcription?</DialogTitle>
             <DialogDescription>
-              Cloud transcription uploads your meeting audio to the selected
-              third-party service for processing. Off by default; local
-              transcription keeps audio on-device.
+              Cloud transcription uploads your meeting audio and your custom
+              vocabulary to the selected third-party service for processing.
+              Off by default; local transcription keeps both on this PC.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

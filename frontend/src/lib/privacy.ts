@@ -187,7 +187,7 @@ function transcriptionOutcome(input: PrivacyInput): TranscriptionOutcome | null 
       detail: `${engine} is saved, but cloud transcription is off, so this PC's engine is used`,
     };
   }
-  return { leaves: true, engine, detail: `${engine} · cloud transcription is on` };
+  return { leaves: true, engine, detail: `${engine} · sends audio and your custom vocabulary` };
 }
 
 export function derivePrivacy(input: PrivacyInput): PrivacyModel {

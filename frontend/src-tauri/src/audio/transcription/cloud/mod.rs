@@ -234,6 +234,8 @@ pub(crate) async fn transcribe_whole_file<R: Runtime>(
             CloudTranscriptionError::auth_config("Cloud transcription API key is missing")
         })?;
 
+    let vocabulary = crate::audio::vocabulary_settings::load_words(app);
+
     match provider {
         PROVIDER_CLOUD_WHISPER => {
             let base_url = config
@@ -257,7 +259,8 @@ pub(crate) async fn transcribe_whole_file<R: Runtime>(
                 api_key,
                 model.clone(),
             )
-            .with_http_opt_in(config.cloud_http_opt_in(provider));
+            .with_http_opt_in(config.cloud_http_opt_in(provider))
+            .with_vocabulary(&vocabulary);
             let scratch_root = whisper_scratch_root(app);
             let cloud_segments = transcribe_whisper_file(
                 &client,
@@ -292,7 +295,8 @@ pub(crate) async fn transcribe_whole_file<R: Runtime>(
                 })?;
             let model = DEFAULT_AZURE_SPEECH_MODEL.to_string();
             let client = azure_speech::AzureSpeechProvider::new(endpoint.to_string(), api_key)
-                .with_http_opt_in(config.cloud_http_opt_in(provider));
+                .with_http_opt_in(config.cloud_http_opt_in(provider))
+                .with_vocabulary(vocabulary);
             let cloud_segments = transcribe_azure_file(
                 &client,
                 audio_path,
@@ -365,9 +369,10 @@ fn destination_for_config(
     let opt_in = config.cloud_http_opt_in(provider);
     crate::openai::secret_destination::validate_secret_destination(endpoint, opt_in)
         .map_err(CloudTranscriptionError::auth_config)?;
+    // Approvals given before the vocabulary was part of the upload do not cover it.
     let fingerprint = format!(
         "{:x}",
-        Sha256::digest(format!("{provider}\0{endpoint}\0{opt_in}"))
+        Sha256::digest(format!("{provider}\0{endpoint}\0{opt_in}\0vocabulary"))
     );
     Ok(ImportCloudDestination {
         endpoint: endpoint.to_owned(),
