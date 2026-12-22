@@ -160,10 +160,13 @@ jobs:
                   repo: context.repo.repo,
                   workflow_id: 'native-library-tests.yml',
                   head_sha: commit,
-                  status: 'success',
-                  per_page: 20,
+                  per_page: 100,
                 });
-                for (const run of data.workflow_runs) {
+                // Not filtered by success: a failed run of this commit rules out every reuse.
+                const failed = data.total_count !== data.workflow_runs.length
+                  || data.workflow_runs.some(run => run.event !== 'workflow_dispatch'
+                    && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
+                for (const run of failed ? [] : data.workflow_runs) {
                   if (run.head_sha !== commit || run.conclusion !== 'success'
                       || run.path !== '.github/workflows/native-library-tests.yml'
                       || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`
@@ -184,7 +187,7 @@ jobs:
                 }
                 // The run for a merge commit links its pull request's result
                 // instead of repeating the suite. Accept that result directly.
-                if (!runUrl) {
+                if (!failed && !runUrl) {
                   const findTestedTree = require('./scripts/find-tested-tree.cjs');
                   runUrl = await findTestedTree({ github, ...context.repo, commit });
                 }
