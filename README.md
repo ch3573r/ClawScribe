@@ -194,7 +194,8 @@ terms (64 characters each) and corrects similar spellings in new recordings,
 imports, and retranscription. A recording uses the list loaded when its live
 transcription starts for spelling correction. Paste several terms at once by
 separating them with commas or line breaks. Move important terms to the front
-to prioritize them in Whisper. Matching supports Unicode names and terms, including
+to prioritize them in Whisper. Parakeet and Nemotron use the whole list to
+recognize these words while transcribing; cloud services do not receive it. Matching supports Unicode names and terms, including
 German umlauts and ß. Short terms require an exact match apart from case and
 punctuation; single-letter keys such as C# and C++ are left unchanged.
 

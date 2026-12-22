@@ -3,7 +3,8 @@ use super::vocabulary::{normalize_custom_words, Vocabulary, DEFAULT_THRESHOLD};
 use crate::api::{TranscriptSegment, TranscriptWord, TranscriptWordTimestampSource};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 
 static PREFERENCE_LOCK: Mutex<()> = Mutex::new(());
@@ -69,6 +70,44 @@ pub(crate) fn read_saved_words(path: &Path) -> (Vec<String>, bool) {
         }
     }
     (words, repaired)
+}
+
+/// The saved word list as the local speech engines read it: a change reaches
+/// a running recording within a few seconds, without a file read per segment.
+pub(crate) struct SavedVocabulary {
+    path: PathBuf,
+    cache: Mutex<Option<(Instant, Arc<[String]>)>>,
+}
+
+impl SavedVocabulary {
+    /// The app keeps every engine's models in `app_data_dir/models`. Without
+    /// that directory there is no profile to read a word list from.
+    pub(crate) fn beside_models(models_dir: Option<&Path>) -> Option<Arc<Self>> {
+        let profile = models_dir?.parent()?;
+        Some(Arc::new(Self {
+            path: portable_path(profile),
+            cache: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn words(&self) -> Arc<[String]> {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((read_at, words)) = cache.as_ref() {
+            if read_at.elapsed() < Duration::from_secs(3) {
+                return words.clone();
+            }
+        }
+        // A save replaces the file; without the lock a read could catch it missing.
+        let words: Arc<[String]> = {
+            let _guard = preference_guard(&PREFERENCE_LOCK);
+            read_saved_words(&self.path).0.into()
+        };
+        *cache = Some((Instant::now(), words.clone()));
+        words
+    }
 }
 
 fn save_words(path: &Path, words: &[String]) -> Result<(), String> {

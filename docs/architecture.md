@@ -216,7 +216,24 @@ punctuation on a non-first word or trailing punctuation before the last word.
 A candidate equal to another listed key cannot be changed to a different key.
 Possessive and exact plural endings are preserved; unchanged spellings produce
 no edits. Matching does not transliterate or expand spoken ampersands.
-Live transcription snapshots the list once and corrects before ingestion and
+
+The list also guides local recognition itself, before that correction
+(`audio/phrase_bias.rs`). Parakeet and Nemotron decode greedily. When the best
+token starts a word, the decoder also tries up to three listed terms whose first
+token scores close to it, each on a copied decoder state. A term is kept only if
+the model carries it to a word boundary and the summed score gap to the model's
+own choices stays within a budget that grows with the term's length. A single
+"s" may follow a term, and the longest finished term wins. Otherwise
+the copy is dropped and the result is the one without a vocabulary. A finished
+term is also dropped when the ordinary decoder has the same letters by then (the
+correction below handles case and spacing), clearly more speech, or a later word
+that fits the term better. A blank is
+never overridden, so silence cannot produce a listed term. Whisper instead takes
+the first 16 terms (at most 192 bytes) as its initial prompt. The engines reread
+the saved list at most every three seconds, so an edit reaches a running
+recording. Cloud providers do not receive the list.
+
+Live transcription snapshots the list for correction once and corrects before ingestion and
 emission; import and retranscription correct stitched segments before database
 and JSON writes, including whole-file cloud results. Empty lists bypass matching.
 The same edit plan updates word anchors: joins merge source ranges, replacement

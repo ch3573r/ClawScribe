@@ -308,6 +308,7 @@ impl LoadedModel {
 
 pub struct ParakeetEngine {
     models_dir: PathBuf,
+    vocabulary: Option<Arc<crate::audio::vocabulary_settings::SavedVocabulary>>,
     current_model: Arc<RwLock<Option<LoadedModel>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -317,6 +318,9 @@ pub struct ParakeetEngine {
 impl ParakeetEngine {
     /// Create a new Parakeet engine with optional custom models directory
     pub fn new_with_models_dir(models_dir: Option<PathBuf>) -> Result<Self> {
+        let vocabulary = crate::audio::vocabulary_settings::SavedVocabulary::beside_models(
+            models_dir.as_deref(),
+        );
         let models_dir = if let Some(dir) = models_dir {
             dir.join("parakeet") // Parakeet models in subdirectory
         } else {
@@ -347,6 +351,7 @@ impl ParakeetEngine {
 
         Ok(Self {
             models_dir,
+            vocabulary,
             current_model: Arc::new(RwLock::new(None)),
             current_model_name: Arc::new(RwLock::new(None)),
             available_models: Arc::new(RwLock::new(HashMap::new())),
@@ -757,8 +762,10 @@ impl ParakeetEngine {
         &self,
         audio_data: Vec<f32>,
     ) -> Result<TimestampedResult> {
+        let vocabulary = self.vocabulary.clone();
         let mut model_guard = self.current_model.clone().write_owned().await;
         crate::audio::inference::run(move |cancelled| {
+            let vocabulary = vocabulary.map(|saved| saved.words()).unwrap_or_default();
             let model = model_guard
                 .as_mut()
                 .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
@@ -773,15 +780,18 @@ impl ParakeetEngine {
             // Transcribe using Parakeet model
             let start = Instant::now();
             let result = match model {
-                LoadedModel::InProcess(model) => model
-                    .transcribe_samples_with_retry(audio_data, &|| {
-                        cancelled.load(std::sync::atomic::Ordering::Acquire)
-                    })
-                    .map_err(anyhow::Error::from),
+                LoadedModel::InProcess(model) => {
+                    model.set_vocabulary(&vocabulary);
+                    model
+                        .transcribe_samples_with_retry(audio_data, &|| {
+                            cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                        .map_err(anyhow::Error::from)
+                }
                 LoadedModel::Worker(worker) => {
                     let timeout = transcription_timeout(audio_data.len());
                     worker
-                        .transcribe(audio_data, timeout, &|| {
+                        .transcribe(audio_data, vocabulary, timeout, &|| {
                             cancelled.load(std::sync::atomic::Ordering::Acquire)
                         })
                         .map_err(anyhow::Error::from)

@@ -1,13 +1,13 @@
 // Commit name to recover the serial whisper engine processing for smaller meetings [Slower processing but dooes not fail] - "before parallel processing implementation"
 
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
+use crate::audio::vocabulary_settings::SavedVocabulary;
 use crate::config::WHISPER_MODEL_CATALOG;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::RwLock;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -68,29 +68,6 @@ mod vocabulary_prompt_tests {
     }
 }
 
-struct VocabularyPrompt {
-    path: PathBuf,
-    cache: Mutex<Option<(Instant, String)>>,
-}
-
-impl VocabularyPrompt {
-    fn read(&self) -> String {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((read_at, prompt)) = cache.as_ref() {
-            if read_at.elapsed() < Duration::from_secs(3) {
-                return prompt.clone();
-            }
-        }
-        let (words, _) = crate::audio::vocabulary_settings::read_saved_words(&self.path);
-        let prompt = vocabulary_initial_prompt(&words);
-        *cache = Some((Instant::now(), prompt.clone()));
-        prompt
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelStatus {
     Available,
@@ -118,7 +95,7 @@ pub struct ModelInfo {
 
 pub struct WhisperEngine {
     models_dir: PathBuf,
-    vocabulary_prompt: Option<Arc<VocabularyPrompt>>,
+    vocabulary: Option<Arc<SavedVocabulary>>,
     current_context: Arc<RwLock<Option<WhisperContext>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -168,15 +145,7 @@ impl WhisperEngine {
 
         // The app's configured Whisper directory is app_data_dir/models.
         // Standalone/default model discovery has no associated app profile.
-        let vocabulary_prompt = models_dir
-            .as_ref()
-            .and_then(|dir| dir.parent())
-            .map(|profile| {
-                Arc::new(VocabularyPrompt {
-                    path: crate::audio::vocabulary_settings::portable_path(profile),
-                    cache: Mutex::new(None),
-                })
-            });
+        let vocabulary = SavedVocabulary::beside_models(models_dir.as_deref());
         let models_dir = if let Some(dir) = models_dir {
             // Use provided directory (for production with app_data_dir)
             dir
@@ -238,7 +207,7 @@ impl WhisperEngine {
 
         let engine = Self {
             models_dir,
-            vocabulary_prompt,
+            vocabulary,
             current_context: Arc::new(RwLock::new(None)),
             current_model: Arc::new(RwLock::new(None)),
             available_models: Arc::new(RwLock::new(HashMap::new())),
@@ -520,7 +489,7 @@ impl WhisperEngine {
         Option<&'static str>,
     )> {
         let ctx_lock = self.current_context.clone().read_owned().await;
-        let vocabulary = self.vocabulary_prompt.clone();
+        let vocabulary = self.vocabulary.clone();
         crate::audio::inference::run(move |cancelled| {
             let ctx = ctx_lock
                 .as_ref()
@@ -534,7 +503,7 @@ impl WhisperEngine {
             // prompt tokens. The pinned text setter leaks its CString per call;
             // borrow these tokens only for the lifetime of this decode.
             let initial_prompt_tokens = vocabulary
-                .map(|vocabulary| vocabulary.read())
+                .map(|vocabulary| vocabulary_initial_prompt(&vocabulary.words()))
                 .filter(|prompt| !prompt.is_empty())
                 .and_then(|prompt| ctx.tokenize(&prompt, INITIAL_PROMPT_BYTES).ok());
 

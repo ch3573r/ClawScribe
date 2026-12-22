@@ -37,6 +37,7 @@ use std::fs;
 use std::path::Path;
 
 use super::features::MelExtractor;
+use crate::audio::phrase_bias::{self, PhraseBias, Transducer};
 
 // Fixed model geometry (identical across the int8/fp16 exports — config.json).
 const MEL_BINS: usize = 128;
@@ -83,6 +84,8 @@ pub struct NemotronModel {
     vocab: Vec<String>,
     lang_slots: HashMap<String, i64>,
     pub(crate) backend: (SessionBackend, SessionBackend),
+    /// The listed words and their form in this model's tokens.
+    vocabulary: (Vec<String>, Option<std::sync::Arc<PhraseBias>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,7 +153,16 @@ impl NemotronModel {
             vocab,
             lang_slots,
             backend: (encoder_backend, decode_backend),
+            vocabulary: (Vec::new(), None),
         })
+    }
+
+    /// Prefer these words while decoding. Repeating the same list is free.
+    pub fn set_vocabulary(&mut self, words: &[String]) {
+        if self.vocabulary.0 != words {
+            let bias = PhraseBias::new(words, &self.vocab, BLANK_ID).map(std::sync::Arc::new);
+            self.vocabulary = (words.to_vec(), bias);
+        }
     }
 
     /// CPU session (decoder/joint, and the encoder's fallback). fp16 runs
@@ -858,10 +870,6 @@ impl NemotronModel {
         let mut clt =
             ArrayD::<f32>::zeros(IxDyn(&[ENCODER_LAYERS, 1, ENCODER_HIDDEN, CONV_CACHE_SIZE]));
         let mut ch_len: i32 = 0;
-        let mut dec_h = ArrayD::<f32>::zeros(IxDyn(&[DECODER_LAYERS, 1, DECODER_HIDDEN]));
-        let mut dec_c = ArrayD::<f32>::zeros(IxDyn(&[DECODER_LAYERS, 1, DECODER_HIDDEN]));
-        let mut dec_hidden = ArrayD::<f32>::zeros(IxDyn(&[1, 1, DECODER_HIDDEN]));
-        self.decoder_step(BLANK_ID as i64, &mut dec_h, &mut dec_c, &mut dec_hidden)?;
 
         // One-hot language prompt mask.
         let mut mask = Array2::<f32>::zeros((1, NUM_PROMPTS));
@@ -872,15 +880,14 @@ impl NemotronModel {
 
         let t0 = std::time::Instant::now();
         let mut stats = SegmentStats::default();
-        let mut text = String::new();
+        // The encoder does not depend on the emitted tokens, so the whole segment is
+        // encoded first. A listed term can then be followed across window borders.
+        let mut frames = Vec::new();
         for k in 0..total_windows {
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(NemotronError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "Transcription cancelled",
-                )));
+                return Err(cancelled_error());
             }
-            text.push_str(&self.run_window(
+            self.encode_window(
                 &mel,
                 k * CHUNK_MEL_FRAMES,
                 produced,
@@ -889,12 +896,11 @@ impl NemotronModel {
                 &mut clc,
                 &mut clt,
                 &mut ch_len,
-                &mut dec_h,
-                &mut dec_c,
-                &mut dec_hidden,
+                &mut frames,
                 &mut stats,
-            )?);
+            )?;
         }
+        let text = self.decode_frames(&frames, cancelled, &mut stats)?;
         let secs = (padded.len() as f32 / 16_000.0).max(0.001);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let avg_enc_ms = stats.enc_ms / (total_windows.max(1) as f64);
@@ -919,7 +925,7 @@ impl NemotronModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_window(
+    fn encode_window(
         &mut self,
         mel: &[Vec<f32>],
         f0: usize,
@@ -929,11 +935,9 @@ impl NemotronModel {
         clc: &mut ArrayD<f32>,
         clt: &mut ArrayD<f32>,
         ch_len: &mut i32,
-        dec_h: &mut ArrayD<f32>,
-        dec_c: &mut ArrayD<f32>,
-        dec_hidden: &mut ArrayD<f32>,
+        frames: &mut Vec<f32>,
         stats: &mut SegmentStats,
-    ) -> Result<String, NemotronError> {
+    ) -> Result<(), NemotronError> {
         // Slice the contiguous 32-frame window [f0 .. f0+32] out of the
         // segment's continuous mel (zero-pad any frames past the end).
         let mut audio = Array::zeros((1, MEL_BINS, CHUNK_MEL_FRAMES));
@@ -959,16 +963,13 @@ impl NemotronModel {
         ])?;
         stats.enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
 
-        // Own the encoder output + roll caches, then drop `outputs` so the
-        // borrow on `self.encoder` is released before the decode loop (which
-        // needs `&mut self` for the joint/decoder sessions).
         let enc = outputs
             .get("encoded_output")
             .ok_or_else(|| NemotronError::OutputNotFound("encoded_output".into()))?
             .try_extract_array::<f32>()?
-            .into_dimensionality::<ndarray::Ix3>()?
-            .to_owned(); // [1, T, 1024]
-        let t_out = enc.shape()[1];
+            .into_dimensionality::<ndarray::Ix3>()?; // [1, T, 1024]
+        stats.encoded_frames += enc.shape()[1] as u64;
+        frames.extend(enc.iter());
 
         *pre_cache = outputs
             .get("new_pre_cache")
@@ -993,33 +994,44 @@ impl NemotronModel {
                 }
             }
         }
-        drop(outputs);
+        Ok(())
+    }
 
-        // Greedy RNN-T over the committed encoder frames. Reuse one [1,1,1024]
-        // scratch tensor for the per-frame encoder slice instead of allocating a
-        // fresh Vec+Array each frame, and argmax the joint logits in place.
-        stats.encoded_frames += t_out as u64;
-        let t_dec = std::time::Instant::now();
-        let mut emitted = String::new();
-        let mut enc_frame = Array::zeros((1, 1, ENCODER_HIDDEN)).into_dyn();
-        for frame in 0..t_out {
-            for k in 0..ENCODER_HIDDEN {
-                enc_frame[[0, 0, k]] = enc[[0, frame, k]];
-            }
-            for _ in 0..MAX_SYMBOLS {
-                stats.joint_calls += 1;
-                let best = self.joint_argmax(&enc_frame, dec_hidden)?;
-                if best == BLANK_ID {
-                    break;
-                }
-                emitted.push_str(&self.token_to_text(best));
-                stats.emitted_tokens += 1;
-                stats.decoder_calls += 1;
-                self.decoder_step(best as i64, dec_h, dec_c, dec_hidden)?;
-            }
-        }
-        stats.dec_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
-        Ok(emitted)
+    /// Greedy RNN-T over the segment's encoder frames (`ENCODER_HIDDEN` values each).
+    fn decode_frames(
+        &mut self,
+        frames: &[f32],
+        cancelled: &std::sync::atomic::AtomicBool,
+        stats: &mut SegmentStats,
+    ) -> Result<String, NemotronError> {
+        let started = std::time::Instant::now();
+        let mut start = DecodePosition {
+            h: ArrayD::zeros(IxDyn(&[DECODER_LAYERS, 1, DECODER_HIDDEN])),
+            c: ArrayD::zeros(IxDyn(&[DECODER_LAYERS, 1, DECODER_HIDDEN])),
+            hidden: ArrayD::zeros(IxDyn(&[1, 1, DECODER_HIDDEN])),
+            frame: 0,
+            emitted: 0,
+        };
+        self.decoder_step(
+            BLANK_ID as i64,
+            &mut start.h,
+            &mut start.c,
+            &mut start.hidden,
+        )?;
+        let bias = self.vocabulary.1.clone();
+        let mut decoder = FrameDecoder {
+            model: self,
+            frames,
+            cancelled,
+            stats,
+        };
+        let tokens = phrase_bias::decode(&mut decoder, start, BLANK_ID, bias.as_deref())?;
+        stats.emitted_tokens += tokens.len() as u64;
+        stats.dec_ms += started.elapsed().as_secs_f64() * 1000.0;
+        Ok(tokens
+            .into_iter()
+            .map(|(token, _)| self.token_to_text(token))
+            .collect())
     }
 
     fn decoder_step(
@@ -1053,30 +1065,28 @@ impl NemotronModel {
         Ok(())
     }
 
-    /// Run the joint network and return the argmax token id directly, without
-    /// copying all `N_LOGITS` (~13k) logits into a Vec first. Tie-breaking matches
-    /// the previous `argmax(&Vec)` (`max_by` keeps the last maximum).
-    fn joint_argmax(
+    /// Run the joint network and let `choose` pick a token from its logits,
+    /// without copying all `N_LOGITS` (~13k) of them first.
+    fn joint_choose(
         &mut self,
-        enc_frame: &ArrayD<f32>,
+        enc_frame: ndarray::ArrayView3<'_, f32>,
         dec_hidden: &ArrayD<f32>,
+        choose: &mut dyn FnMut(&[f32]) -> i32,
     ) -> Result<i32, NemotronError> {
         let outputs = self.joint.run(inputs![
-            "encoder_output" => TensorRef::from_array_view(enc_frame.view())?,
+            "encoder_output" => TensorRef::from_array_view(enc_frame)?,
             "decoder_output" => TensorRef::from_array_view(dec_hidden.view())?,
         ])?;
         let logits = outputs
             .get("logits")
             .ok_or_else(|| NemotronError::OutputNotFound("logits".into()))?
             .try_extract_array::<f32>()?;
-        let best = logits
-            .iter()
-            .take(N_LOGITS)
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i as i32)
-            .unwrap_or(BLANK_ID);
-        Ok(best)
+        let logits = logits.as_slice().ok_or_else(|| {
+            NemotronError::Shape(ndarray::ShapeError::from_kind(
+                ndarray::ErrorKind::IncompatibleShape,
+            ))
+        })?;
+        Ok(choose(&logits[..logits.len().min(N_LOGITS)]))
     }
 
     fn token_to_text(&self, id: i32) -> String {
@@ -1095,6 +1105,73 @@ impl NemotronModel {
         }
         format!("{lead}{body}")
     }
+}
+
+#[derive(Clone)]
+struct DecodePosition {
+    h: ArrayD<f32>,
+    c: ArrayD<f32>,
+    hidden: ArrayD<f32>,
+    frame: usize,
+    emitted: usize,
+}
+
+struct FrameDecoder<'a> {
+    model: &'a mut NemotronModel,
+    frames: &'a [f32],
+    cancelled: &'a std::sync::atomic::AtomicBool,
+    stats: &'a mut SegmentStats,
+}
+
+impl Transducer for FrameDecoder<'_> {
+    type Position = DecodePosition;
+    type Error = NemotronError;
+
+    fn frame(&self, position: &DecodePosition) -> Option<usize> {
+        (position.frame < self.frames.len() / ENCODER_HIDDEN).then_some(position.frame)
+    }
+
+    fn score(
+        &mut self,
+        position: &DecodePosition,
+        choose: &mut dyn FnMut(&[f32]) -> i32,
+    ) -> Result<i32, NemotronError> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(cancelled_error());
+        }
+        let from = position.frame * ENCODER_HIDDEN;
+        let frame = ndarray::ArrayView3::from_shape(
+            (1, 1, ENCODER_HIDDEN),
+            &self.frames[from..from + ENCODER_HIDDEN],
+        )?;
+        self.stats.joint_calls += 1;
+        self.model.joint_choose(frame, &position.hidden, choose)
+    }
+
+    fn advance(&mut self, position: &mut DecodePosition, token: i32) -> Result<(), NemotronError> {
+        if token != BLANK_ID {
+            self.stats.decoder_calls += 1;
+            self.model.decoder_step(
+                token as i64,
+                &mut position.h,
+                &mut position.c,
+                &mut position.hidden,
+            )?;
+            position.emitted += 1;
+        }
+        if token == BLANK_ID || position.emitted >= MAX_SYMBOLS {
+            position.frame += 1;
+            position.emitted = 0;
+        }
+        Ok(())
+    }
+}
+
+fn cancelled_error() -> NemotronError {
+    NemotronError::Io(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "Transcription cancelled",
+    ))
 }
 
 /// Per-segment decode metrics, accumulated across windows for one summary log

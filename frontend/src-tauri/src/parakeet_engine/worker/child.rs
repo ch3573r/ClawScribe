@@ -25,7 +25,7 @@ pub(super) fn run() -> i32 {
             Ok(None) => return 0,
             Err(_) => return 2,
         };
-        if !matches!(request, Request::Transcribe) && !samples.is_empty() {
+        if !matches!(request, Request::Transcribe { .. }) && !samples.is_empty() {
             return 2;
         }
         let response = match request {
@@ -58,16 +58,21 @@ pub(super) fn run() -> i32 {
                     Err(_) => Response::Error("Parakeet model could not be loaded".into()),
                 }
             }
-            Request::Transcribe => match model.as_mut() {
-                Some(model) => match model.transcribe_samples_with_retry(samples, &|| false) {
-                    Ok(result) => Response::Transcript {
-                        text: result.text,
-                        timestamps: result.timestamps,
-                        tokens: result.tokens,
-                        encoder_length_clamped: std::mem::take(&mut model.encoder_length_clamped),
-                    },
-                    Err(_) => Response::Error("Parakeet transcription failed".into()),
-                },
+            Request::Transcribe { vocabulary } => match model.as_mut() {
+                Some(model) => {
+                    model.set_vocabulary(&vocabulary);
+                    match model.transcribe_samples_with_retry(samples, &|| false) {
+                        Ok(result) => Response::Transcript {
+                            text: result.text,
+                            timestamps: result.timestamps,
+                            tokens: result.tokens,
+                            encoder_length_clamped: std::mem::take(
+                                &mut model.encoder_length_clamped,
+                            ),
+                        },
+                        Err(_) => Response::Error("Parakeet transcription failed".into()),
+                    }
+                }
                 None => Response::Error("No Parakeet model loaded".into()),
             },
             Request::Shutdown => return 0,
