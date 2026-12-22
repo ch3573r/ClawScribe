@@ -174,9 +174,10 @@ pub struct AzureSpeechProvider {
     endpoint: String,
     api_key: String,
     allow_unencrypted: bool,
+    vocabulary: Vec<String>,
 }
 
-crate::credentials::debug_without_secrets!(AzureSpeechProvider { endpoint, allow_unencrypted; secret api_key });
+crate::credentials::debug_without_secrets!(AzureSpeechProvider { endpoint, allow_unencrypted; secret api_key, vocabulary });
 
 impl AzureSpeechProvider {
     pub fn new(endpoint: String, api_key: String) -> Self {
@@ -184,11 +185,18 @@ impl AzureSpeechProvider {
             endpoint,
             api_key,
             allow_unencrypted: false,
+            vocabulary: Vec::new(),
         }
     }
 
     pub fn with_http_opt_in(mut self, allow: bool) -> Self {
         self.allow_unencrypted = allow;
+        self
+    }
+
+    /// Names and terms sent with the audio as recognition hints.
+    pub fn with_vocabulary(mut self, words: Vec<String>) -> Self {
+        self.vocabulary = words;
         self
     }
 
@@ -219,6 +227,9 @@ impl AzureSpeechProvider {
             .filter(|value| !value.is_empty() && !matches!(*value, "auto" | "auto-translate"))
         {
             definition["locales"] = json!([normalize_azure_locale(language)]);
+        }
+        if !self.vocabulary.is_empty() && supports_phrase_list(&self.endpoint()) {
+            definition["phraseList"] = json!({ "phrases": self.vocabulary });
         }
         let definition = Part::text(definition.to_string())
             .mime_str("application/json")
@@ -330,6 +341,16 @@ pub fn fast_transcription_endpoint(endpoint: &str) -> String {
     } else {
         format!("{trimmed}/speechtotext/transcriptions:transcribe?api-version={API_VERSION}")
     }
+}
+
+/// Azure accepts `phraseList` from API version 2025-10-15. A saved endpoint may
+/// name an older version, which would reject or ignore it.
+fn supports_phrase_list(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        url.query_pairs().any(|(name, version)| {
+            name.eq_ignore_ascii_case("api-version") && version.get(..10) >= Some(API_VERSION)
+        })
+    })
 }
 
 fn normalize_azure_locale(language: &str) -> String {
@@ -510,9 +531,11 @@ mod tests {
         let provider = AzureSpeechProvider::new(
             "https://speech.example.com".into(),
             "fake-provider-key-000000".into(),
-        );
+        )
+        .with_vocabulary(vec!["Private Name".into()]);
         let shown = format!("{provider:?}");
         assert!(!shown.contains("fake-provider-key-000000"));
+        assert!(!shown.contains("Private Name"));
         assert!(shown.contains("AzureSpeechProvider"));
     }
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -623,9 +646,46 @@ mod tests {
                 .unwrap();
             let request = request_handle.await.unwrap();
             assert!(!request.contains("locales"));
+            assert!(!request.contains("phraseList"));
             assert!(!request.contains("enhancedMode"));
             assert!(!request.contains(r#""model""#));
         }
+    }
+
+    #[tokio::test]
+    async fn vocabulary_is_sent_as_a_phrase_list_only_to_versions_that_accept_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("synthetic.wav");
+        tokio::fs::write(&audio, b"synthetic-audio").await.unwrap();
+        for (path, sent) in [
+            ("", true),
+            (
+                "/speechtotext/transcriptions:transcribe?api-version=2024-11-15",
+                false,
+            ),
+        ] {
+            let (endpoint, request_handle) = spawn_one_response_server(
+                "HTTP/1.1 200 OK",
+                r#"{"phrases":[{"text":"Ja.","offsetMilliseconds":0,"durationMilliseconds":500}]}"#,
+                "application/json",
+            )
+            .await;
+            AzureSpeechProvider::new(format!("{endpoint}{path}"), "test-key".into())
+                .with_vocabulary(vec!["Müller \"MX\"".into(), "ChargeBee".into()])
+                .transcribe_path(&audio, "synthetic.wav", "audio/wav", None)
+                .await
+                .unwrap();
+            let request = request_handle.await.unwrap();
+            assert_eq!(
+                request.contains(r#""phraseList":{"phrases":["Müller \"MX\"","ChargeBee"]}"#),
+                sent
+            );
+            assert_eq!(request.contains("ChargeBee"), sent);
+        }
+        assert!(supports_phrase_list(
+            "https://a.example/x?api-version=2026-01-01-preview"
+        ));
+        assert!(!supports_phrase_list("https://a.example/x?other=1"));
     }
 
     #[tokio::test]

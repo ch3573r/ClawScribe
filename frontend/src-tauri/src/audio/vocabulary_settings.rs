@@ -130,10 +130,10 @@ fn save_words(path: &Path, words: &[String]) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_custom_vocabulary<R: Runtime>(app: AppHandle<R>) -> Result<Vec<String>, String> {
-    Ok(read_words(&app))
+    Ok(load_words(&app))
 }
 
-fn read_words<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+pub(crate) fn load_words<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
     let _guard = preference_guard(&PREFERENCE_LOCK);
     let (words, repaired) = match app.path().app_data_dir() {
         Ok(directory) => read_saved_words(&directory.join(STORE)),
@@ -164,7 +164,7 @@ pub fn set_custom_vocabulary<R: Runtime>(
 }
 
 pub(super) fn load_vocabulary<R: Runtime>(app: &AppHandle<R>) -> Vocabulary {
-    Vocabulary::new(read_words(app))
+    Vocabulary::new(load_words(app))
 }
 
 pub(super) fn correct_segments(vocabulary: &Vocabulary, segments: &mut [TranscriptSegment]) {

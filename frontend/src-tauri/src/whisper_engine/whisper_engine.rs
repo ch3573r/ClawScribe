@@ -15,7 +15,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 const INITIAL_PROMPT_BYTES: usize = 192;
 const INITIAL_PROMPT_TERMS: usize = 16;
 
-fn vocabulary_initial_prompt(words: &[String]) -> String {
+pub(crate) fn vocabulary_initial_prompt(words: &[String]) -> String {
     let mut prompt = String::new();
     for term in words.iter().take(INITIAL_PROMPT_TERMS) {
         // The store validates entries; also exclude Whisper's special-token

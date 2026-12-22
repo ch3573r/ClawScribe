@@ -17,9 +17,10 @@ pub struct OpenAiWhisperProvider {
     api_key: String,
     model: String,
     allow_unencrypted: bool,
+    prompt: String,
 }
 
-crate::credentials::debug_without_secrets!(OpenAiWhisperProvider { base_url, model, allow_unencrypted; secret api_key });
+crate::credentials::debug_without_secrets!(OpenAiWhisperProvider { base_url, model, allow_unencrypted; secret api_key, prompt });
 
 impl OpenAiWhisperProvider {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
@@ -28,11 +29,20 @@ impl OpenAiWhisperProvider {
             api_key,
             model,
             allow_unencrypted: false,
+            prompt: String::new(),
         }
     }
 
     pub fn with_http_opt_in(mut self, allow: bool) -> Self {
         self.allow_unencrypted = allow;
+        self
+    }
+
+    /// Names and terms sent as the prompt, with the limits local Whisper uses.
+    pub fn with_vocabulary(mut self, words: &[String]) -> Self {
+        self.prompt = crate::whisper_engine::vocabulary_initial_prompt(words)
+            .trim()
+            .to_string();
         self
     }
 
@@ -76,8 +86,12 @@ impl OpenAiWhisperProvider {
         if let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) {
             form = form.text("language", normalize_language(language));
         }
+        if !self.prompt.is_empty() {
+            form = form.text("prompt", self.prompt.clone());
+        }
         Ok(form)
     }
+
     pub(super) async fn transcribe_path(
         &self,
         audio_path: &Path,
@@ -403,6 +417,27 @@ mod tests {
         assert!(request.contains("word"));
         assert!(request.contains(r#"name="language""#));
         assert!(request.contains("en"));
+        assert!(!request.contains(r#"name="prompt""#));
+    }
+
+    #[tokio::test]
+    async fn vocabulary_is_sent_as_a_bounded_prompt() {
+        let (base_url, request_handle) =
+            spawn_one_response_server("HTTP/1.1 200 OK", r#"{"text":"hello"}"#, "application/json")
+                .await;
+        let mut words = vec!["Müller".to_string(), "ChargeBee".to_string()];
+        words.extend((0..40).map(|index| format!("Term {index}")));
+        let provider = OpenAiWhisperProvider::new(base_url, "test-key".into(), "whisper-1".into())
+            .with_vocabulary(&words);
+        assert!(!format!("{provider:?}").contains("ChargeBee"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("audio.wav");
+        tokio::fs::write(&audio, b"synthetic-audio").await.unwrap();
+        provider.transcribe_path(&audio, None, false).await.unwrap();
+        let request = request_handle.await.unwrap();
+        assert!(request.contains("name=\"prompt\"\r\n\r\nMüller, ChargeBee, Term 0"));
+        assert!(!request.contains("Term 14"));
     }
 
     #[tokio::test]

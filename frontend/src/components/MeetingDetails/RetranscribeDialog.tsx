@@ -318,7 +318,7 @@ export function RetranscribeDialog({
                 <label className="flex items-start gap-2">
                   <Checkbox checked={approvedDestination === destination.fingerprint}
                     onCheckedChange={checked => setApprovedDestination(checked === true ? destination.fingerprint : null)} />
-                  <span className="break-all">Allow this meeting’s saved audio to upload to {destination.endpoint} for transcription.</span>
+                  <span className="break-all">Allow this meeting’s saved audio and your custom vocabulary to upload to {destination.endpoint} for transcription.</span>
                 </label>
               ) : <p role={destinationError ? 'alert' : 'status'}>{destinationError ?? 'Checking the cloud transcription destination…'}</p>}
             </div>

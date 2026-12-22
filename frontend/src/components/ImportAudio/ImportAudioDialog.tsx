@@ -248,7 +248,7 @@ export function ImportAudioDialog({ open, onOpenChange, preselectedFiles }: Impo
               {cloudProvider && <div className="space-y-1 rounded-md border border-border p-2 text-sm">
                 {destination ? <label className="flex items-start gap-2">
                   <Checkbox checked={approvedDestination === destination.fingerprint} onCheckedChange={checked => setApprovedDestination(checked === true ? destination.fingerprint : null)} />
-                  <span className="break-all">Allow all {drafts.length} selected files to upload to {destination.endpoint} for transcription.</span>
+                  <span className="break-all">Allow all {drafts.length} selected files and your custom vocabulary to upload to {destination.endpoint} for transcription.</span>
                 </label> : <p>{destinationError ?? 'Checking the cloud transcription destination…'}</p>}
               </div>}
               <div className="flex items-start gap-2">
