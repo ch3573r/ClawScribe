@@ -12,6 +12,9 @@ name: Native library tests
 # provision-toolchain may install what is missing. The frontend assets that the
 # native build embeds are rebuilt from the checked-out commit on every run. The
 # job holds read-only repository access and publishes, tags and uploads nothing.
+#
+# A merge usually leaves main with exactly the tree its pull request tested. The
+# push run then links that result instead of repeating the suite.
 on:
   pull_request:
     paths:
@@ -48,6 +51,9 @@ on:
 
 permissions:
   contents: read
+  # Look up the pull request run that tested a merge commit's tree.
+  actions: read
+  pull-requests: read
 
 defaults:
   run:
@@ -108,10 +114,28 @@ jobs:
       - name: Reject private paths and committed secrets
         run: node scripts/verify-public-repo-safety.mjs
 
+      - name: Find passing native library tests for the merged tree
+        id: tested
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let run = '';
+            try {
+              const findTestedTree = require('./scripts/find-tested-tree.cjs');
+              run = await findTestedTree({ github, ...context.repo, commit: context.sha });
+            } catch (error) {
+              core.warning(`Could not look up the pull request run (${error.message}); running the suite.`);
+            }
+            if (run) await core.summary.addRaw(`The pull request already passed the native library tests on this tree: ${run}`).write();
+            core.info(run ? `Already tested: ${run}` : 'No passing pull request run for this tree.');
+            core.setOutput('run', run);
+
       # Rust, LLVM and the Vulkan SDK are the pins of the release workflow. A
       # missing or different one fails here with what to provision.
       - name: Verify the pinned native toolchain
         id: toolchain
+        if: ${{ steps.tested.outputs.run == '' }}
         env:
           PROVISION: ${{ github.event_name == 'workflow_dispatch' && inputs['provision-toolchain'] }}
         run: |
@@ -135,6 +159,7 @@ jobs:
       # Probes for a loadable vulkan-1.dll. Only a manual provisioning run may
       # install the SDK's signed runtime, and only when the loader is missing.
       - name: Verify the Vulkan loader
+        if: ${{ steps.tested.outputs.run == '' }}
         env:
           PROVISION: ${{ github.event_name == 'workflow_dispatch' && inputs['provision-toolchain'] }}
         run: |
@@ -146,15 +171,18 @@ jobs:
           }
 
       - name: Remove host-tuned Whisper build caches
+        if: ${{ steps.tested.outputs.run == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           node frontend/scripts/verify-windows-portability.mjs --remove-stale
 
       - name: Bound the local build cache and require free space
+        if: ${{ steps.tested.outputs.run == '' }}
         run: ./frontend/scripts/limit-native-test-cache.ps1
 
       - name: Build llama-helper sidecar
+        if: ${{ steps.tested.outputs.run == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -170,6 +198,7 @@ jobs:
       # the unoptimized library tests with debug assertions
       # (test-windows-native.ps1 fails on a missing, empty or failing group).
       - name: Run the native library tests
+        if: ${{ steps.tested.outputs.run == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -181,6 +210,7 @@ jobs:
         run: ./frontend/scripts/limit-native-test-cache.ps1 -NoFailOnLowSpace
 
       - name: Generate native test summary
+        if: ${{ steps.tested.outputs.run == '' }}
         run: |
           @(
             '## Native library tests',

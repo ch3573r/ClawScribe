@@ -256,7 +256,10 @@ on the synthetic fixture in the normal suite.
 
 Trusted pull requests and pushes to `main` that touch native code, scripts or
 the native workflow run these groups automatically in **Native library tests**
-(`native-library-tests.yml`). Pull request runs test the head commit. The job
+(`native-library-tests.yml`). Pull request runs test the head commit. When a merge
+leaves `main` with exactly the tree its pull request tested, the run on `main` links
+that result instead of repeating the suite, and a release build of the merge commit
+accepts it too. A different tree, a direct push or a failed lookup runs the suite. The job
 skips `release/**` pull request heads because pushes to those branches run the
 release candidate workflow. A release pull request therefore shows this check
 as skipped; the evidence for its commit is the **Stage Windows release

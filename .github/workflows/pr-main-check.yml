@@ -88,6 +88,9 @@ jobs:
       - name: Test the native validation wiring
         run: node --test scripts/native-validation-wiring.test.mjs
 
+      - name: Test the native result lookup
+        run: node --test scripts/find-tested-tree.test.mjs
+
       - name: Test the diarization evaluation set builder
         run: node --test scripts/build-diarization-eval-set.test.mjs
 
