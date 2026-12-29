@@ -25,7 +25,7 @@ export function reportBatches(source, sha) {
 
 async function publish() {
   const env = process.env;
-  if (env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || env.GITHUB_REPOSITORY !== 'ch3573r/ClawScribe'
+  if (env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || !['ch3573r/ClawScribe', 'Rismondo-Net/ClawScribe'].includes(env.GITHUB_REPOSITORY)
       || env.RUNNER_ENVIRONMENT !== 'self-hosted' || !env.EXPECTED_BUILD_RUNNER
       || env.RUNNER_NAME?.toLowerCase() !== env.EXPECTED_BUILD_RUNNER.toLowerCase()
       || env.COMPUTERNAME?.toLowerCase() !== env.EXPECTED_BUILD_RUNNER.toLowerCase()

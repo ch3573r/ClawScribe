@@ -1,9 +1,10 @@
 param([switch]$Acceptance, [bool]$FullSuite = $true, [switch]$ConversationOnly, [switch]$RetrievalAcceptance, [switch]$MutationAcceptance, [switch]$AnswerAcceptance)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if ([string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
+if (-not $AnswerAcceptance -and $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required.' }
+if ($AnswerAcceptance -and ([string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
     $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER -or
-    $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER) { throw 'Designated build runner required.' }
+    $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER)) { throw 'Designated build runner required.' }
 function Initialize-AnswerQaProfile {
     if ([string]::IsNullOrWhiteSpace($env:CLAWSCRIBE_VALIDATION_ROOT)) { throw 'An explicit isolated validation root is required.' }
     $validationRoot = [System.IO.Path]::GetFullPath($env:CLAWSCRIBE_VALIDATION_ROOT)

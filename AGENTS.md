@@ -69,13 +69,11 @@ This is a public repository.
   includes publishing/releasing. Never force-push unless explicitly authorized.
 - Do not bump versions, tag, publish, or create a release unless the user asks
   for a release.
-- Run every CI job, installer build, and native Windows diagnostic only on the
-  designated local self-hosted runner configured by `CLAWSCRIBE_BUILD_RUNNER`.
-  Never select a GitHub-hosted runner or revive historical hosted workflows.
-  Keep machine names out of committed files and build caches/test installers
-  local. PR jobs must exclude forks and untrusted authors before scheduling on
-  the persistent runner. See `docs/windows-release.md` for trust and spending
-  controls.
+- Use standard GitHub-hosted runners for public CI. Frontend validation runs
+  on Ubuntu and native checks and packaging run on Windows. Do not select paid
+  runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+  Only manual local-provider QA may target a separately enabled, guarded machine.
+  See [Windows releases](docs/windows-release.md) for signing and runner policy.
 
 ## Source Map
 

@@ -51,7 +51,7 @@ on:
         type: boolean
         default: false
       build-ref:
-        description: Commit, branch, or tag to build
+        description: Optional exact commit SHA matching the selected ref
         required: false
         type: string
         default: ""
@@ -83,45 +83,44 @@ env:
 jobs:
   build:
     name: Build ClawScribe Windows installers
-    runs-on: [self-hosted, Windows, X64, clawscribe]
-    timeout-minutes: 90
+    runs-on: windows-2025
+    environment: windows-release
+    timeout-minutes: 180
     permissions:
       contents: write # create/update GitHub Releases when publish=true
       actions: read # find a passing Native library tests run for the build commit
       pull-requests: read # find the pull request behind a merge commit
 
     steps:
-      - name: Require the designated local build machine
+      - name: Check hosted runner and repository visibility
         shell: pwsh
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
-              [string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-              $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER -or
-              $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
-            throw 'Builds require the local machine configured in CLAWSCRIBE_BUILD_RUNNER.'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
           }
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          # Self-hosted runner: keep untracked build outputs (target/, node_modules)
-          # between runs so cargo/tauri builds are incremental. Source files are
-          # still reset to the checked-out ref; only ignored artifacts persist.
-          clean: false
+          persist-credentials: false
+          clean: true
 
-      - name: Checkout requested build ref
-        if: ${{ inputs['build-ref'] != '' }}
+      - name: Check release commit
         shell: pwsh
+        env:
+          BUILD_REF: ${{ inputs['build-ref'] }}
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          git checkout --detach "${{ inputs['build-ref'] }}"
+          if (($env:BUILD_REF -and $env:BUILD_REF -ne $env:GITHUB_SHA) -or (git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
+            throw 'The signing job must build the commit selected by its protected ref.'
+          }
 
       - name: Validate release mode and identify exact build commit
         id: build_identity
@@ -269,22 +268,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $sourceVersion = $env:CLAWSCRIBE_SOURCE_VERSION
           $installerVersion = $env:CLAWSCRIBE_INSTALLER_VERSION
-          if ($sourceVersion -eq $installerVersion) {
-            Write-Host "No prerelease suffix on $sourceVersion; updater-version guard not applicable."
-            exit 0
-          }
-          $manifestUrl = "https://github.com/ch3573r/ClawScribe/releases/latest/download/latest.json"
-          try {
-            $published = Invoke-RestMethod -Uri $manifestUrl -Headers @{ "User-Agent" = "clawscribe-release-guard" } -ErrorAction Stop
-          } catch {
-            Write-Host "No published updater manifest at $manifestUrl (first release?). Skipping guard."
-            exit 0
-          }
+          $manifestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          $published = Invoke-RestMethod -Uri $manifestUrl -Headers @{ "User-Agent" = "clawscribe-release-guard" } -ErrorAction Stop
           $publishedVersion = "$($published.version)".Trim()
-          if (-not $publishedVersion) {
-            Write-Host "Published manifest carried no version field; skipping guard."
-            exit 0
-          }
+          if (-not $publishedVersion) { throw 'Stable updater manifest has no version.' }
           if ([version]$installerVersion -le [version]$publishedVersion) {
             throw "Updater guard failed: this publish strips to runtime version $installerVersion (from $sourceVersion), which is not greater than the currently published updater version $publishedVersion. A prerelease bump that strips to the same-or-lower X.Y.Z is invisible to the default Tauri updater and installed clients would never see it. Bump the numeric version (e.g. patch: $installerVersion -> next) so the stripped installer version advances."
           }
@@ -324,11 +311,6 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      # Build cache is provided by the self-hosted runner's persistent disk
-      # (the runner's Cargo/pnpm stores, plus clean:false above to keep
-      # target/ between runs). No GitHub Actions cache is used, so nothing is
-      # written to the repo's Actions cache storage.
-
       - name: Install LLVM
         shell: pwsh
         run: |
@@ -337,8 +319,6 @@ jobs:
           # Pin LLVM 20.x: bindgen 0.69 (via whisper-rs-sys) mis-parses the
           # whisper_full_params struct with clang 21+, dropping fields and
           # failing the build. 20.1.8 matches the GitHub-hosted image.
-          # The persistent runner keeps LLVM between runs, so Chocolatey runs
-          # only when clang or libclang is missing or clang reports another version.
           $llvmBin = "C:\Program Files\LLVM\bin"
           $clang = Join-Path $llvmBin "clang.exe"
           $installedLlvm = ""
@@ -508,7 +488,7 @@ jobs:
         if: ${{ !inputs['check-only'] }}
         shell: pwsh
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -640,13 +620,12 @@ jobs:
           cd frontend
           .\scripts\build-windows-release.ps1 -Feature ${{ inputs.feature }} -CheckOnly
 
-      - name: Report locally retained Windows installers
+      - name: Report temporary build results
         if: ${{ !inputs['check-only'] && !inputs.publish && !inputs['draft-release'] }}
         shell: pwsh
         run: |
           @'
-          Windows installers and verification metadata remain on the designated local build machine in `frontend/src-tauri/target/release/bundle`, relative to its checkout.
-          No GitHub Actions artifact or cache was uploaded. A later build may replace these local outputs; copy them locally before starting another build if they are needed.
+          Test outputs expire with this VM. No Actions artifact or cache is uploaded.
           Use an explicitly requested draft or published release when GitHub distribution is needed.
           '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -742,11 +721,11 @@ jobs:
             throw "No .sig found - is createUpdaterArtifacts true and TAURI_SIGNING_PRIVATE_KEY set?"
           }
           $signature = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
-          $url = "https://github.com/ch3573r/ClawScribe/releases/download/v$sourceVersion/$nsisName"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$sourceVersion/$nsisName"
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $manifest = [ordered]@{
             version   = $manifestVersion
-            notes     = "See https://github.com/ch3573r/ClawScribe/releases/tag/v$sourceVersion"
+            notes     = "See https://github.com/$env:GITHUB_REPOSITORY/releases/tag/v$sourceVersion"
             pub_date  = $pubDate
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{ signature = $signature; url = $url }

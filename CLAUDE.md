@@ -74,13 +74,11 @@ cd frontend
 .\scripts\build-windows-release.ps1
 ```
 
-Run all CI validation, installer builds, and native Windows diagnostics on the
-designated local self-hosted machine configured by the `CLAWSCRIBE_BUILD_RUNNER`
-Actions variable. No workflow may use a hosted runner. PR jobs must exclude
-forks and untrusted authors before scheduling on the persistent machine. Keep
-caches and test installers local. Use the public-safe runner setup in
-`docs/windows-release.md`; never commit the actual machine name or revive
-legacy hosted workflows.
+Use standard GitHub-hosted runners for public CI. Frontend validation runs
+on Ubuntu and native checks and packaging run on Windows. Do not select paid
+runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+Only manual local-provider QA may target a separately enabled, guarded machine.
+See [Windows releases](docs/windows-release.md) for signing and runner policy.
 
 Use GPU feature scripts only when the task is specifically about acceleration:
 

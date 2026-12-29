@@ -16,26 +16,23 @@ permissions:
 
 jobs:
   loader:
-    runs-on: [self-hosted, Windows, X64, clawscribe]
+    runs-on: windows-2025
     timeout-minutes: 10
     steps:
-      - name: Require the designated local build machine
+      - name: Check hosted runner and repository visibility
         shell: pwsh
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
-              [string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-              $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER -or
-              $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
-            throw 'Builds require the local machine configured in CLAWSCRIBE_BUILD_RUNNER.'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
           }
 
       - uses: actions/checkout@v4
         with:
-          clean: false
+          clean: true
           persist-credentials: false
       - name: Parse preflight and check repository safety
         shell: pwsh
@@ -75,7 +72,7 @@ jobs:
             '',
             "**Commit:** $(git rev-parse HEAD)",
             '',
-            '- Designated local runner identity verified',
+            '- Public repository and hosted runner verified',
             '- Pinned Rust, LLVM and Vulkan SDK found; the SDK was recognised by its content (see the candidate list above)',
             '- A loadable Vulkan loader was found',
             '- Nothing was installed, extracted, built or tested; this does not exercise the native test groups'

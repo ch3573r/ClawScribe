@@ -37,10 +37,10 @@ Set `LIBCLANG_PATH` to the
 LLVM `bin` directory when needed. Use the versions declared by the checked-out
 workflow rather than silently changing the native toolchain during a release.
 
-The persistent runner keeps its toolchain. **Native library tests** therefore
-verifies it with `frontend/scripts/ensure-native-toolchain.ps1` (the Rust channel
-from `rust-toolchain.toml` with the MSVC target, LLVM 20.1.8, the Vulkan SDK 1.4.309.0
-and a loadable `vulkan-1.dll`) and fails with what is missing. The SDK is
+Each standard `windows-2025` VM provisions the toolchain using
+`frontend/scripts/ensure-native-toolchain.ps1` for native checks and the matching
+release pins for packaging. Both need Rust with the MSVC target, LLVM 20.1.8,
+Vulkan SDK 1.4.309.0 and a loadable Vulkan runtime. The SDK is
 recognised by what it contains, never by its folder's name: the headers
 (`vulkan_core.h`) must be 1.4.309, `Lib/vulkan-1.lib` must exist and, when
 `Bin/vulkaninfoSDK.exe` is present, its file version must be 1.4.309.0. Matching
@@ -48,10 +48,7 @@ content is accepted in any folder, and wrong content is rejected even in a folde
 named 1.4.309.0. The search covers per-version tool folders
 (`CLAWSCRIBE_TOOLCHAIN_ROOT`, the runner tool cache and ProgramData), `VULKAN_SDK`
 (process, machine and user) and the default SDK folder (`C:\VulkanSDK`, or
-`CLAWSCRIBE_VULKAN_SDK_ROOT`); every candidate and its verdict is printed. Pull
-requests and pushes never install, replace or downgrade anything. A runner whose
-inherited `VULKAN_SDK` names a different SDK is fine: that SDK is rejected by its
-content and the search continues.
+`CLAWSCRIBE_VULKAN_SDK_ROOT`); every candidate and its verdict is printed.
 
 Every workflow that needs the SDK (release builds and, through them, the
 candidate workflow, plus the knowledge validation and loader diagnostics) uses the
@@ -69,18 +66,15 @@ never overwritten or deleted; remove it manually. Only the staging folder is eve
 deleted, after checking its name, its parent and that it holds no link. The
 runner's own SDK is never written.
 
-For the native tests, start the workflow manually with `provision-toolchain` to
-install only what is missing: Rust with rustup, LLVM with Chocolatey (replacing a
-different version), the SDK in its own folder as above, and the SDK's signed
-runtime only when the loader cannot be loaded. Node.js and pnpm come from the
-runner's tool cache through `actions/setup-node` and `pnpm/action-setup`.
+The native tests install missing components on the disposable VM. The
+workflow installs the signed Vulkan runtime only if the loader is missing.
 
 To check a runner's toolchain without changing it, start **Windows Vulkan runtime
 validation** manually with `verify-only` (any branch or commit; it needs no pull
-request). It runs on the designated runner with read-only repository access and
+request). It runs on the clean hosted image with read-only repository access and
 only verifies: `ensure-native-toolchain.ps1`, the SDK search without installing
 (the verdict for every candidate is printed and added to the job summary) and the
-loader probe. It installs, extracts, stages, builds and tests nothing.
+loader probe. A clean image without these pins will report them missing. It installs, extracts, stages, builds and tests nothing.
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
@@ -286,7 +280,7 @@ provider path against a loopback stub, closes the database and reopens it. The
 package layout, packaged encoder and interrupted-recording recovery need the
 packaged executable and are covered only by the release-time acceptance below.
 
-The runner keeps Cargo output between runs, so the job also bounds it.
+The job checks free space before compiling.
 `limit-native-test-cache.ps1` keeps the two newest `app_lib-*` test executables
 in each of `debug/deps` and `release/deps`. It checks for links before removing
 older executables and their `.pdb` and `.d` files. It fails early with a plain
@@ -303,7 +297,7 @@ other manual validation.
 The installer build produces the optimized program with thin LTO. After the
 installers and native tests, `frontend/scripts/test-packaged-acceptance.ps1`
 runs the packaged program's `--self-test` before build metadata is written. It
-runs only on the designated runner (it checks `CLAWSCRIBE_BUILD_RUNNER` first) and:
+requires a GitHub-hosted runner and performs these checks.
 
 1. unpacks the NSIS and MSI payloads into new temporary folders with 7-Zip.
    Before running ClawScribe, it checks that the five x64 VC++ DLLs are beside
@@ -380,71 +374,33 @@ To rerun it against existing installers on the runner (set
 heads and `main` pushes that touch native code or tooling. It skips pull
 request heads under `release/`, which stage a candidate on push.
 
-**ClawScribe Windows Release** is the manual/reusable build workflow. All CI
-validation, installer builds, and native Windows diagnostics run exclusively on
-the designated local Windows x64 machine. GitHub-hosted runners are disabled as
-a cost policy, including for this public repository. If the runner is offline,
-jobs wait for it.
+**ClawScribe Windows Release** is the manual/reusable build workflow. Use standard GitHub-hosted runners for public CI. Frontend validation runs
+on Ubuntu and native checks and packaging run on Windows. Do not select paid
+runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+Only manual local-provider QA may target a separately enabled, guarded machine.
+Jobs check runner type and public visibility before checkout. Keep external
+fork workflow approvals enabled. The optional answer evaluation needs both
+`CLAWSCRIBE_LOCAL_QA=true` and an isolated runner identified by
+`CLAWSCRIBE_BUILD_RUNNER`. Leave it disabled when no such machine is available.
 
-Assign the `clawscribe` label only to that machine's repository runner. Set the
-repository Actions variable `CLAWSCRIBE_BUILD_RUNNER` to both its registered
-runner name and Windows computer name. Before checking out any source, the
-job requires a self-hosted environment and verifies both names against
-that variable. Missing or mismatched configuration stops the job. Keep actual
-machine names in repository settings, never in committed configuration.
-
-Only trusted code may run on this persistent machine. PR validation jobs use a
-job-level condition that requires a branch in this repository and an author
-association of `OWNER`, `MEMBER`, or `COLLABORATOR`. Fork PRs and untrusted authors
-are skipped before runner allocation. For an external contribution, a maintainer
-must review the exact code and transfer the approved changes to a trusted
-repository branch before running validation. Manual dispatch must likewise use
-reviewed code. Never use `pull_request_target` to run untrusted PR code locally.
-
-In repository Settings > Actions > General, require approval for all external
-contributors' fork workflows (`all_external_contributors`). PRs can modify their
-own workflow definitions, so the job condition alone cannot protect against a
-fork removing that condition. Do not approve fork workflow runs on this runner;
-transfer reviewed code to a trusted repository branch instead.
-
-Every job uses `[self-hosted, Windows, X64, clawscribe]`, checks the configured
-machine before checkout, and retains local build caches. Validation uses
-PowerShell 7; isolated Rust checks use the Windows MSVC toolchain. The workflow
-policy tests reject hosted runners, unresolved runner expressions, missing
-per-job identity guards, and unguarded PR execution.
+Restrict the `windows-release` environment to main and reviewed release refs.
+The build must match the dispatch commit. Keep the existing updater key and
+never place signing material in a pull request or upload it as an artifact.
 
 Important inputs:
 
 | Input | Meaning |
 | --- | --- |
-| `build-ref` | Exact commit, branch, or existing tag to build. Prefer an immutable commit SHA. |
+| `build-ref` | Optional exact SHA of the dispatched ref. A mismatch fails before signing. |
 | `feature` | `windows-gpu` for the normal Windows GPU build. |
 | `check-only` | Validate without producing installers. |
 | `publish` | Publish to the stable release channel after automated checks pass. |
 | `draft-release` | Stage unpublished release assets for verification. Mutually exclusive with `publish`. |
 
-Normal test builds leave both `publish` and `draft-release` false. Installers
-and verification metadata remain in the local runner checkout's
-`frontend/src-tauri/target/release/bundle`. They are not uploaded to Actions;
-copy needed outputs locally before a later build replaces them. Dependency,
-SDK, and build caches also remain local, with Actions caching disabled.
+Normal test builds leave both `publish` and `draft-release` false. Outputs expire with the VM.
 Draft builds upload to an explicitly requested draft GitHub Release instead.
 **Summary chunking regression tests** runs only on manual dispatch. The same
-workflow provides knowledge validation, answer evaluation and build storage
-inspection. Enable `inspect-runner-storage` to report generated build sizes
-without running tests.
-Its optional `prune-generated-caches` input clears only the workspace's Rust
-debug incremental cache and Next.js cache after rejecting paths or contents
-that contain links. Source, models, credentials, installers, and other build
-outputs remain intact; subsequent checks recreate these caches locally.
-If more space is needed, `prune-debug-build` removes the generated Rust debug
-tree using the same path checks. The next debug check recompiles it; release
-build output and installers remain intact.
-An alternative `compress-release-dependencies` input applies native filesystem
-compression only to regular Rust `.rlib`/`.rmeta` files in the release dependency
-directory after checking every parent for links. It preserves those files and
-does not compress models, executables, installers, or source. Use another local
-volume for large evaluation model caches when available.
+workflow provides knowledge validation and optional local provider evaluation.
 Stable builds publish release assets and advance the `latest` update channel.
 The workflow builds sidecars, verifies icons, runs frontend checks, creates both
 installers, and then runs the required native regression suites and the
@@ -473,12 +429,7 @@ requests and `release/**` pushes. A new run cancels a superseded run for the
 same ref. **Windows Vulkan runtime validation** runs on `release/**` pushes
 that touch the loader script or its workflow, and on manual dispatch.
 
-The legacy cross-platform installer workflows have been retired. Disable their
-entries in GitHub Actions as well as historical automation workflows that can
-still build from old branches. Keep the release, candidate, and native diagnostic
-workflows disabled while deploying a change to runner policy; enable them only
-after the local-only configuration and runner variable are present on the
-intended ref. Do not dispatch or rerun historical refs that select hosted builds.
+Only run workflows from refs with the current runner policy.
 
 ### GitHub Storage And Spending
 

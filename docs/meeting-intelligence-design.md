@@ -389,10 +389,11 @@ snapshot time and actual provider. UI history is bounded and memory-only.
 
 ## Validation and rollout
 
-Each phase updates its product documentation only when implemented. Run all CI
-jobs, installer builds, and native Windows diagnostics on the trusted local
-runner selected by `CLAWSCRIBE_BUILD_RUNNER`. Do not schedule forks or untrusted
-authors on that machine, add hosted runners, or commit local benchmark output.
+Each phase updates its product documentation only when implemented. Use standard GitHub-hosted runners for public CI. Frontend validation runs
+on Ubuntu and native checks and packaging run on Windows. Do not select paid
+runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+Only manual local-provider QA may target a separately enabled, guarded machine.
+See [Windows releases](windows-release.md) for signing and runner policy.
 
 Exercise fresh and upgraded databases; stale evidence; changed model spaces;
 interrupted jobs; cancellation; repeated submissions; provider failures; and

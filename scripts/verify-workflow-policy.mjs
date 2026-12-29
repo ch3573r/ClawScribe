@@ -5,7 +5,7 @@ import path from 'node:path';
 const trustedPullRequest = "github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"OWNER\", \"MEMBER\", \"COLLABORATOR\"]'), github.event.pull_request.author_association)";
 export const trustedPullRequestCondition = `\${{ github.event_name != 'pull_request' || (${trustedPullRequest}) }}`;
 const trustedNonReleasePullRequestCondition = `\${{ github.event_name != 'pull_request' || (${trustedPullRequest} && !startsWith(github.head_ref, 'release/')) }}`;
-const manualAnswerQaCondition = "${{ github.event_name == 'workflow_dispatch' && inputs.knowledge && inputs['answer-acceptance'] }}";
+const manualAnswerQaCondition = "${{ github.event_name == 'workflow_dispatch' && inputs.knowledge && inputs['answer-acceptance'] && vars.CLAWSCRIBE_LOCAL_QA == 'true' }}";
 const localRunner = '[self-hosted, Windows, X64, clawscribe]';
 
 // Workflows use block-style job declarations. Reject unknown runner syntax and
@@ -47,8 +47,8 @@ export function workflowPolicyErrors(name, source) {
   }
   if (/hosted-runner/.test(source)) errors.push(`${name}: hosted fallback is forbidden`);
   const runners = [...source.matchAll(/^[ \t]*runs-on:[ \t]*(.*)$/gm)];
-  if (runners.some(match => match[1].trim() !== localRunner)) {
-    errors.push(`${name}: all jobs require the designated local runner labels; runner expressions are forbidden`);
+  if (runners.some(match => match[1].trim() !== localRunner && !['windows-2025', 'ubuntu-24.04'].includes(match[1].trim()))) {
+    errors.push(`${name}: all jobs require approved standard runner labels; runner expressions are forbidden`);
   }
   const triggers = workflowTriggers(source);
   if (!triggers) errors.push(`${name}: unsupported or missing trigger declarations`);
@@ -63,9 +63,9 @@ export function workflowPolicyErrors(name, source) {
     const runner = /^    runs-on:[ \t]*(.*)$/m.exec(job.source);
     if (!runner) {
       if (!/^    uses: \.\/\.github\/workflows\/[\w-]+\.ya?ml\s*$/m.test(job.source)) {
-        errors.push(`${label}: jobs must declare the local runner or use a repository workflow`);
+        errors.push(`${label}: jobs must declare the runner or use a repository workflow`);
       }
-      if (pullRequests) errors.push(`${label}: pull requests must use a guarded local job`);
+      if (pullRequests) errors.push(`${label}: pull requests must use a guarded job`);
       continue;
     }
     const jobCondition = /^    if:[ \t]*(.*)$/m.exec(job.source)?.[1].trim();
@@ -73,6 +73,21 @@ export function workflowPolicyErrors(name, source) {
       errors.push(`${label}: exclude forks and untrusted authors before scheduling a pull-request job`);
     }
     const checkout = job.source.indexOf('uses: actions/checkout@');
+    if (runner[1].trim() !== localRunner) {
+      const expected = name === 'pr-main-check.yml' ? 'ubuntu-24.04' : 'windows-2025';
+      const before = job.source.slice(0, checkout);
+      if (runner[1].trim() !== expected || checkout < 0 ||
+          !before.includes('REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}') ||
+          !before.includes('RUNNER_ENVIRONMENT: ${{ runner.environment }}') ||
+          !before.includes("$env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true'") ||
+          !job.source.includes('clean: true') || !job.source.includes('persist-credentials: false')) {
+        errors.push(`${label}: require standard runner labels, public visibility and a fresh checkout`);
+      }
+      continue;
+    }
+    if (job.name !== 'answer-qa' || jobCondition !== manualAnswerQaCondition || triggers?.join() !== 'workflow_dispatch') {
+      errors.push(`${label}: local runner labels reserved for opt-in manual provider QA`);
+    }
     const guard = job.source.indexOf('EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}');
     if (guard < 0 || checkout < guard
         || !job.source.includes("$env:RUNNER_ENVIRONMENT -ne 'self-hosted'")
@@ -99,5 +114,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (errors.length) {
     console.error(errors.join('\n'));
     process.exitCode = 1;
-  } else console.log('Local Windows runner and Actions storage policy verified.');
+  } else console.log('Hosted runner and Actions storage policy verified.');
 }

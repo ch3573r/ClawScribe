@@ -25,24 +25,21 @@ jobs:
   documents:
     name: Reference document parser and child-process contracts
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) }}
-    runs-on: [self-hosted, Windows, X64, clawscribe]
+    runs-on: windows-2025
     timeout-minutes: 15
     steps:
-      - name: Require the designated local build machine
+      - name: Check hosted runner and repository visibility
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
-              [string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-              $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER -or
-              $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
-            throw 'Document tests require the configured local machine.'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
           }
       - uses: actions/checkout@v4
         with:
-          clean: false
+          clean: true
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -54,5 +51,5 @@ jobs:
         run: node scripts/verify-public-repo-safety.mjs
       - name: Test production document parser and bounded child
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./frontend/scripts/test-reference-documents.ps1
