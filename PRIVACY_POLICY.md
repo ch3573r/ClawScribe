@@ -84,7 +84,12 @@ stored in SQLite. The app migrates legacy plaintext before use. If protected
 storage or migration fails, the provider cannot use the saved secret until
 protected storage is available. The old plaintext may remain pending migration.
 
-The bundled Codex provider uses an isolated profile and keyring-only ChatGPT
+On Windows x64, choosing Install for Codex, Claude Code or Antigravity downloads
+the tool from npm, Anthropic or Google respectively. Installation sends no meeting
+content. Using those tools for summaries or chat sends the selected content to
+the provider. Claude Code and Antigravity manage their own sign-ins.
+
+The optional Codex provider uses an isolated profile and keyring-only ChatGPT
 sign-in, with no credential-file fallback. An old `auth.json` is removed after a
 keyring sign-in succeeds. The Confluence token and its destination binding are
 stored in the keyring.

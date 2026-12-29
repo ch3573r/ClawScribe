@@ -17,7 +17,7 @@ pub(super) const LOGIN: &str =
     "Antigravity is not signed in. Open a terminal and run agy to sign in";
 pub(super) const WINDOWS_ONLY: &str = "Antigravity is available on Windows only.";
 pub(super) const NOT_INSTALLED: &str =
-    "Antigravity was not found. Install it yourself or update Program path";
+    "Antigravity was not found. Install it in Summary settings or update Program path";
 pub(super) const INVALID_PROGRAM: &str = "Choose the full path to a local Antigravity program";
 const GENERIC_ERROR: &str = "Antigravity returned an error";
 const UNREADABLE: &str = "Antigravity returned an unreadable response";
@@ -50,6 +50,7 @@ pub struct AntigravityConfig {
 pub enum AntigravityStatus {
     NotInstalled,
     NotSignedIn { version: String },
+    ManagedSignIn,
     Ready { version: String },
     Error { message: String },
 }
@@ -153,7 +154,14 @@ pub async fn antigravity_check_status<R: Runtime>(
     .await
     .map_err(|_| "Could not check Antigravity")?;
     Ok(match program {
-        Ok(Some(path)) => probe_status(|| Command::new(&path)).await,
+        Ok(Some(path)) => match probe_status(|| Command::new(&path)).await {
+            AntigravityStatus::NotSignedIn { .. }
+                if super::cli_install::AGY.path().as_ref() == Some(&path) =>
+            {
+                AntigravityStatus::ManagedSignIn
+            }
+            status => status,
+        },
         Ok(None) => AntigravityStatus::NotInstalled,
         Err(message) => AntigravityStatus::Error { message },
     })
@@ -219,9 +227,11 @@ fn resolve_program(config: &AntigravityConfig) -> Result<Option<PathBuf>, String
         .map(|path| path.join(".local").join("bin"));
     Ok(std::env::split_paths(&path)
         .chain(fallback)
+        .chain(dirs::data_local_dir().map(|dir| dir.join("agy/bin")))
         .map(|dir| dir.join(PROGRAM_NAME))
         .filter_map(|path| validate_program(path.to_str()?).ok())
-        .next())
+        .next()
+        .or_else(|| super::cli_install::AGY.installed()))
 }
 
 fn prepare_session(command: &mut Command, scratch: &Path) -> Result<(), String> {

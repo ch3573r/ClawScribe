@@ -8,16 +8,16 @@ to its service; this provider is not offline inference.
 
 ## Setup
 
-1. Install Claude Code yourself using the [official install guide](https://code.claude.com/docs/en/setup).
-   On Windows, the settings card offers `winget install Anthropic.ClaudeCode` to
-   copy and run yourself. ClawScribe does not run an installer.
-2. Open a terminal and run `claude auth login`. Complete sign-in in Claude Code.
+1. Choose **Claude Code** in Summary settings. Use an existing installation or
+   choose **Install Claude Code** on Windows x64 to download the verified
+   Anthropic executable into ClawScribe’s local tools folder.
+2. Run the sign-in command shown in Settings and complete sign-in in Claude Code.
 3. In ClawScribe Summary settings, choose **Claude Code** and **Check again**.
 4. When ready, choose **Sonnet** (default), **Opus**, or **Haiku**. Claude Code
    resolves these aliases for your account. Save settings before generating notes
    or chat.
 
-ClawScribe does not bundle, download, modify, or redistribute Claude Code. It does
+ClawScribe does not bundle Claude Code. It does
 not implement sign-in, read Claude credential files or the keychain, accept a
 Claude token, or use the Claude Agent SDK. Authentication stays with the user's
 Claude Code installation. This integration is not endorsed by Anthropic.

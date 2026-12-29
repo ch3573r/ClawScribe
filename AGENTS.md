@@ -85,7 +85,7 @@ This is a public repository.
 - `frontend/src-tauri/src/parakeet_engine/`: Parakeet ONNX integration
 - `frontend/src-tauri/src/nemotron_engine/`: Nemotron ONNX integration
 - `frontend/src-tauri/src/summary/`: summary providers and orchestration,
-  including the advanced bundled Codex provider
+  including the advanced optional Codex provider
 - `frontend/src-tauri/src/exports/`: Microsoft authentication and Graph export
   flows
 - `frontend/src-tauri/src/database/`: local meeting persistence and migrations
@@ -219,17 +219,14 @@ length of the transcription backlog.
   reconcile them by stable identity/content rather than rendering every path.
 - Preserve useful partial output on recoverable streaming failures, but do not
   duplicate it in the final response.
-- The bundled Codex app-server is an optional advanced summary provider, not a
-  transcription engine and not a required app runtime. Model choices come from
-  its `model/list` response.
-- Do not use a globally installed Codex executable or the user's normal Codex
-  profile. Launch only the pinned sidecar from the app resource path with the
-  isolated app-owned state described in `docs/codex-runtime.md`.
-- A Codex runtime upgrade is an explicit dependency/security change. Update the
-  staging script, runtime manifest, Rust constants, About text, documentation,
-  release metadata, source hash, and executable hash together, then exercise
-  authentication, `model/list`, summary generation, chat streaming, and
-  fallback behavior.
+- Codex, Claude Code and Antigravity are optional summary and meeting-chat
+  providers. Check for compatible local tools before offering a verified
+  Windows x64 download. Never install on selection or change the system PATH.
+- Use only a verified native Codex CLI with the isolated ClawScribe profile
+  described in `docs/codex-runtime.md`. Model choices come from `model/list`.
+- Treat changes to managed downloads as dependency and security changes.
+  Update pins, tests, and docs together and verify sign-in, model discovery,
+  summaries, chat, and recovery when the provider is unavailable.
 
 ## Microsoft 365 Guardrails
 

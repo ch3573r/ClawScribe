@@ -1,10 +1,10 @@
 name: Windows script validation
 on:
   pull_request:
-    paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
+    paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/windows-release-resources.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
   push:
     branches: ['release/**']
-    paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
+    paths: ['frontend/scripts/*.ps1', 'frontend/scripts/verify-packaged-vc-runtime.mjs', 'frontend/src-tauri/tauri.windows-release.conf.json', 'scripts/windows-vc-runtime.test.mjs', 'scripts/windows-release-resources.test.mjs', 'scripts/vulkan-sdk*.mjs', '.github/actions/**', '.github/workflows/*windows*.yml']
 permissions:
   contents: read
 defaults:
@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($path in @('frontend/scripts/test-windows-native.ps1', 'frontend/scripts/build-windows-release.ps1', 'frontend/scripts/ensure-windows-vulkan-runtime.ps1', 'frontend/scripts/stage-codex-runtime.ps1', 'frontend/scripts/test-packaged-acceptance.ps1', 'frontend/scripts/limit-native-test-cache.ps1', 'frontend/scripts/ensure-native-toolchain.ps1', 'frontend/scripts/vulkan-sdk-common.ps1', 'frontend/scripts/resolve-vulkan-sdk.ps1', 'frontend/scripts/stage-vulkan-sdk.ps1', 'frontend/scripts/stage-vc-runtime.ps1', 'frontend/scripts/read-msi-file-table.ps1')) {
+          foreach ($path in @('frontend/scripts/test-windows-native.ps1', 'frontend/scripts/build-windows-release.ps1', 'frontend/scripts/prepare-release-resources.ps1', 'frontend/scripts/ensure-windows-vulkan-runtime.ps1', 'frontend/scripts/test-packaged-acceptance.ps1', 'frontend/scripts/limit-native-test-cache.ps1', 'frontend/scripts/ensure-native-toolchain.ps1', 'frontend/scripts/vulkan-sdk-common.ps1', 'frontend/scripts/resolve-vulkan-sdk.ps1', 'frontend/scripts/stage-vulkan-sdk.ps1', 'frontend/scripts/stage-vc-runtime.ps1', 'frontend/scripts/read-msi-file-table.ps1')) {
             $tokens = $null
             $parseErrors = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$parseErrors)
@@ -47,6 +47,6 @@ jobs:
           }
       - name: Vulkan SDK detection fixtures
         run: node --test scripts/vulkan-sdk.test.mjs scripts/vulkan-sdk-staging.test.mjs
-      - name: Visual C++ runtime packaging fixtures
-        run: node --test scripts/windows-vc-runtime.test.mjs
+      - name: Windows runtime and release resource fixtures
+        run: node --test scripts/windows-vc-runtime.test.mjs scripts/windows-release-resources.test.mjs
       - run: node scripts/verify-public-repo-safety.mjs

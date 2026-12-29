@@ -1,0 +1,32 @@
+name: Windows encoder validation
+on:
+  pull_request:
+    paths: ['frontend/scripts/build-encoder.sh', '.github/actions/build-encoder/**', '.github/workflows/windows-encoder.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+concurrency:
+  group: windows-encoder-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  encoder:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check hosted runner and repository visibility
+        env:
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
+          }
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+      - uses: ./.github/actions/build-encoder

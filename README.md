@@ -324,8 +324,13 @@ Generate template-based meeting summaries from the transcript and optional
 context, regenerate notes, and chat about the selected meeting. Per-meeting summary
 context is saved in the local library and included in backups. Configurable
 providers include Built-in AI, Ollama, OpenAI, OpenAI-compatible endpoints,
-OpenRouter, Anthropic/Claude, Groq, and the advanced
-bundled Codex app-server path, plus **Claude Code** using your own installation.
+OpenRouter, Anthropic/Claude, Groq, **Codex**, **Claude Code**, and **Antigravity**.
+
+Selecting a command-line provider in **Settings → Summary** checks for an
+existing installation. If one is missing on Windows x64, choose **Install**
+to download a verified copy for ClawScribe. Installation leaves your system
+PATH unchanged. Signing in and using the provider are separate steps.
+These optional tools send meeting text to their respective services.
 
 Enable **Summarize automatically** in Summary settings to generate local notes
 with Built-in AI or loopback Ollama after saving a recording. External providers
@@ -346,10 +351,9 @@ generate local notes automatically. Regenerating a summary keeps the saved
 notes readable. If translation fails, review the saved English draft and use
 **Retry translation** to translate that draft.
 
-**Claude Code**: Uses the Claude Code you installed and signed in to. Your Claude
-plan's limits apply. Install it yourself, run `claude auth login` in a terminal,
-then select **Claude Code** in Summary settings. ClawScribe does not install
-Claude Code or handle its sign-in or credentials. It supports text summaries and
+**Claude Code** uses your Claude subscription. Follow the sign-in command
+shown in Settings. Claude Code manages its own credentials.
+It supports text summaries and
 meeting chat with tools disabled. Choose Sonnet (default), Opus, or Haiku. The
 CLI aliases use a bounded context budget. Prompts travel through stdin
 and a temporary UTF-8 system file, keeping prompt text off the command line.
@@ -362,11 +366,11 @@ Advanced providers in Summary settings. ClawScribe checks sign-in and uses the
 CLI's default model unless you enter a model ID.
 [Antigravity setup and limitations](docs/auth/antigravity.md)
 
-The advanced Codex provider bundles app-server **0.169.0**, with GPT-6.1 Sol
-(`gpt-6.1-sol`) in its model catalog. Choose **Check bundled runtime** in Summary
-settings after upgrading to refresh models. Availability depends on the signed-in account and workspace;
-your saved model selection is preserved. OpenAI's API model fallback list also
-includes GPT-6.1 Sol.
+**Codex** uses the official CLI with a separate ClawScribe profile. If you
+previously used the bundled runtime, check **Codex** after upgrading and install
+the CLI if prompted before relying on automatic notes. Your saved model and
+isolated profile are retained. The model list depends on account and workspace
+access. See [Codex setup](docs/codex-runtime.md).
 
 In **Settings → Summary**, create, edit or delete personal templates, reset
 customized built-in templates, and choose a default. Each meeting can use a
@@ -697,11 +701,11 @@ recording tests. Run frontend checks with `pnpm typecheck` and `pnpm test`.
 Windows packaging and required sidecar staging are documented in
 [Windows releases](docs/windows-release.md).
 
-All CI checks and Windows installers run on the designated local self-hosted
-machine, with no GitHub-hosted fallback. Fork PRs require maintainer review and
-validation from a trusted repository branch. Test installers and build caches
-stay local; GitHub distribution uses explicitly requested draft or published
-releases.
+Use standard GitHub-hosted runners for public CI. Frontend validation runs
+on Ubuntu and native checks and packaging run on Windows. Do not select paid
+runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+Only manual local-provider QA may target a separately enabled, guarded machine.
+See [Windows releases](docs/windows-release.md) for signing and runner policy.
 
 ```text
 frontend/src/             React UI, hooks, services, and routes
@@ -731,7 +735,8 @@ to share it. See the [diagnostics report contents](docs/architecture.md#diagnost
 
 ## License
 
-ClawScribe is free to use, modify, and redistribute under the
-[MIT License](LICENSE.md). Upstream Meetily code is copyright Zackriya Solutions
-and contributors. ClawScribe changes are copyright OpenClaw contributors unless
-otherwise noted.
+ClawScribe source is available under the [MIT License](LICENSE.md).
+Meetily is copyright Zackriya Solutions and contributors. ClawScribe-specific
+changes are copyright 2026 ch3573r unless otherwise noted. Windows installers
+include separately licensed components. See [third-party notices](THIRD_PARTY_NOTICES.md)
+for license texts, encoder source and rebuild instructions.

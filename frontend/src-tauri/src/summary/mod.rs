@@ -55,6 +55,7 @@ crate::credentials::debug_without_secrets!(CustomOpenAIConfig {
 pub mod antigravity_provider;
 mod chunking;
 pub mod claude_code_provider;
+pub(crate) mod cli_install;
 mod cli_process;
 pub(crate) mod cli_scratch;
 pub mod codex_provider;
@@ -93,16 +94,14 @@ pub use commands::{
 };
 
 pub use codex_provider::{
-    __cmd__codex_check_installation, __cmd__codex_find_automatically, __cmd__codex_get_config,
-    __cmd__codex_login_browser, __cmd__codex_login_device, __cmd__codex_logout,
-    __cmd__codex_prepare_install_command, __cmd__codex_save_config, __cmd__codex_test_processing,
-    __tauri_command_name_codex_check_installation, __tauri_command_name_codex_find_automatically,
+    __cmd__codex_check_installation, __cmd__codex_get_config, __cmd__codex_login_browser,
+    __cmd__codex_login_device, __cmd__codex_logout, __cmd__codex_save_config,
+    __cmd__codex_test_processing, __tauri_command_name_codex_check_installation,
     __tauri_command_name_codex_get_config, __tauri_command_name_codex_login_browser,
     __tauri_command_name_codex_login_device, __tauri_command_name_codex_logout,
-    __tauri_command_name_codex_prepare_install_command, __tauri_command_name_codex_save_config,
-    __tauri_command_name_codex_test_processing, codex_check_installation, codex_find_automatically,
-    codex_get_config, codex_login_browser, codex_login_device, codex_logout,
-    codex_prepare_install_command, codex_save_config, codex_test_processing,
+    __tauri_command_name_codex_save_config, __tauri_command_name_codex_test_processing,
+    codex_check_installation, codex_get_config, codex_login_browser, codex_login_device,
+    codex_logout, codex_save_config, codex_test_processing,
 };
 
 // Re-export template commands

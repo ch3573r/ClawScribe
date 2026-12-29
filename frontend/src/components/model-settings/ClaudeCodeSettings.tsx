@@ -1,3 +1,4 @@
+import { InstallProvider } from '@/components/model-settings/InstallProvider';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { platform } from '@tauri-apps/plugin-os';
@@ -42,7 +43,7 @@ export function useClaudeCodeProvider(active: boolean) {
     : !status ? { tone: 'neutral', text: 'Not checked yet' }
     : status.state === 'ready' ? { tone: 'ok', text: 'Ready', meta: [version, status.plan ? `${status.plan} plan` : null].filter(Boolean).join(' · ') }
     : status.state === 'not_installed' ? { tone: 'warning', text: 'Claude Code is not installed' }
-    : status.state === 'not_signed_in' ? { tone: 'warning', text: 'Not signed in to Claude Code' }
+    : status.state === 'not_signed_in' || status.state === 'managed_sign_in' ? { tone: 'warning', text: 'Not signed in to Claude Code' }
     : { tone: 'error', text: 'Could not check Claude Code' };
 
   return { ...claude, health, guideError, openGuide, savePath };
@@ -63,11 +64,13 @@ export function ClaudeCodeSettings({ state, autosave, model, chooseModel, disabl
   switch (status?.state) {
     case 'not_installed':
       return <>
-        <SettingsRow title="Install Claude Code" description={withError('Install Claude Code, then choose Check again', guideError)}>
+        <SettingsRow title="Install Claude Code" description={withError('Use a managed copy or follow the guide for a system installation.', guideError)}>
+          {windows && <InstallProvider provider="claude" onInstalled={check} />}
           <Button type="button" variant="outline" onClick={() => void openGuide()}>Open install guide</Button>
         </SettingsRow>
-        {windows && <CopyCommandRow id="claude-code-command" title="Install command" command="winget install Anthropic.ClaudeCode" />}
       </>;
+    case 'managed_sign_in':
+      return <CopyCommandRow id="claude-code-command" title="Run in PowerShell to sign in" command={'& "$env:LOCALAPPDATA\\ClawScribe\\tools\\claude.exe" auth login'} />;
     case 'not_signed_in':
       return <CopyCommandRow id="claude-code-command" title="Sign-in command" description="Run this in a terminal to sign in" command="claude auth login" />;
     case 'ready':

@@ -1,3 +1,4 @@
+import { InstallProvider } from '@/components/model-settings/InstallProvider';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { platform } from '@tauri-apps/plugin-os';
@@ -12,6 +13,7 @@ export const CLAUDE_CODE_MODELS = ['sonnet', 'opus', 'haiku'];
 export type ClaudeCodeStatus =
   | { state: 'not_installed' }
   | { state: 'not_signed_in' }
+  | { state: 'managed_sign_in' }
   | { state: 'ready'; version: string; plan: string | null }
   | { state: 'error'; message: string };
 type ClaudeCodeConfig = { programPath: string | null };
@@ -113,14 +115,14 @@ export function ClaudeCodeProviderCard({ status, busy, programPath, model, onPro
     <section aria-label="Claude Code" aria-busy={busy} className="rounded-lg border border-border bg-card p-4 space-y-4">
       <div className="space-y-1">
         <h3 className="text-sm font-medium">Claude Code</h3>
-        <p className="text-sm text-muted-foreground">Uses the Claude Code you installed and signed in to. Your Claude plan&apos;s limits apply.</p>
+        <p className="text-sm text-muted-foreground">Uses Claude Code with your own sign-in. Your Claude plan&apos;s limits apply.</p>
       </div>
       {busy && <p role="status" className="text-sm text-muted-foreground">Checking Claude Code…</p>}
       {!busy && status?.state === 'not_installed' && <>
-        <p className="text-sm text-muted-foreground">Install Claude Code yourself, then check again.</p>
-        {isWindows && <CopyCommand command="winget install Anthropic.ClaudeCode" label="Install command" />}
+        {isWindows && <InstallProvider provider="claude" onInstalled={onCheck} />}
         <Button type="button" variant="outline" onClick={installGuide}>Open install guide</Button>
       </>}
+      {!busy && status?.state === 'managed_sign_in' && <CopyCommand command={'& "$env:LOCALAPPDATA\\ClawScribe\\tools\\claude.exe" auth login'} label="Run in PowerShell to sign in" />}
       {!busy && status?.state === 'not_signed_in' && <>
         <p className="text-sm text-muted-foreground">Open a terminal and run this command to sign in.</p>
         <CopyCommand command="claude auth login" label="Sign-in command" />

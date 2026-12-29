@@ -360,6 +360,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           node frontend/scripts/verify-windows-portability.mjs --remove-stale
 
+      - name: Build the encoder and package its source
+        if: ${{ !inputs['check-only'] }}
+        uses: ./.github/actions/build-encoder
+
       - name: Build llama-helper sidecar
         shell: pwsh
         run: |
@@ -371,14 +375,6 @@ jobs:
           cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Force -Path frontend\src-tauri\binaries | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x86_64-pc-windows-msvc.exe -Force
-
-      - name: Stage Codex app-server runtime
-        if: ${{ !inputs['check-only'] }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          .\frontend\scripts\stage-codex-runtime.ps1 -TauriRoot "frontend\src-tauri"
 
       - name: Verify app and installer icons
         shell: pwsh
@@ -447,6 +443,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
+          ./scripts/prepare-release-resources.ps1
           $releaseConfig = (Resolve-Path -LiteralPath "src-tauri/tauri.windows-release.conf.json").Path
           if ($features) {
             pnpm exec tauri build --config $releaseConfig --no-bundle -- --locked --features $features
@@ -579,12 +576,7 @@ jobs:
             "build_commit=$commit",
             "build_commit_short=$shortCommit",
             "build_date_utc=$buildDateUtc",
-            "codex_runtime_version=0.169.0",
-            "codex_runtime_target=x86_64-pc-windows-msvc",
-            "codex_runtime_source_package=@openai/codex@0.169.0-win32-x64",
-            "codex_runtime_source_url=https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-win32-x64.tgz",
-            "codex_runtime_sha256=ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0",
-            "codex_runtime_license=Apache-2.0",
+            "codex_runtime=optional-on-demand",
             "workflow_ref=${{ github.ref }}",
             "requested_build_ref=${{ inputs['build-ref'] || github.ref }}"
           )

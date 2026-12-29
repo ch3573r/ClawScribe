@@ -145,6 +145,19 @@ test('release builds run packaged-binary acceptance after the native tests and b
   assert.ok(!step.includes('continue-on-error'));
 });
 
+test('both installer builds prepare dependency notices and verify encoder source before Tauri', () => {
+  const hosted = stepBlock(releaseWorkflow, 'Build release installers');
+  for (const source of [buildScript, hosted]) {
+    const install = source.indexOf('pnpm install --frozen-lockfile');
+    const prepare = source.indexOf('prepare-release-resources.ps1');
+    const build = source.indexOf('pnpm exec tauri build');
+    assert.ok(install >= 0 && install < prepare && prepare < build);
+  }
+  const prepare = read('frontend/scripts/prepare-release-resources.ps1');
+  for (const required of ['collect-notices.mjs', 'dependencies.txt', 'encoder-source.tar',
+    'Get-FileHash', 'CLAWSCRIBE_SOURCE_ENCODER']) assert.ok(prepare.includes(required), required);
+});
+
 test('both release build entry points stage and bundle the verified VC++ runtime', () => {
   const start = releaseWorkflow.indexOf('- name: Build release installers');
   const end = releaseWorkflow.indexOf('- name: Run native summary and resource regression tests');

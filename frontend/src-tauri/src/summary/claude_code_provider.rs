@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN: &str = "Claude Code is not signed in. Open a terminal and run: claude auth login";
-const NOT_INSTALLED: &str = "Claude Code was not found. Install it yourself or update Program path";
+const NOT_INSTALLED: &str =
+    "Claude Code was not found. Install it in Summary settings or update Program path";
 const INVALID_PROGRAM: &str =
     "Choose the Claude Code program: a local file named claude, claude.exe, claude.cmd or claude.bat";
 const GENERIC_ERROR: &str = "Claude Code returned an error";
@@ -29,6 +30,7 @@ pub struct ClaudeCodeConfig {
 pub enum ClaudeCodeStatus {
     NotInstalled,
     NotSignedIn,
+    ManagedSignIn,
     Ready {
         version: String,
         plan: Option<String>,
@@ -468,7 +470,8 @@ fn resolve_program(config: &ClaudeCodeConfig) -> Result<Option<PathBuf>, String>
         .filter(|home| home.is_absolute())
         .map(|home| home.join(".local").join("bin").join(name))
         .filter(|path| is_program_file(path))
-        .and_then(|path| std::fs::canonicalize(path).ok()))
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .or_else(|| super::cli_install::CLAUDE.installed()))
 }
 fn is_program_file(path: &Path) -> bool {
     if !path.is_file() {
@@ -556,6 +559,7 @@ fn program_command(program: &Path, args: &[String]) -> Result<Command, String> {
         return Ok(command);
     }
     let mut command = Command::new(program);
+    command.env("DISABLE_AUTOUPDATER", "1");
     command.args(args);
     Ok(command)
 }
@@ -605,10 +609,17 @@ impl ClaudeCodeProvider {
         self
     }
 
+    async fn resolve(&self) -> Result<Option<PathBuf>, String> {
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || resolve_program(&config))
+            .await
+            .map_err(|_| "Could not check Claude Code")?
+    }
+
     /// Reads the signed-in account with `auth status --json`. Sends no meeting content.
     pub(crate) async fn signed_in_account(&self) -> super::request_config::AccountState {
         use super::request_config::AccountState;
-        let Ok(Some(program)) = resolve_program(&self.config) else {
+        let Ok(Some(program)) = self.resolve().await else {
             return AccountState::Unreadable;
         };
         let Ok(auth) = self
@@ -647,7 +658,7 @@ impl ClaudeCodeProvider {
 
     pub async fn status(&self) -> ClaudeCodeStatus {
         // Both saved settings and the UI's draft config use this validation.
-        let program = match resolve_program(&self.config) {
+        let program = match self.resolve().await {
             Ok(Some(program)) => program,
             Ok(None) => return ClaudeCodeStatus::NotInstalled,
             Err(message) => return ClaudeCodeStatus::Error { message },
@@ -670,6 +681,11 @@ impl ClaudeCodeProvider {
             let value = serde_json::from_slice(&auth.stdout)
                 .map_err(|_| map_error(&String::from_utf8_lossy(&auth.stderr)))?;
             let status = parse_auth_status(&value, version)?;
+            if matches!(status, ClaudeCodeStatus::NotSignedIn)
+                && super::cli_install::CLAUDE.path().as_ref() == Some(&program)
+            {
+                return Ok(ClaudeCodeStatus::ManagedSignIn);
+            }
             if matches!(status, ClaudeCodeStatus::Ready { .. }) && !auth.status.success() {
                 return Err(map_error(&String::from_utf8_lossy(&auth.stderr)));
             }
@@ -709,7 +725,7 @@ impl ClaudeCodeProvider {
         if token.is_cancelled() {
             return Err("Claude Code request cancelled".into());
         }
-        let program = resolve_program(&self.config)?.ok_or(NOT_INSTALLED)?;
+        let program = self.resolve().await?.ok_or(NOT_INSTALLED)?;
         // Checked in a separate process just before the generation starts.
         self.require_account().await?;
         if token.is_cancelled() {

@@ -96,13 +96,6 @@ target/
 frontend/src-tauri/binaries/*
 frontend/src-tauri/binaries/sherpa-onnx/
 frontend/src-tauri/binaries/vc-runtime/
-!frontend/src-tauri/binaries/codex-app-server-runtime.json
-!frontend/src-tauri/binaries/codex-app-server-runtime/
-frontend/src-tauri/binaries/codex-app-server-runtime/*
-!frontend/src-tauri/binaries/codex-app-server-runtime/.gitkeep
-!frontend/src-tauri/binaries/codex-app-server-aarch64-apple-darwin
-!frontend/src-tauri/binaries/codex-app-server-x86_64-apple-darwin
-!frontend/src-tauri/binaries/codex-app-server-x86_64-unknown-linux-gnu
 
 # Local agent memory / scratch
 .claude/
@@ -114,3 +107,7 @@ docs/internal/
 # Local/personal agent notes — committed CLAUDE.md stays evergreen & public
 CLAUDE.local.md
 docs/claude-code-handoff-*.md
+
+# Release-only source and dependency bundles
+/licenses/encoder-source.tar
+/licenses/dependencies.txt

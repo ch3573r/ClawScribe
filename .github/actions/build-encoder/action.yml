@@ -1,0 +1,15 @@
+name: Build the Windows audio encoder
+description: Build the standalone LGPL encoder, test its audio codecs and package corresponding source
+runs:
+  using: composite
+  steps:
+    - name: Prepare the encoder build tools
+      uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+      with:
+        msystem: UCRT64
+        cache: false
+        install: >-
+          make diffutils mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-gcc
+    - name: Build the packaged encoder with matching source
+      shell: msys2 {0}
+      run: bash frontend/scripts/build-encoder.sh

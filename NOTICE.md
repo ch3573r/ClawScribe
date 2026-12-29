@@ -1,6 +1,6 @@
 # ClawScribe Notices
 
-ClawScribe is an OpenClaw productization fork based on Meetily Community Edition `0.4.0`.
+ClawScribe is an independent fork based on Meetily Community Edition `0.4.0`.
 
 Upstream Meetily copyright:
 
@@ -9,7 +9,7 @@ Upstream Meetily copyright:
 
 Upstream Meetily is distributed under the MIT License. The upstream license text is preserved in [LICENSE.md](LICENSE.md).
 
-ClawScribe-specific changes are copyright OpenClaw contributors and are distributed under the same MIT License unless a file states otherwise.
+ClawScribe-specific changes are copyright 2026 ch3573r and are distributed under the same MIT License unless a file states otherwise.
 
 Names and attribution:
 

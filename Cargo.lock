@@ -976,6 +976,7 @@ dependencies = [
  "env_logger",
  "esaxx-rs",
  "ffmpeg-sidecar",
+ "flate2",
  "futures-channel",
  "futures-util",
  "hmac",

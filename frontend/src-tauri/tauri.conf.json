@@ -86,8 +86,8 @@
             "nsis"
         ],
         "createUpdaterArtifacts": true,
-        "publisher": "OpenClaw",
-        "copyright": "Copyright (c) OpenClaw contributors",
+        "publisher": "Rismondo-Net",
+        "copyright": "Copyright (c) 2026 ch3573r",
         "category": "Productivity",
         "shortDescription": "Local-first Windows meeting recorder.",
         "longDescription": "ClawScribe records meetings from the Windows user session, produces local transcripts and summaries, and can send saved meeting data to a configured automation endpoint.",
@@ -98,13 +98,14 @@
         ],
         "resources": {
             "templates/": "templates/",
-            "binaries/codex-app-server-runtime.json": "binaries/codex-app-server-runtime.json",
-            "binaries/codex-app-server-runtime/": "binaries/codex-app-server-runtime/",
+            "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+            "../../licenses/": "licenses/",
+            "../../LICENSE.md": "LICENSE.md",
+            "../../NOTICE.md": "NOTICE.md",
             "binaries/sherpa-onnx/*.dll": ""
         },
         "externalBin": [
             "binaries/llama-helper",
-            "binaries/codex-app-server",
             "binaries/ffmpeg"
         ],
         "macOS": {

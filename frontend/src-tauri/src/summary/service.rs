@@ -324,8 +324,8 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     {
         return Some("Sign in with ChatGPT again in Summary settings and retry.".into());
     }
-    if error.starts_with("Bundled Codex runtime is missing or damaged") {
-        return Some("Repair or reinstall ClawScribe to restore the bundled Codex runtime.".into());
+    if error.starts_with("No verified Codex runtime found") {
+        return Some("Install Codex from Summary settings and sign in again.".into());
     }
     if error.starts_with("Claude Code returned an error: The selected model is unavailable") {
         return Some("Choose an available Claude Code model in Summary settings.".into());

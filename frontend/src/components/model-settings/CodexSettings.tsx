@@ -1,6 +1,7 @@
+import { InstallProvider } from '@/components/model-settings/InstallProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ExternalLink, Wrench } from 'lucide-react';
+import { ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Meta, SettingsRow } from '@/components/ui/settings-layout';
@@ -33,8 +34,6 @@ interface RuntimeStatus {
 
 interface CommandStatus { success: boolean; stdout: string; stderr: string; message: string }
 interface CodexModel { id: string; displayName: string; isDefault: boolean }
-interface RepairCommand { label: string; shell: string; command: string }
-interface RepairPlan { docsUrl: string; message: string; recommended: RepairCommand; alternatives: RepairCommand[] }
 
 const DEFAULT_MODEL = 'gpt-5.6-sol';
 const DEFAULT_HOME = '%APPDATA%\\ClawScribe\\codex';
@@ -60,6 +59,7 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
   const [result, setResult] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+  const epoch = useRef(0);
   const canStart = useRef(active && !preview);
   canStart.current = active && !preview;
 
@@ -97,25 +97,33 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
   }, [persistConfig]);
 
   const check = useCallback(async (next?: CodexConfig) => {
-    if (!canStart.current) return;
+    if (!active || (next && !canStart.current)) return;
+    const generation = epoch.current;
     setBusy(true);
     try {
       if (next) await save(next);
       const status = await invoke<RuntimeStatus>('codex_check_installation');
+      if (generation !== epoch.current) return;
       setRuntime(status);
       setResult(status.message);
-      if (status.found) {
+      if (status.found && !preview) {
         await loadModels();
-        toast.success('Bundled Codex runtime found');
-      } else toast.error(status.message || 'Bundled Codex runtime is missing or damaged');
+      } else if (!status.found) {
+        setModels([]);
+        setModelError(false);
+      }
     } catch (error) {
-      const message = safeMessage(error, 'Could not check the bundled Codex runtime');
+      if (generation !== epoch.current) return;
+      const message = safeMessage(error, 'Could not check Codex');
       setResult(message);
       toast.error(message);
-    } finally { setBusy(false); }
-  }, [loadModels, save]);
+    } finally { if (generation === epoch.current) setBusy(false); }
+  }, [active, preview, loadModels, save]);
 
   useEffect(() => {
+    epoch.current += 1;
+    setRuntime(null);
+    setBusy(false);
     configLoaded.current = false;
     setLoad('loading');
     setTimeoutDraft(null);
@@ -136,40 +144,13 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
         setLoad('error');
         return;
       }
-      if (!preview) await check();
+      await check();
     })();
     return () => {
       current = false;
       configLoaded.current = false;
     };
   }, [active, preview, updateConfig, check]);
-
-  const findRuntime = async () => {
-    if (!canStart.current) return;
-    setBusy(true);
-    try {
-      await save(config);
-      const status = await invoke<RuntimeStatus>('codex_find_automatically');
-      setRuntime(status);
-      setResult(status.message);
-      if (status.found && status.path) {
-        await loadModels();
-        toast.success('Bundled Codex runtime found');
-      } else toast.error(status.message || 'Bundled Codex runtime is missing or damaged');
-    } catch { toast.error('Could not find the bundled Codex runtime'); }
-    finally { setBusy(false); }
-  };
-
-  const repair = async () => {
-    setBusy(true);
-    try {
-      const plan = await invoke<RepairPlan>('codex_prepare_install_command');
-      const format = (item: RepairCommand) => `${item.label} (${item.shell}):\n${item.command}`;
-      setResult([plan.message, format(plan.recommended), ...plan.alternatives.map(format), `Docs: ${plan.docsUrl}`].join('\n\n'));
-      toast.info('Codex app-server repair information prepared');
-    } catch { toast.error('Could not prepare Codex repair information'); }
-    finally { setBusy(false); }
-  };
 
   const run = async (command: CodexAction) => {
     if (!canStart.current) return;
@@ -203,20 +184,20 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
     : busy ? { tone: 'neutral', text: 'Checking…' }
     : !runtime ? { tone: 'neutral', text: 'Not checked yet' }
     : runtime.found ? { tone: 'ok', text: 'Runtime found', meta: [runtime.version, runtime.planType].filter(Boolean).join(' · ') || undefined }
-    : { tone: 'warning', text: 'Runtime missing or damaged' };
+    : { tone: 'warning', text: 'Install Codex to continue' };
 
   return {
     config, ready, loadMessage, timeout, setTimeoutDraft, timeoutError: timeoutProblem(timeout),
     runtime, busy, loading, modelError, options, result, signedIn, status, save, run, check: () => check(config),
     saveModelAfterSwitch: (model: string) => persistConfig({ ...config, model }),
-    findRuntime, repair, chooseHome,
+    recheck: () => check(), chooseHome,
   };
 }
 
 type CodexState = ReturnType<typeof useCodexSettings>;
 
 function codexAccountDescription(state: CodexState, preview: boolean): string {
-  if (preview) return 'Select Use Codex to check your account and runtime';
+  if (preview) return 'Select Use Codex to sign in and load models';
   if (!state.runtime) return state.loadMessage === LOAD_ERROR ? LOAD_ERROR : state.busy || !state.ready ? 'Checking…' : 'Not checked yet';
   if (state.modelError) return 'The model list is unavailable, so only the configured model is shown';
   return state.runtime.accountEmail || state.runtime.authStatus || 'Not signed in';
@@ -225,6 +206,11 @@ function codexAccountDescription(state: CodexState, preview: boolean): string {
 export function CodexSettings({ state, model, chooseModel, preview, disabled, feedback }: {
   state: CodexState; model: string; chooseModel: (model: string) => void; preview: boolean; disabled: boolean; feedback?: FeedbackState;
 }) {
+  if (state.runtime && !state.runtime.found) {
+    return <SettingsRow title="Set up Codex" description="No compatible Codex was found. Sign in separately with ChatGPT after installation.">
+      <InstallProvider provider="codex" onInstalled={state.recheck} disabled={state.busy || !state.ready} />
+    </SettingsRow>;
+  }
   return <>
     <SimpleModelSelect value={model} options={state.options.map(option => ({
       value: option.id, label: `${option.displayName}${option.isDefault ? ' · recommended' : ''}`,
@@ -256,16 +242,15 @@ export function CodexAdvanced({ state, autosave, preview }: { state: CodexState;
       value={timeout} disabled={preview || busy} validate={timeoutProblem}
       onCommit={async value => { await save({ ...config, timeoutSeconds: Number(value) }); }}
       onDraft={autosave ? undefined : setTimeoutDraft} />
-    <SettingsRow title="Runtime" description={runtime?.found ? runtime.version || 'Bundled Codex app-server found' : (runtime?.message || 'Bundled Codex runtime has not been checked')}>
-      <Button type="button" variant="outline" onClick={() => void state.findRuntime()} disabled={busy || preview}>Check bundled runtime</Button>
-      <Button type="button" variant="outline" onClick={() => void state.repair()} disabled={busy}><Wrench aria-hidden="true" />Install or repair</Button>
+    <SettingsRow title="Runtime" description={runtime?.found ? runtime.version || 'Codex available' : (runtime?.message || 'Codex has not been checked')}>
+      <Button type="button" variant="outline" onClick={() => void state.check()} disabled={busy || preview}>Check again</Button>
     </SettingsRow>
     <SettingsRow title="Tests" description="Check the app-server or run a test meeting through it">
-      <Button type="button" variant="outline" onClick={() => void run('codex_test_app_server')} disabled={busy || preview}>Test app-server</Button>
-      <Button type="button" variant="outline" onClick={() => void run('codex_test_processing')} disabled={busy || preview}>Test meeting processing</Button>
+      <Button type="button" variant="outline" onClick={() => void run('codex_test_app_server')} disabled={busy || preview || !runtime?.found}>Test app-server</Button>
+      <Button type="button" variant="outline" onClick={() => void run('codex_test_processing')} disabled={busy || preview || !runtime?.found}>Test meeting processing</Button>
     </SettingsRow>
     <SettingsRow title="Other sign-in" description="Use a device code when browser sign-in is unavailable">
-      <Button type="button" variant="outline" onClick={() => void run('codex_login_device')} disabled={busy || preview}>Sign in with device code</Button>
+      <Button type="button" variant="outline" onClick={() => void run('codex_login_device')} disabled={busy || preview || !runtime?.found}>Sign in with device code</Button>
       <Button type="button" variant="ghost" onClick={() => void openExternal('https://github.com/ch3573r/ClawScribe/blob/main/docs/auth/codex-auth.md')}>
         <ExternalLink aria-hidden="true" />Auth docs
       </Button>
