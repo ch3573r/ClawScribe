@@ -1,5 +1,4 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { getVersion } from '@tauri-apps/api/app';
 import { Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { flushMeetingDrafts } from '@/lib/meetingDrafts';
@@ -91,7 +90,7 @@ export class UpdateService {
     this.initialization = (async () => {
       try {
         const [channel, currentVersion] = await Promise.all([
-          invoke<UpdateChannel>('get_update_channel'), getVersion(),
+          invoke<UpdateChannel>('get_update_channel'), invoke<string>('get_release_version'),
         ]);
         this.publish({ channel, currentVersion, ready: true, error: null });
       } catch (error) {

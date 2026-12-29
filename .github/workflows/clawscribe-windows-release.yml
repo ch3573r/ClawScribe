@@ -235,17 +235,32 @@ jobs:
         shell: pwsh
         run: node scripts/verify-public-repo-safety.mjs
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
       - name: Prepare Windows installer version
         if: ${{ !inputs['check-only'] }}
         shell: pwsh
+        env:
+          PUBLISH_STABLE: ${{ inputs.publish }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $sourceVersion = node -p "require('./frontend/package.json').version"
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $app = $metadata.packages | Where-Object name -eq 'clawscribe'
+          $tauriConfigPath = "frontend\src-tauri\tauri.conf.json"
+          $tauriConfig = Get-Content -LiteralPath $tauriConfigPath -Raw | ConvertFrom-Json
+          if ($app.version -cne $sourceVersion -or $tauriConfig.version -cne $sourceVersion) {
+            throw 'Cargo.toml, tauri.conf.json and package.json must agree on the full release version.'
+          }
           $installerVersion = $sourceVersion -replace "-.*$", ""
           if ($sourceVersion -ne $installerVersion) {
-            $tauriConfigPath = "frontend\src-tauri\tauri.conf.json"
-            $tauriConfig = Get-Content -LiteralPath $tauriConfigPath -Raw | ConvertFrom-Json
+            if ($env:PUBLISH_STABLE -eq 'true') {
+              throw 'Stage a preview as a draft and publish it as a prerelease after verification.'
+            }
             $tauriConfig.version = $installerVersion
             $tauriConfig | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $tauriConfigPath -Encoding utf8
           }
@@ -253,14 +268,9 @@ jobs:
           "CLAWSCRIBE_INSTALLER_VERSION=$installerVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Guard against updater-invisible version
-        # The MSI/runtime version cannot carry prerelease metadata, so a
-        # `-alpha.N` source version is stripped to a bare X.Y.Z and the updater
-        # manifest advertises that stripped number. Two prereleases that strip to
-        # the same number (0.5.2-alpha.1 and 0.5.2-alpha.2 -> 0.5.2) are invisible
-        # to Tauri's default `new > current` comparison, so installed clients
-        # never see the update. Fail fast — before the long build — when a
-        # prerelease publish would not advance the stripped updater version past
-        # what's already published.
+        # Every candidate must be ahead of the published stable release.
+        # Successive previews can share a numeric Windows version. The app
+        # compares their full tags against the version compiled into Rust.
         if: ${{ (inputs.publish || inputs['draft-release']) && !inputs['check-only'] }}
         shell: pwsh
         run: |
@@ -273,7 +283,7 @@ jobs:
           $publishedVersion = "$($published.version)".Trim()
           if (-not $publishedVersion) { throw 'Stable updater manifest has no version.' }
           if ([version]$installerVersion -le [version]$publishedVersion) {
-            throw "Updater guard failed: this publish strips to runtime version $installerVersion (from $sourceVersion), which is not greater than the currently published updater version $publishedVersion. A prerelease bump that strips to the same-or-lower X.Y.Z is invisible to the default Tauri updater and installed clients would never see it. Bump the numeric version (e.g. patch: $installerVersion -> next) so the stripped installer version advances."
+            throw "Updater guard failed: $sourceVersion must have a numeric version above the latest stable release $publishedVersion."
           }
           Write-Host "Updater guard OK: $installerVersion > published $publishedVersion."
 
@@ -305,11 +315,6 @@ jobs:
             throw "Tag v$version already exists at $tagSha, but this build is at $headSha. Publishing would ship different code under the already-released version and installed clients would never see it as an update. Bump the version in frontend/package.json (and Cargo.toml/tauri.conf.json) before publishing."
           }
           Write-Host "Tag v$version already points at $headSha; republishing the same commit is allowed."
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.0
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Install LLVM
         shell: pwsh
@@ -700,12 +705,8 @@ jobs:
           $bundleRoot = "frontend\src-tauri\target\release\bundle"
           $sourceVersion = $env:CLAWSCRIBE_SOURCE_VERSION
           $manifestVersion = $env:CLAWSCRIBE_INSTALLER_VERSION
-          # Match the numeric installer name required by installed preview clients.
-          #
-          # The updater manifest version must match the stripped Windows/Tauri
-          # runtime version. MSI ProductVersion cannot carry prerelease metadata,
-          # so advertising 0.5.0-alpha.N makes an installed 0.5.0 runtime compare
-          # as newer and report "latest".
+          # Keep the manifest numeric for older apps. New apps also check
+          # the full release tag in the installer URL for preview ordering.
           $nsisName = "ClawScribe_${manifestVersion}_x64-setup.exe"
           $sig = Get-ChildItem -Path (Join-Path $bundleRoot "nsis") -Filter "${nsisName}.sig" |
             Select-Object -First 1
