@@ -26,6 +26,7 @@ function fixture(channel = 'stable') {
   }
   const core = { Channel: class { onmessage = () => {}; }, invoke: async (command, args) => {
       calls.native.push(command);
+      if (command === 'get_release_version') return control.version ?? '0.5.36';
       if (command === 'get_update_channel') return control.channel;
       if (command === 'set_update_channel') {
         if (control.saveError) throw control.saveError;
@@ -73,12 +74,25 @@ function fixture(channel = 'stable') {
   const { UpdateService } = loadTsModule('src/services/updateService.ts', {
     '@tauri-apps/api/core': core,
     '@/lib/meetingDrafts': drafts,
-    '@tauri-apps/api/app': { getVersion: async () => '0.5.36' },
     '@tauri-apps/plugin-updater': { Update: FakeUpdate },
     '@tauri-apps/plugin-process': { relaunch: async () => { ++calls.relaunches; } },
   });
   return { service: new UpdateService(), control, calls, result, drafts };
 }
+
+test('shows the installed and offered preview revisions even when Windows versions match', async () => {
+  const f = fixture('preview');
+  f.control.version = '0.75.0-preview.1';
+  await f.service.initialize();
+  assert.equal(f.service.getSnapshot().currentVersion, '0.75.0-preview.1');
+  const next = f.result();
+  Object.assign(next.update, { currentVersion: f.control.version, version: '0.75.0-preview.2' });
+  f.control.check = async () => next;
+  const info = await f.service.checkForUpdates();
+  assert.equal(info.available, true);
+  assert.equal(info.version, '0.75.0-preview.2');
+  assert.equal(info.prerelease, true);
+});
 
 test('loads persisted channel and actual installed version before checking', async () => {
   const f = fixture('preview');

@@ -312,8 +312,9 @@ Only perform a release when explicitly requested.
 3. Keep the version synchronized in `frontend/package.json`,
    `frontend/src-tauri/Cargo.toml`, `frontend/src-tauri/tauri.conf.json`, the
    workspace lockfile, and current-version documentation.
-4. Ensure the numeric runtime/updater version is greater than the published
-   version. Never replace binaries under an existing version or tag.
+4. Keep the numeric Windows version above the published stable version.
+   Successive previews may share that number with increasing full SemVer tags.
+   Never replace binaries under an existing version or tag.
 5. From `frontend`, run:
 
    ```powershell

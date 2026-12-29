@@ -351,8 +351,8 @@ fn parse_release_tag(tag: &str) -> Option<Version> {
 }
 
 fn numeric_version(version: &Version) -> Version {
-    // Windows ProductVersion cannot carry a prerelease suffix. Equal numeric
-    // versions are never successive updates, even across release channels.
+    // ProductVersion, installer names and legacy manifests omit the suffix.
+    // Only use this form for artifact identity, never for preview ordering.
     Version::new(version.major, version.minor, version.patch)
 }
 
@@ -360,8 +360,16 @@ fn runtime_version(tag: &str) -> Option<Version> {
     parse_release_tag(tag).map(|version| numeric_version(&version))
 }
 
-fn newer_runtime(current: &Version, available: &Version) -> bool {
-    numeric_version(available) > numeric_version(current)
+// The packaging workflow strips prerelease labels from Tauri's version.
+// The compiled crate still identifies the exact installed release.
+#[tauri::command]
+pub fn get_release_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn newer_release(installed: &Version, manifest: &Version, tag: Option<&Version>) -> bool {
+    let offered = tag.unwrap_or(manifest);
+    numeric_version(offered) == *manifest && offered.cmp_precedence(installed).is_gt()
 }
 
 fn newest_candidate(
@@ -377,7 +385,14 @@ fn newest_candidate(
             }
             let tag_version = parse_release_tag(&release.tag_name)?;
             let version = numeric_version(&tag_version);
-            if version <= *floor {
+            // Older public previews sometimes had bare numeric tags. Those
+            // cannot prove a later preview of an already-installed version.
+            if (!release.prerelease && !tag_version.pre.is_empty())
+                || (release.prerelease
+                    && tag_version.pre.is_empty()
+                    && version == numeric_version(floor))
+                || !newer_release(floor, &version, Some(&tag_version))
+            {
                 return None;
             }
             let root = format!("{}{}/", source.downloads, release.tag_name);
@@ -491,6 +506,7 @@ fn validate_manifest(
     let (tag, name) = installer_path(url, version).ok_or(INVALID_MANIFEST)?;
     if platform["url"].as_str() != Some(url)
         || signature.trim().is_empty()
+        || (candidate.is_none() && tag.strip_prefix('v').unwrap_or(tag) != version)
         || candidate.is_some_and(|candidate| {
             version != candidate.version.to_string() || tag != candidate.tag
         })
@@ -510,56 +526,74 @@ fn validate_manifest(
         .map_err(|_| INVALID_MANIFEST.into())
 }
 
+struct CheckedUpdate {
+    resource: Update,
+    release_version: Version,
+}
+
 async fn check_manifest<R: Runtime>(
     webview: &Webview<R>,
     source: ReleaseSource,
     candidate: Option<&Candidate>,
-) -> Result<Option<Update>, String> {
+    installed: &Version,
+) -> Result<Option<CheckedUpdate>, String> {
     // Candidate tags have passed semver parsing and both asset checks. No
     // address from the feed, webview or a redirect becomes a new endpoint.
     let endpoint = match candidate {
         Some(release) => format!("{}{}/latest.json", source.downloads, release.tag),
         None => source.stable.to_owned(),
     };
+    let current = installed.clone();
+    let tag = candidate.map(|release| release.tag_version.clone());
     let updater = webview
         .updater_builder()
         .timeout(Duration::from_secs(25))
         .configure_client(|client| client.https_only(true))
-        .version_comparator(|current, release| newer_runtime(&current, &release.version))
+        .version_comparator(move |_, release| {
+            newer_release(&current, &release.version, tag.as_ref())
+        })
         .endpoints(vec![endpoint
             .parse()
             .map_err(|_| "Invalid release address.")?])
         .map_err(|_| "Invalid release address.")?
         .build()
         .map_err(|_| "Could not initialize the updater.")?;
-    let mut update = updater.check().await.map_err(|_| {
+    let update = updater.check().await.map_err(|_| {
         if candidate.is_some() {
             "Could not verify the preview release metadata. Try again later."
         } else {
             "Could not check stable updates. Check your connection and try again."
         }
     })?;
-    if let Some(update) = &mut update {
-        update.download_url = validate_manifest(
-            source,
-            candidate,
-            &update.version,
-            update.download_url.as_str(),
-            &update.signature,
-            &update.raw_json,
-        )?;
-    }
-    Ok(update)
+    let Some(mut update) = update else {
+        return Ok(None);
+    };
+    update.download_url = validate_manifest(
+        source,
+        candidate,
+        &update.version,
+        update.download_url.as_str(),
+        &update.signature,
+        &update.raw_json,
+    )?;
+    let release_version = match candidate {
+        Some(release) => release.tag_version.clone(),
+        None => Version::parse(&update.version).map_err(|_| INVALID_MANIFEST)?,
+    };
+    Ok(Some(CheckedUpdate {
+        resource: update,
+        release_version,
+    }))
 }
 
 async fn check_preview<R: Runtime>(
     webview: &Webview<R>,
     floor: &Version,
-) -> Result<Option<(Update, bool)>, String> {
+) -> Result<Option<(CheckedUpdate, bool)>, String> {
     let Some((source, candidate)) = preview_candidate(floor).await? else {
         return Ok(None);
     };
-    let update = check_manifest(webview, source, Some(&candidate))
+    let update = check_manifest(webview, source, Some(&candidate), floor)
         .await?
         .ok_or("The preview release version does not match its tag.")?;
     Ok(Some((update, candidate.prerelease)))
@@ -600,13 +634,16 @@ pub async fn check_app_update<R: Runtime>(webview: Webview<R>) -> Result<UpdateC
     staged().invalidate();
     let app = webview.app_handle();
     let channel = get_update_channel(app.clone())?;
-    let stable = with_source_fallback(|source| check_manifest(&webview, source, None)).await?;
+    let installed =
+        Version::parse(get_release_version()).map_err(|_| "Invalid application version.")?;
+    let stable =
+        with_source_fallback(|source| check_manifest(&webview, source, None, &installed)).await?;
     let preview = if channel == UpdateChannel::Preview {
         let floor = stable
             .as_ref()
-            .and_then(|update| runtime_version(&update.version))
-            .unwrap_or_else(|| numeric_version(&app.package_info().version));
-        check_preview(&webview, &floor).await
+            .map(|update| &update.release_version)
+            .unwrap_or(&installed);
+        check_preview(&webview, floor).await
     } else {
         Ok(None)
     };
@@ -614,10 +651,11 @@ pub async fn check_app_update<R: Runtime>(webview: Webview<R>) -> Result<UpdateC
     if get_update_channel(app.clone())? != channel {
         return Err("The update channel changed. Check for updates again.".into());
     }
-    let update = update.map(|(update, prerelease)| {
+    let update = update.map(|(checked, prerelease)| {
+        let update = checked.resource;
         let metadata = UpdateMetadata {
-            current_version: update.current_version.clone(),
-            version: update.version.clone(),
+            current_version: installed.to_string(),
+            version: checked.release_version.to_string(),
             date: update
                 .raw_json
                 .get("pub_date")
@@ -861,11 +899,41 @@ mod tests {
     }
 
     #[test]
-    fn never_offers_downgrades_or_equal_numeric_prerelease_versions() {
-        assert!(!newer_runtime(
-            &Version::parse("0.5.10-beta.1").unwrap(),
-            &Version::parse("0.5.10").unwrap()
+    fn preview_revisions_and_stable_upgrade_with_the_same_windows_product_version() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let runtime = v("0.75.0");
+        let first = v("0.75.0-preview.1");
+        let second = v("0.75.0-preview.2");
+        for source in [ORIGINAL, ORGANIZATION] {
+            let tag = "v0.75.0-preview.2";
+            let releases = || vec![release_from(source, tag, true)];
+            let next = newest_candidate(source, releases(), &first).unwrap();
+            assert_eq!(next.tag_version, second);
+            assert_eq!(next.version, runtime);
+            assert!(newer_release(&first, &runtime, Some(&next.tag_version)));
+            let url = format!("{}{tag}/ClawScribe_0.75.0_x64-setup.exe", source.downloads);
+            let raw = json!({"url": url});
+            assert!(validate_manifest(source, Some(&next), "0.75.0", &url, "signed", &raw).is_ok());
+            assert!(validate_manifest(source, None, "0.75.0", &url, "signed", &raw).is_err());
+            for floor in [&second, &v("0.75.0-preview.10"), &runtime, &v("0.76.0")] {
+                assert!(newest_candidate(source, releases(), floor).is_none());
+            }
+        }
+        assert!(newer_release(&second, &runtime, None));
+        assert!(!newer_release(&runtime, &runtime, None));
+        assert!(!newer_release(&first, &v("0.75.1"), Some(&second)));
+        assert!(!newer_release(
+            &first,
+            &runtime,
+            Some(&v("0.75.0-preview.1+rebuild"))
         ));
+        assert!(!newer_release(&second, &v("0.74.0"), None));
+    }
+
+    #[test]
+    fn stable_and_legacy_numeric_previews_never_reinstall_or_downgrade() {
+        let current = Version::parse("0.5.10-preview.1").unwrap();
+        assert!(newest_candidate(ORIGINAL, vec![release("v0.5.10", true)], &current).is_none());
         assert!(newest_candidate(
             ORIGINAL,
             vec![

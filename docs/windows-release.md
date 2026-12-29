@@ -577,9 +577,10 @@ checks are cached for 24 hours and concurrent requests share one check per
 channel. Installation requires a user action.
 
 The preview channel considers the stable update and the newest eligible Windows
-x64 release in GitHub's 100 most recent release entries. It ranks candidates by
-numeric runtime version. For equal runtime versions, it prefers stable releases
-and orders preview tags by semantic version precedence. Drafts,
+x64 release in GitHub's 100 most recent release entries. It compares the
+full source version compiled into the app against the full release tag using
+semantic version precedence. The higher of the installed version and any
+available stable release is the minimum a preview must beat. Drafts,
 incomplete asset uploads, empty assets, and releases without the Windows setup
 and updater manifest are excluded. Discovery uses GitHub's public API without
 credentials, with bounded response size and timeouts. Rate limits and network
@@ -619,10 +620,17 @@ Public prereleases remain outside the stable channel. Apps released before the
 opt-in feature need a stable update or manual installation to gain it. Do not
 promote a candidate to stable solely because it compiled.
 
-Windows installer/runtime versions cannot distinguish source prerelease suffixes
-in this workflow. A candidate and final release sharing the same numeric runtime
-version are not successive in-app updates. Reuse the verified binaries only
-when they are genuinely unchanged; otherwise increment the numeric version.
+For example, `0.75.0-preview.1` can update to `0.75.0-preview.2`, then to
+`0.75.0` stable. Each build has its own tag and signed installer. The numeric
+Windows version, setup filename and `latest.json` version stay at `0.75.0`.
+The URL must name the exact tag selected from the feed. Keep the Cargo package
+version intact when setting the numeric Tauri installer version.
+
+Use a higher numeric version than the last published stable release. Older
+clients that compare only numeric versions need a numeric bump or a manual
+installation to cross into this update scheme. Windows deployment tools that
+compare only MSI ProductVersion cannot distinguish these previews. Use the
+in-app NSIS updater or deploy the intended package explicitly.
 
 <a id="required-real-device-acceptance"></a>
 

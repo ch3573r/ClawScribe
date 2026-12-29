@@ -29,6 +29,11 @@ provided for deployment scenarios. Read that release's validation and signing
 notes before installing. Draft builds are unpublished, and prereleases do not
 advance the stable automatic-update channel.
 
+Enable **Include prereleases** in About to receive preview updates. The app
+shows the full preview number and can move from `preview.1` to `preview.2`
+even when Windows shows the same numeric version. Switching back to stable
+keeps your installed version until a newer stable release is available.
+
 Starting with 0.67.0, both Windows installers include the required Microsoft
 Visual C++ runtime DLLs. Releases through 0.66.1 require the Microsoft Visual
 C++ 2015–2022 x64 Redistributable to be installed.

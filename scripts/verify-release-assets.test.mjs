@@ -243,6 +243,7 @@ test('GitHub release tags must match the source version used in the download URL
   for (const [sourceVersion, runtimeVersion, expectedTag, wrongTag] of [
     ['1.2.3', '1.2.3', 'v1.2.3', 'v9.9.9'],
     ['1.2.4-beta.1', '1.2.4', 'v1.2.4-beta.1', 'v1.2.4'],
+    ['1.2.4-preview.2', '1.2.4', 'v1.2.4-preview.2', 'v1.2.4-preview.1'],
   ]) {
     const staged = stage(t, sourceVersion, runtimeVersion);
     const assets = fs.readdirSync(staged.dir).map(name => ({ name, state: 'uploaded', size: staged.read(name).length, digest: `sha256:${sha256(staged.read(name))}` }));

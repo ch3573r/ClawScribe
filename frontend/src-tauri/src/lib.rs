@@ -948,6 +948,7 @@ pub fn run() {
             library::trash::purge_trashed_meeting,
             library::archive::storage::inspect_archive_audio,
             library::archive::storage::remove_archive_audio,
+            updates::get_release_version,
             updates::get_update_channel,
             updates::download_app_update,
             updates::install_app_update,
