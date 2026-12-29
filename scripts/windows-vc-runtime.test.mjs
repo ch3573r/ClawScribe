@@ -129,7 +129,7 @@ test('staging rejects unsigned files in a redistributable directory', {
   const folder = workspace(t);
   for (const name of crt) {
     const component = name === 'vcomp140.dll' ? 'OpenMP' : 'CRT';
-    const redist = join(folder, 'x64', 'Microsoft.VC143.' + component);
+    const redist = join(folder, 'x64', 'Microsoft.VC145.' + component);
     mkdirSync(redist, { recursive: true });
     writeFileSync(join(redist, name), image());
   }
