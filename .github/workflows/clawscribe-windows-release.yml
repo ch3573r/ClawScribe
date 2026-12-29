@@ -134,74 +134,6 @@ jobs:
           $commit = (git rev-parse HEAD).Trim()
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      # Reuse a successful native test step on the same-repository push or PR
-      # head for this exact commit and feature set. The step name identifies
-      # runs that checked out the PR head. Dispatch runs are excluded because
-      # the API does not expose their tested commit input. A merge commit on main
-      # also accepts its pull request's run when both have the identical tree.
-      - name: Find passing native library tests for the build commit
-        id: native_tests
-        if: ${{ !inputs['check-only'] }}
-        uses: actions/github-script@v7
-        env:
-          BUILD_COMMIT: ${{ steps.build_identity.outputs.commit }}
-          REQUESTED_FEATURE: ${{ inputs.feature }}
-        with:
-          script: |
-            const commit = process.env.BUILD_COMMIT;
-            const feature = process.env.REQUESTED_FEATURE;
-            const measuringMai = process.env.CLAWSCRIBE_MEASURE_MAI === 'true';
-            let runUrl = '';
-            try {
-              if (/^[0-9a-f]{40}$/.test(commit) && feature === 'windows-gpu' && !measuringMai) {
-                const { data } = await github.rest.actions.listWorkflowRuns({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  workflow_id: 'native-library-tests.yml',
-                  head_sha: commit,
-                  per_page: 100,
-                });
-                // Not filtered by success: a failed run of this commit rules out every reuse.
-                const failed = data.total_count !== data.workflow_runs.length
-                  || data.workflow_runs.some(run => run.event !== 'workflow_dispatch'
-                    && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
-                for (const run of failed ? [] : data.workflow_runs) {
-                  if (run.head_sha !== commit || run.conclusion !== 'success'
-                      || run.path !== '.github/workflows/native-library-tests.yml'
-                      || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`
-                      || (run.event !== 'push' && run.event !== 'pull_request')) continue;
-                  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    run_id: run.id,
-                    filter: 'latest',
-                    per_page: 100,
-                  });
-                  const testJob = jobs.find(job => job.name === 'Native library tests');
-                  const testStep = testJob?.steps?.find(step => step.name === 'Run the native library tests');
-                  if (testJob?.conclusion === 'success' && testStep?.conclusion === 'success') {
-                    runUrl = run.html_url;
-                    break;
-                  }
-                }
-                // The run for a merge commit links its pull request's result
-                // instead of repeating the suite. Accept that result directly.
-                if (!failed && !runUrl) {
-                  const findTestedTree = require('./scripts/find-tested-tree.cjs');
-                  runUrl = await findTestedTree({ github, ...context.repo, commit });
-                }
-              }
-            } catch (error) {
-              core.warning(`Could not look up Native library tests (${error.message}); the release runs the suite.`);
-              runUrl = '';
-            }
-            if (runUrl) {
-              core.info(`Native library tests passed for ${commit}: ${runUrl}`);
-            } else {
-              core.info(`No passing Native library tests run for ${commit} with ${feature}; the release runs the suite.`);
-            }
-            core.setOutput('passed_run', runUrl);
-
       - name: Normalize migration line endings
         shell: pwsh
         run: |
@@ -463,6 +395,76 @@ jobs:
           $buildElapsedSeconds = [Math]::Round(((Get-Date) - $buildStartedAt).TotalSeconds, 3)
           $buildElapsedSecondsText = $buildElapsedSeconds.ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture)
           "build_elapsed_seconds=$buildElapsedSecondsText" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      # Look up results only after packaging. The independent Windows runner
+      # can finish testing this release push while the installers compile.
+      # Reuse a successful native test step on the same-repository push or PR
+      # head for this exact commit and feature set. The step name identifies
+      # runs that checked out the PR head. Dispatch runs are excluded because
+      # the API does not expose their tested commit input. A merge commit on main
+      # also accepts its pull request's run when both have the identical tree.
+      - name: Find passing native library tests for the build commit
+        id: native_tests
+        if: ${{ !inputs['check-only'] }}
+        uses: actions/github-script@v7
+        env:
+          BUILD_COMMIT: ${{ steps.build_identity.outputs.commit }}
+          REQUESTED_FEATURE: ${{ inputs.feature }}
+        with:
+          script: |
+            const commit = process.env.BUILD_COMMIT;
+            const feature = process.env.REQUESTED_FEATURE;
+            const measuringMai = process.env.CLAWSCRIBE_MEASURE_MAI === 'true';
+            let runUrl = '';
+            try {
+              if (/^[0-9a-f]{40}$/.test(commit) && feature === 'windows-gpu' && !measuringMai) {
+                const { data } = await github.rest.actions.listWorkflowRuns({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  workflow_id: 'native-library-tests.yml',
+                  head_sha: commit,
+                  per_page: 100,
+                });
+                // Not filtered by success: a failed run of this commit rules out every reuse.
+                const failed = data.total_count !== data.workflow_runs.length
+                  || data.workflow_runs.some(run => run.event !== 'workflow_dispatch'
+                    && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
+                for (const run of failed ? [] : data.workflow_runs) {
+                  if (run.head_sha !== commit || run.conclusion !== 'success'
+                      || run.path !== '.github/workflows/native-library-tests.yml'
+                      || run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`
+                      || (run.event !== 'push' && run.event !== 'pull_request')) continue;
+                  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    run_id: run.id,
+                    filter: 'latest',
+                    per_page: 100,
+                  });
+                  const testJob = jobs.find(job => job.name === 'Native library tests');
+                  const testStep = testJob?.steps?.find(step => step.name === 'Run the native library tests');
+                  if (testJob?.conclusion === 'success' && testStep?.conclusion === 'success') {
+                    runUrl = run.html_url;
+                    break;
+                  }
+                }
+                // The run for a merge commit links its pull request's result
+                // instead of repeating the suite. Accept that result directly.
+                if (!failed && !runUrl) {
+                  const findTestedTree = require('./scripts/find-tested-tree.cjs');
+                  runUrl = await findTestedTree({ github, ...context.repo, commit });
+                }
+              }
+            } catch (error) {
+              core.warning(`Could not look up Native library tests (${error.message}); the release runs the suite.`);
+              runUrl = '';
+            }
+            if (runUrl) {
+              core.info(`Native library tests passed for ${commit}: ${runUrl}`);
+            } else {
+              core.info(`No passing Native library tests run for ${commit} with ${feature}; the release runs the suite.`);
+            }
+            core.setOutput('passed_run', runUrl);
 
       - name: Run native summary and resource regression tests
         if: ${{ !inputs['check-only'] && steps.native_tests.outputs.passed_run == '' }}

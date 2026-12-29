@@ -34,6 +34,7 @@ function find(data, sha = commit) {
       actions: {
         listWorkflowRuns: async request => {
           assert.equal(request.head_sha, head);
+          assert.equal(request.event, data.pulls[0].head.ref?.startsWith('release/') ? 'push' : 'pull_request');
           assert.equal(request.status, undefined, 'a newer failed run must stay visible');
           return { data: { total_count: data.total ?? data.runs.length, workflow_runs: data.runs } };
         },
@@ -50,6 +51,23 @@ function find(data, sha = commit) {
 
 test('returns the pull request run that passed the identical tree', async () => {
   assert.equal(await find(fixture()), url);
+});
+
+test('release merges reuse only the exact successful branch push and executed tests', async () => {
+  const data = fixture();
+  data.pulls[0].head.ref = 'release/1.2.3-preview.1';
+  const run = data.runs[0];
+  assert.equal(await find(data), '');
+  run.event = 'push';
+  run.head_branch = 'main';
+  assert.equal(await find(data), '');
+  run.head_branch = data.pulls[0].head.ref;
+  assert.equal(await find(data), url);
+  data.runs.push({ ...run, id: 8, conclusion: 'failure' });
+  assert.equal(await find(data), '');
+  data.runs.pop();
+  data.jobs[0].steps[0].conclusion = 'skipped';
+  assert.equal(await find(data), '');
 });
 
 test('returns nothing when the evidence is missing or different', async () => {

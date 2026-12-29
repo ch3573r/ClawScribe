@@ -2,8 +2,9 @@ name: Native library tests
 
 # Runs the real Rust library test suite through the release preflight's native
 # half (build-windows-release.ps1 -CheckOnly -NativeOnly: the same staging and the
-# same required test groups) for trusted pull request heads and pushes to main.
-# The release candidate workflow covers release/** branches.
+# same required test groups) for trusted PR heads, main and release pushes.
+# A release push runs in parallel with packaging. Skip the duplicate PR event.
+# Packaging-only scripts use Windows script validation and release acceptance.
 # Each VM provisions the pinned toolchain. No remote build cache or artifact uploads.
 # A merge usually leaves main with exactly the tree its pull request tested. The
 # push run then links that result instead of repeating the suite.
@@ -16,20 +17,18 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'frontend/scripts/*.ps1'
+      - '!frontend/scripts/prepare-release-resources.ps1'
+      - '!frontend/scripts/read-encoder-hash.ps1'
+      - '!frontend/scripts/test-packaged-acceptance.ps1'
       - 'frontend/scripts/*.mjs'
+      - '.github/actions/vulkan-sdk/**'
       - '.github/workflows/native-library-tests.yml'
+      - 'scripts/native-paths.cjs'
+      - 'scripts/find-tested-tree.cjs'
   push:
     branches:
       - main
-    paths:
-      - 'frontend/src-tauri/**'
-      - 'llama-helper/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'frontend/scripts/*.ps1'
-      - 'frontend/scripts/*.mjs'
-      - '.github/workflows/native-library-tests.yml'
+      - 'release/**'
   workflow_dispatch:
     inputs:
       build-ref:
@@ -48,7 +47,8 @@ defaults:
     shell: pwsh
 
 concurrency:
-  group: native-library-tests-${{ github.ref }}
+  # A docs-only main push must not cancel an earlier native change.
+  group: native-library-tests-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -82,6 +82,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs['build-ref'] || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           clean: true
           persist-credentials: false
 
@@ -101,24 +102,32 @@ jobs:
 
       - name: Find passing native library tests for the merged tree
         id: tested
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/github-script@v7
         with:
           script: |
             let run = '';
             try {
+              // Push path filters would also suppress packaging-only release retries.
+              // If the previous commit is unavailable, require a test result.
+              const hasNativeChanges = require('./scripts/native-paths.cjs');
+              if (!hasNativeChanges(context.payload.before, context.sha)) {
+                core.info('No native inputs changed on main.');
+                core.setOutput('skip', 'unchanged');
+                return;
+              }
               const findTestedTree = require('./scripts/find-tested-tree.cjs');
               run = await findTestedTree({ github, ...context.repo, commit: context.sha });
             } catch (error) {
               core.warning(`Could not look up the pull request run (${error.message}); running the suite.`);
             }
-            if (run) await core.summary.addRaw(`The pull request already passed the native library tests on this tree: ${run}`).write();
-            core.info(run ? `Already tested: ${run}` : 'No passing pull request run for this tree.');
-            core.setOutput('run', run);
+            if (run) await core.summary.addRaw(`Native library tests already passed on this tree: ${run}`).write();
+            core.info(run ? `Already tested: ${run}` : 'No passing native run for this tree.');
+            core.setOutput('skip', run);
 
       - name: Verify the pinned native toolchain
         id: toolchain
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: ./frontend/scripts/ensure-native-toolchain.ps1 -Provision -AllowMissingVulkanSdk
 
       - name: Stage the pinned Vulkan SDK
@@ -129,22 +138,22 @@ jobs:
           install-missing: 'true'
 
       - name: Verify the Vulkan loader
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
 
       - name: Remove host-tuned Whisper build caches
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           node frontend/scripts/verify-windows-portability.mjs --remove-stale
 
       - name: Bound the local build cache and require free space
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: ./frontend/scripts/limit-native-test-cache.ps1
 
       - name: Build llama-helper sidecar
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -160,7 +169,11 @@ jobs:
       # the unoptimized library tests with debug assertions
       # (test-windows-native.ps1 fails on a missing, empty or failing group).
       - name: Run the native library tests
-        if: ${{ steps.tested.outputs.run == '' }}
+        # Align cargo check with the test build on this disposable runner.
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -168,11 +181,11 @@ jobs:
           .\scripts\build-windows-release.ps1 -Feature windows-gpu -CheckOnly -NativeOnly
 
       - name: Trim stale test executables after the run
-        if: ${{ always() && steps.verify_runner.outcome == 'success' && steps.checkout.outcome == 'success' }}
+        if: ${{ always() && steps.verify_runner.outcome == 'success' && steps.checkout.outcome == 'success' && steps.tested.outputs.skip == '' }}
         run: ./frontend/scripts/limit-native-test-cache.ps1 -NoFailOnLowSpace
 
       - name: Generate native test summary
-        if: ${{ steps.tested.outputs.run == '' }}
+        if: ${{ steps.tested.outputs.skip == '' }}
         run: |
           @(
             '## Native library tests',

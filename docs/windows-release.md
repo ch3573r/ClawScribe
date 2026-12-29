@@ -255,17 +255,28 @@ library, credentials, autostart or shortcuts; delete the temporary folder after
 reading the report. Its dry mode, `dry_run_without_devices`, runs the same checks
 on the synthetic fixture in the normal suite.
 
-Trusted pull requests and pushes to `main` that touch native code, scripts or
-the native workflow run these groups automatically in **Native library tests**
+Trusted pull requests and pushes to `main` that touch native code, build
+inputs or the native workflow run **Native library tests**
 (`native-library-tests.yml`). Pull request runs test the head commit. When a merge
 leaves `main` with exactly the tree its pull request tested, the run on `main` links
 that result instead of repeating the suite, and a release build of the merge commit
-accepts it too. A different tree, a direct push or a failed lookup runs the suite. The job
-skips `release/**` pull request heads because pushes to those branches run the
-release candidate workflow. A release pull request therefore shows this check
-as skipped; the evidence for its commit is the **Stage Windows release
-candidate** run, which runs the suite after the installer build unless a
-passing run for the exact commit exists. The job uses the release preflight's own staging
+accepts it too. A different tree, a direct push or a failed lookup runs the suite.
+
+Every `release/**` push, including a packaging-only retry, starts native tests
+on a separate Windows runner while **Stage Windows release candidate** builds
+installers. The duplicate PR event skips the native job. After packaging,
+the release runner looks for a passing result. If the other job is still
+running, failed, or has no eligible result, the release runner executes
+the suite itself. Packaged acceptance always checks the actual installers.
+
+On regular PRs, changes limited to resource preparation, the encoder hash
+reader or packaged acceptance use **Windows script validation**. It checks
+a Git Bash checksum archive with the PowerShell reader. On `main`, a short
+Git comparison skips compilation when no native inputs changed. A missing
+base or a failed comparison runs the suite. A release merge can reuse its
+branch's successful push when the PR head and merged tree match.
+
+The native job uses the release preflight's own staging
 and test entry point, `build-windows-release.ps1 -Feature windows-gpu -CheckOnly
 -NativeOnly`: locked cargo check, sidecar and runtime staging, then every
 required group above. `-NativeOnly` skips the frontend typecheck and tests,
@@ -376,9 +387,9 @@ To rerun it against existing installers on the runner (set
 
 ## GitHub Actions
 
-**Native library tests** runs the Rust library suite on trusted pull request
-heads and `main` pushes that touch native code or tooling. It skips pull
-request heads under `release/`, which stage a candidate on push.
+**Native library tests** runs on trusted pull request heads, native
+changes pushed to `main` and all `release/**` pushes. Release branches use the push
+result instead of running the same job for the pull request.
 
 **ClawScribe Windows Release** is the manual/reusable build workflow. Use standard GitHub-hosted runners for public CI. Frontend validation runs
 on Ubuntu and native checks and packaging run on Windows. Do not select paid
@@ -408,9 +419,11 @@ Draft builds upload to an explicitly requested draft GitHub Release instead.
 **Summary chunking regression tests** runs only on manual dispatch. The same
 workflow provides knowledge validation and optional local provider evaluation.
 Stable builds publish release assets and advance the `latest` update channel.
-The workflow builds sidecars, verifies icons, runs frontend checks, creates both
-installers, and then runs the required native regression suites and the
-packaged-binary acceptance before staging release assets. A `windows-gpu`
+The workflow tests the source-built encoder's MP3 segmentation and timestamps
+and verifies the archive against the executable immediately after compilation.
+It then builds the helper, verifies icons, runs frontend
+checks and creates both installers. Native tests and packaged acceptance
+must pass before staging release assets. A `windows-gpu`
 build can reuse **Native library tests** from a successful same-repository push
 or pull request for the exact build commit, provided the job and its `Run the
 native library tests` step both passed. The step name identifies runs that

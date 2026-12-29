@@ -49,6 +49,17 @@ fi
 ./ffmpeg.exe -v error -i test.m4a -c:a libmp3lame test.mp3
 ./ffmpeg.exe -v error -i test.mp3 -f s16le test.pcm
 test -s test.pcm
+# Exercise Hosted Whisper's segment muxer on the encoder we actually ship,
+# even if the native suite ran on another runner with a development encoder.
+./ffmpeg.exe -v error -i test.m4a -c:a libmp3lame -b:a 32k -f segment \
+    -segment_time 0.6 -reset_timestamps 1 -segment_list parts.csv part-%03d.mp3
+test -s part-000.mp3
+test -s part-001.mp3
+awk -F, '
+    NR == 1 { first = ($1 == "part-000.mp3" && $2 == 0 && $3 >= 0.6 && $3 < 0.7); boundary = $3 }
+    NR == 2 { second = ($1 == "part-001.mp3" && $2 == boundary && $3 >= 1 && $3 < 1.3) }
+    END { exit !(NR == 2 && first && second) }
+' parts.csv
 sha256sum ffmpeg.exe > source/encoder.sha256
 pacman -Q > source/toolchain.txt
 # Preserve the static runtime notices installed with this compiler.

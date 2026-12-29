@@ -13,3 +13,12 @@ runs:
     - name: Build the packaged encoder with matching source
       shell: msys2 {0}
       run: bash frontend/scripts/build-encoder.sh
+    - name: Verify the MSYS archive with the Windows packaging reader
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $expected = & ./frontend/scripts/read-encoder-hash.ps1 -SourcePackage ./licenses/encoder-source.tar
+        $encoder = 'frontend/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
+        if ((Get-FileHash -LiteralPath $encoder -Algorithm SHA256).Hash -ne $expected) {
+          throw 'The Windows encoder does not match the source archive.'
+        }

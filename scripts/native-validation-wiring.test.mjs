@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { trustedPullRequestCondition, workflowPolicyErrors } from './verify-workflow-policy.mjs';
+import hasNativeChanges from './native-paths.cjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = relative => readFileSync(path.join(root, relative), 'utf8').replace(/\r\n/g, '\n');
@@ -56,6 +57,51 @@ test('native library tests run for trusted pull requests and main pushes on the 
   assert.match(cleanup, /steps\.checkout\.outcome == 'success'/);
   // Dispatch needs an immutable reviewed commit, like the other manual validation.
   assert.match(nativeWorkflow, /\^\[0-9a-f\]\{40\}\$/);
+});
+
+test('release pushes start native tests alongside packaging and reuse results only after the build', () => {
+  const push = nativeWorkflow.split('\n  push:\n')[1].split('\n  workflow_dispatch:')[0];
+  assert.match(push, /branches:\n      - main\n      - 'release\/\*\*'/);
+  assert.doesNotMatch(push, /paths/);
+  const build = releaseWorkflow.indexOf('- name: Build release installers');
+  const lookup = releaseWorkflow.indexOf('- name: Find passing native library tests for the build commit');
+  const fallback = releaseWorkflow.indexOf('- name: Run native summary and resource regression tests');
+  assert.ok(build >= 0 && build < lookup && lookup < fallback);
+  assert.ok(!releaseWorkflow.slice(0, lookup).includes('steps.native_tests.outputs'));
+});
+
+test('only packaging-specific PowerShell scripts are excluded from standalone native builds', () => {
+  const scriptChecks = read('.github/workflows/windows-script-validation.yml');
+  const groups = [...nativeWorkflow.matchAll(/^    paths:\n((?:      - .*\n)+)/gm)];
+  assert.equal(groups.length, 1);
+  const filters = [...groups[0][1].matchAll(/- '([^']+)'/g)].map(match => match[1]);
+  assert.deepEqual(filters, hasNativeChanges.paths);
+  assert.ok(filters.includes('Cargo.lock') && filters.includes('frontend/src-tauri/**'));
+  assert.equal(hasNativeChanges(undefined, 'a'.repeat(40)), true);
+  assert.equal(hasNativeChanges('0'.repeat(40), '0'.repeat(40)), true);
+  for (const [, paths] of groups) {
+    const scripts = paths.indexOf("'frontend/scripts/*.ps1'");
+    assert.ok(scripts >= 0);
+    const excluded = [...paths.matchAll(/- '!([^']+)'/g)];
+    assert.deepEqual(excluded.map(match => match[1]), [
+      'frontend/scripts/prepare-release-resources.ps1',
+      'frontend/scripts/read-encoder-hash.ps1',
+      'frontend/scripts/test-packaged-acceptance.ps1',
+    ]);
+    for (const match of excluded) {
+      assert.ok(match.index > scripts);
+      assert.ok(scriptChecks.includes("'" + match[1] + "'"));
+    }
+  }
+});
+
+test('the Windows reader checks the actual encoder archive before the helper build', () => {
+  const action = read('.github/actions/build-encoder/action.yml');
+  const compile = action.indexOf('bash frontend/scripts/build-encoder.sh');
+  const verify = action.indexOf('read-encoder-hash.ps1 -SourcePackage ./licenses/encoder-source.tar');
+  assert.ok(compile >= 0 && verify > compile && action.indexOf('Get-FileHash') > verify);
+  const encoder = releaseWorkflow.indexOf('uses: ./.github/actions/build-encoder');
+  assert.ok(encoder >= 0 && encoder < releaseWorkflow.indexOf('- name: Build llama-helper sidecar'));
 });
 
 test('the native-only preflight is reachable only with -CheckOnly and reuses the required groups', () => {
@@ -278,11 +324,12 @@ test('a failed native run of the build commit rules out every release reuse', as
 
 test('main links a pull request result only for the identical tree and otherwise runs every native step', () => {
   const lookup = stepBlock(nativeWorkflow, 'Find passing native library tests for the merged tree');
-  assert.match(lookup, /if: \$\{\{ github\.event_name == 'push' \}\}/);
+  assert.ok(lookup.includes("github.event_name == 'push' && github.ref == 'refs/heads/main'"));
+  assert.ok(lookup.includes('hasNativeChanges(context.payload.before, context.sha)'));
   assert.match(lookup, /catch \(error\) \{\n.*running the suite/);
   for (const name of ['Verify the pinned native toolchain', 'Verify the Vulkan loader', 'Build llama-helper sidecar',
     'Run the native library tests', 'Generate native test summary']) {
-    assert.match(stepBlock(nativeWorkflow, name), /if: \$\{\{ steps\.tested\.outputs\.run == '' \}\}/, name);
+    assert.match(stepBlock(nativeWorkflow, name), /if: \$\{\{ steps\.tested\.outputs\.skip == '' \}\}/, name);
   }
   // The release accepts the same evidence, after the exact commit and inside its fail-closed lookup.
   const release = stepBlock(releaseWorkflow, 'Find passing native library tests for the build commit');
