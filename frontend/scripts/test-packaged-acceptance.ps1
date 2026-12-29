@@ -258,11 +258,11 @@ try {
             Stop-Acceptance "Missing package notice or source file: $notice"
         }
     }
-    $sourceHash = & tar -xOf (Join-Path $applicationFolder 'licenses/encoder-source.tar') ./encoder.sha256
-    if ($LASTEXITCODE -ne 0 -or $sourceHash -notmatch '^([a-f0-9]{64})  ffmpeg\.exe$') {
+    try {
+        $expectedEncoder = & (Join-Path $PSScriptRoot 'read-encoder-hash.ps1') -SourcePackage (Join-Path $applicationFolder 'licenses/encoder-source.tar')
+    } catch {
         Stop-Acceptance "Invalid packaged encoder source archive."
     }
-    $expectedEncoder = $Matches[1]
     if ((Get-FileHash -LiteralPath $encoder.FullName).Hash -ne $expectedEncoder) {
         Stop-Acceptance "NSIS encoder does not match the source build."
     }
