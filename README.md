@@ -12,11 +12,11 @@ recovery, and brings everything from the 0.72 and 0.73 previews to stable. See
 the [release notes](docs/releases/0.73.1.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
 
-**0.74.0-preview.1** uses your custom vocabulary while transcribing, not only
-afterwards, and makes meeting search about three times faster on large
-libraries. It is a prerelease for manual evaluation; the stable update stays on
-0.73.1. See the [preview notes](docs/releases/0.74.0-preview.1.md). Its installer
-filenames use numeric version `0.74.0`, as required by existing preview updaters.
+**0.75.0-preview.1** checks for Codex, Claude Code and Antigravity when you
+select them in Summary settings. If a compatible tool is missing, you can
+install a verified copy for ClawScribe. Codex is no longer bundled. If you
+use it for automatic notes, check its setup after upgrading. See the
+[preview notes](docs/releases/0.75.0-preview.1.md) for setup and updater details.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),

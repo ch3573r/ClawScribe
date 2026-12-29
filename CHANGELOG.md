@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.75.0-preview.1
+
+- Select Codex, Claude Code or Antigravity in Summary settings to check for a compatible CLI. If needed, choose Install to download a verified copy for ClawScribe. Your system PATH stays unchanged.
+- Codex is no longer bundled. Check its setup after upgrading if you use it for automatic notes. ClawScribe keeps its separate Codex profile.
+- About shows full preview numbers. This build can discover a later `preview.2` and the final stable release even when Windows reports `0.75.0` for all three. The updater also recognizes the planned move to Rismondo-Net.
+- Windows GPU installers are built on standard GitHub-hosted runners and include dependency notices and the source for the bundled audio encoder.
+- Stable stays on 0.73.1. Live provider sign-in, real-device recording and an installed upgrade between previews with the same Windows version remain untested. See the [preview notes](docs/releases/0.75.0-preview.1.md).
+
 ## 0.74.0-preview.1
 
 - Custom vocabulary: Parakeet and Nemotron use the list while transcribing. Approved cloud uploads send it too: Azure Speech receives the whole list, Hosted Whisper the first terms. Uploads approved earlier must be approved again.
