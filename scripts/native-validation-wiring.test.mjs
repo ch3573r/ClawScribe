@@ -154,6 +154,9 @@ test('both installer builds prepare dependency notices and verify encoder source
     assert.ok(install >= 0 && install < prepare && prepare < build);
   }
   const prepare = read('frontend/scripts/prepare-release-resources.ps1');
+  for (const source of [prepare, acceptanceScript]) {
+    assert.ok(source.includes('read-encoder-hash.ps1'));
+  }
   for (const required of ['collect-notices.mjs', 'dependencies.txt', 'encoder-source.tar',
     'Get-FileHash', 'CLAWSCRIBE_SOURCE_ENCODER']) assert.ok(prepare.includes(required), required);
 });

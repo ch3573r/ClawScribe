@@ -16,15 +16,18 @@ test('installer preparation requires matching encoder source and nonempty notice
   const licenses = join(root, 'licenses');
   for (const dir of [scripts, binaries, licenses]) mkdirSync(dir, { recursive: true });
 
-  const prepare = 'prepare-release-resources.ps1';
-  copyFileSync(new URL('../frontend/scripts/' + prepare, import.meta.url), join(scripts, prepare));
+  for (const script of ['prepare-release-resources.ps1', 'read-encoder-hash.ps1']) {
+    copyFileSync(new URL('../frontend/scripts/' + script, import.meta.url), join(scripts, script));
+  }
   const encoder = join(binaries, 'ffmpeg-x86_64-pc-windows-msvc.exe');
-  writeFileSync(encoder, 'synthetic encoder');
+  writeFileSync(encoder, Buffer.from('synthetic\r\nencoder\0'));
   const digest = createHash('sha256').update(readFileSync(encoder)).digest('hex');
-  writeFileSync(join(root, 'encoder.sha256'), digest + '  ffmpeg.exe\n');
-  const tar = spawnSync('tar', ['-cf', 'licenses/encoder-source.tar', './encoder.sha256'],
-    { cwd: root, encoding: 'utf8' });
-  assert.equal(tar.status, 0, tar.stderr);
+  function archive(record, filename = 'encoder.sha256') {
+    writeFileSync(join(root, filename), record);
+    const tar = spawnSync('tar', ['-cf', 'licenses/encoder-source.tar', './' + filename],
+      { cwd: root, encoding: 'utf8' });
+    assert.equal(tar.status, 0, tar.stderr);
+  }
 
   // Exercise the real PowerShell entry point without fetching any dependencies.
   writeFileSync(join(scripts, 'collect-notices.mjs'), `
@@ -36,9 +39,25 @@ test('installer preparation requires matching encoder source and nonempty notice
   { cwd: join(root, 'frontend'), encoding: 'utf8',
     env: { ...process.env, FIXTURE_NOTICE: notice, CLAWSCRIBE_SOURCE_ENCODER: '' } });
 
-  const valid = run('sample notice');
-  assert.equal(valid.status, 0, valid.stderr);
-  assert.equal(readFileSync(join(licenses, 'dependencies.txt'), 'utf8'), 'sample notice');
+  const binary = digest + ' *ffmpeg.exe\n';
+  for (const record of [digest + '  ffmpeg.exe\n', binary, digest.toUpperCase() + ' *ffmpeg.exe\r\n']) {
+    archive(record);
+    const valid = run('sample notice');
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.equal(readFileSync(join(licenses, 'dependencies.txt'), 'utf8'), 'sample notice');
+  }
+  for (const [record, filename] of [
+    [digest + ' ?ffmpeg.exe\n'],
+    [digest + ' *other.exe\n'],
+    [binary + binary],
+    [binary, 'other.sha256'],
+  ]) {
+    archive(record, filename);
+    const invalid = run('sample notice');
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /Invalid encoder source archive/);
+  }
+  archive(binary);
   const empty = run('');
   assert.notEqual(empty.status, 0);
   assert.match(empty.stderr, /Missing dependency notices/);

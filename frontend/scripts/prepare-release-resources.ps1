@@ -6,11 +6,7 @@ $sourcePackage = Join-Path $noticeFolder 'encoder-source.tar'
 if (-not (Test-Path -LiteralPath $sourcePackage -PathType Leaf)) {
     throw 'Build the encoder with frontend/scripts/build-encoder.sh in MSYS2 before packaging.'
 }
-$expected = & tar -xOf $sourcePackage ./encoder.sha256
-if (@($expected).Count -ne 1 -or $expected -notmatch '^([a-f0-9]{64})  ffmpeg[.]exe$') {
-    throw 'Invalid encoder source archive.'
-}
-$expectedHash = $Matches[1]
+$expectedHash = & (Join-Path $PSScriptRoot 'read-encoder-hash.ps1') -SourcePackage $sourcePackage
 $encoder = Join-Path $PSScriptRoot '../src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
 if ((Get-FileHash -LiteralPath $encoder -Algorithm SHA256).Hash -ne $expectedHash) {
     throw 'The encoder does not match the included source archive.'
