@@ -49,4 +49,22 @@ jobs:
         run: node --test scripts/vulkan-sdk.test.mjs scripts/vulkan-sdk-staging.test.mjs
       - name: Windows runtime and release resource fixtures
         run: node --test scripts/windows-vc-runtime.test.mjs scripts/windows-release-resources.test.mjs
+      # Exercise the MSYS-to-PowerShell boundary without compiling FFmpeg.
+      - name: Write a binary checksum archive with Git Bash
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir encoder-fixture
+          cd encoder-fixture
+          mkdir source
+          printf 'fixture\r\n\0' > ffmpeg.exe
+          sha256sum ffmpeg.exe > source/encoder.sha256
+          tar cf encoder-source.tar -C source .
+      - name: Check the archive with the release reader
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'encoder-fixture'
+          $expected = & ./frontend/scripts/read-encoder-hash.ps1 -SourcePackage (Join-Path $dir 'encoder-source.tar')
+          if ((Get-FileHash -LiteralPath (Join-Path $dir 'ffmpeg.exe')).Hash -ne $expected) {
+            throw 'The Windows reader did not recover the MSYS checksum.'
+          }
       - run: node scripts/verify-public-repo-safety.mjs
