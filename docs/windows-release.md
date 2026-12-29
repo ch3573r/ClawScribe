@@ -543,6 +543,22 @@ Tauri updater signatures require `TAURI_SIGNING_PRIVATE_KEY`; draft/stable
 staging that generates updater metadata fails when the expected signature is
 missing. Do not publish an empty signature to work around that failure.
 
+## Repository transfer
+
+The bridge checks `Rismondo-Net/ClawScribe` first and retries failed checks
+against `ch3573r/ClawScribe`. A successful check with no update is final.
+Preview API redirects are disabled. The installer must match the release tag,
+numeric version and Windows setup name at one of these two exact locations.
+When the destination serves an old manifest, the app downloads the matching
+asset there and still verifies its signature. An available stable update
+survives a failed preview check.
+
+Ship this bridge from the original repository before transfer. Preserve the
+updater key, app identifier and MSI upgrade code. Keep the old URL free for
+GitHub redirects. Older clients that miss the bridge may require a manual
+installation. Test discovery and signature verification on both channels
+before and after the move. Keep the repository public.
+
 ## Update Channels
 
 Stable releases are the default. The app checks the latest non-draft,
