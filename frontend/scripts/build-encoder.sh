@@ -38,8 +38,12 @@ jobs=$(nproc)
     make -j"$jobs" ffmpeg.exe
 )
 cp ffmpeg-8.0.1/ffmpeg.exe ffmpeg.exe
-./ffmpeg.exe -L > license.txt
-grep -q 'GNU Lesser General Public License' license.txt
+# FFmpeg 8.0.1 wraps the LGPL 2.1 name across lines, including on Windows.
+license=$(./ffmpeg.exe -hide_banner -L | tr -s '[:space:]' ' ')
+if [[ "$license" != *"GNU Lesser General Public License as published by the Free Software Foundation; either version 2.1 of the License"* ]]; then
+    echo "Expected FFmpeg under LGPL 2.1 or later. Encoder license output: $license" >&2
+    exit 1
+fi
 # Exercise the packaged audio codecs entirely through files.
 ./ffmpeg.exe -v error -f lavfi -i anullsrc=r=16000:cl=mono -t 1 -c:a aac test.m4a
 ./ffmpeg.exe -v error -i test.m4a -c:a libmp3lame test.mp3
