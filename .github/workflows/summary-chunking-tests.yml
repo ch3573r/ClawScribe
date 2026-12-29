@@ -108,6 +108,27 @@ jobs:
           install-missing: 'true'
       - if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
         run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
+      - uses: pnpm/action-setup@v4
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-node@v4
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        with:
+          node-version: '24.21.0'
+      - name: Prepare embedded assets and external binaries
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./frontend/scripts/configure-windows-portability.ps1
+          cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path frontend/src-tauri/binaries | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/llama-helper.exe frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe -Force
+          ./frontend/scripts/stage-codex-runtime.ps1 -TauriRoot frontend/src-tauri
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
       - name: Run knowledge validation
         if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
         env:
