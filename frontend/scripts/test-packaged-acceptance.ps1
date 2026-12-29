@@ -10,7 +10,7 @@
   synthetic profile inside that temporary folder:
 
     run     package layout (sidecars, runtime libraries, bundled templates,
-            Codex runtime), packaged encoder, upgrade of a synthetic legacy
+            license notices), packaged encoder, upgrade of a synthetic legacy
             database (including line-ending checksum drift) through an isolated
             open path that never touches a credential store, interrupted
             recording discovery and recovery, fixture import, a summary through
@@ -252,7 +252,21 @@ try {
     $encoder = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "ffmpeg.exe" | Select-Object -First 1
     if (-not $encoder) { Stop-Acceptance "The unpacked installer contains no packaged encoder." }
     $applicationFolder = $encoder.DirectoryName
-    $sidecars = @("ffmpeg.exe", "llama-helper.exe", "codex-app-server.exe")
+    $notices = @('LICENSE.md','NOTICE.md','THIRD_PARTY_NOTICES.md','licenses/encoder-source.tar','licenses/dependencies.txt')
+    foreach ($notice in $notices) {
+        if (-not (Test-Path -LiteralPath (Join-Path $applicationFolder $notice) -PathType Leaf)) {
+            Stop-Acceptance "Missing package notice or source file: $notice"
+        }
+    }
+    $sourceHash = & tar -xOf (Join-Path $applicationFolder 'licenses/encoder-source.tar') ./encoder.sha256
+    if ($LASTEXITCODE -ne 0 -or $sourceHash -notmatch '^([a-f0-9]{64})  ffmpeg\.exe$') {
+        Stop-Acceptance "Invalid packaged encoder source archive."
+    }
+    $expectedEncoder = $Matches[1]
+    if ((Get-FileHash -LiteralPath $encoder.FullName).Hash -ne $expectedEncoder) {
+        Stop-Acceptance "NSIS encoder does not match the source build."
+    }
+    $sidecars = @("ffmpeg.exe", "llama-helper.exe")
     $executables = @(Get-ChildItem -LiteralPath $applicationFolder -File -Filter "*.exe" |
         Where-Object { $_.Name -notin $sidecars -and $_.Name -notlike "uninstall*" })
     if ($executables.Count -ne 1) { Stop-Acceptance "Expected exactly one application executable beside the packaged encoder, found $($executables.Count)." }
@@ -262,6 +276,10 @@ try {
     if ($MsiInstaller) {
         $msiPath = (Resolve-Path -LiteralPath $MsiInstaller).Path
         $msiFiles = @(& (Join-Path $PSScriptRoot "read-msi-file-table.ps1") -Installer $msiPath)
+        foreach ($notice in $notices) {
+            if ([IO.Path]::GetFileName($notice) -notin $msiFiles.name) { Stop-Acceptance "Missing MSI notice or source: $notice" }
+        }
+        if ($msiFiles.name -contains 'codex-app-server.exe') { Stop-Acceptance "Unexpected Codex sidecar in MSI." }
         $msiApplication = @($msiFiles | Where-Object { $_.name -eq $executables[0].Name })
         if ($msiApplication.Count -ne 1) { Stop-Acceptance "Expected one matching application executable in the MSI file table." }
         $msiTable = Join-Path $work "msi-file-table.json"
@@ -269,6 +287,15 @@ try {
         $msiExtract = Join-Path $work "msi"
         & $sevenZip x -y "-o$msiExtract" -- $msiPath | Out-Null
         if ($LASTEXITCODE -ne 0) { Stop-Acceptance "7-Zip could not unpack the MSI installer." }
+        foreach ($name in @("ffmpeg.exe", "encoder-source.tar", "dependencies.txt")) {
+            $entry = @($msiFiles | Where-Object { $_.name -eq $name })
+            if ($entry.Count -ne 1) { Stop-Acceptance "Expected a single MSI entry for $name." }
+            $nsisFile = if ($name -eq "ffmpeg.exe") { $encoder.FullName } else { Join-Path $applicationFolder "licenses/$name" }
+            $msiFile = Join-Path $msiExtract $entry[0].key
+            if ((Get-FileHash -LiteralPath $msiFile).Hash -ne (Get-FileHash -LiteralPath $nsisFile).Hash) {
+                Stop-Acceptance "Installer contents differ for $name."
+            }
+        }
         & node (Join-Path $PSScriptRoot "verify-packaged-vc-runtime.mjs") $msiExtract $msiApplication[0].directory $msiTable
         if ($LASTEXITCODE -ne 0) { Stop-Acceptance "MSI app-local VC++ runtime dependency check failed." }
     }

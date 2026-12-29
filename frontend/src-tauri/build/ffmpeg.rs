@@ -26,6 +26,15 @@ pub fn ensure_ffmpeg_binary() {
     let binaries_dir = std::path::PathBuf::from(&manifest_dir).join("binaries");
     let binary_path = binaries_dir.join(&binary_name);
 
+    println!("cargo:rerun-if-env-changed=CLAWSCRIBE_SOURCE_ENCODER");
+    if std::env::var_os("CLAWSCRIBE_SOURCE_ENCODER").is_some() {
+        assert!(
+            binary_path.is_file() && verify_ffmpeg_binary(&binary_path),
+            "The source-built release encoder is missing or unusable. Refusing to substitute another build."
+        );
+        return;
+    }
+
     // Cache check: Skip download if binary exists and works
     if binary_path.exists() {
         println!(

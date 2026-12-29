@@ -32,7 +32,7 @@ test('hosted knowledge validation prepares all required external binaries and th
   const preparation = workflow.slice(workflow.indexOf('Prepare embedded assets'), workflow.indexOf('Run knowledge validation'));
   assert.match(preparation, /cargo build -p llama-helper/);
   assert.match(preparation, /Copy-Item .*binaries\/llama-helper-x86_64-pc-windows-msvc.exe/);
-  assert.match(preparation, /stage-codex-runtime\.ps1/);
+  assert.doesNotMatch(preparation, /stage-codex-runtime\.ps1/);
   assert.match(preparation, /pnpm --dir frontend install --frozen-lockfile/);
   assert.match(preparation, /pnpm --dir frontend run build/);
 });

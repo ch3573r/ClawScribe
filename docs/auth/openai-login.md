@@ -1,8 +1,8 @@
 # OpenAI Authentication Paths
 
-For ChatGPT sign-in through the bundled Codex provider, see
+For ChatGPT sign-in through the optional Codex provider, see
 [Codex authentication](codex-auth.md) and the
-[bundled runtime guide](../codex-runtime.md). That provider uses an isolated
+[CLI setup guide](../codex-runtime.md). That provider uses an isolated
 profile with keyring-only credentials; it does not supply ChatGPT tokens to
 other providers.
 

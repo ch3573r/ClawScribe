@@ -91,11 +91,7 @@ $sherpaRuntime = if ($Feature -in @("directml", "windows-gpu")) { "directml" } e
 $windowsTarget = "x86_64-pc-windows-msvc"
 $llamaHelperBinary = Join-Path $tauriRoot "binaries\llama-helper-$windowsTarget.exe"
 Assert-File $llamaHelperBinary "Build it from the repository root with 'cargo build -p llama-helper --release --target $windowsTarget', then copy 'target\$windowsTarget\release\llama-helper.exe' to this path."
-$codexRuntimeBinary = Join-Path $tauriRoot "binaries\codex-app-server-$windowsTarget.exe"
-& (Join-Path $PSScriptRoot "stage-codex-runtime.ps1") -TauriRoot $tauriRoot -SkipIfCurrent:$CheckOnly
-Assert-File $codexRuntimeBinary "Run 'frontend\scripts\stage-codex-runtime.ps1' before bundling the Windows installers."
-node (Join-Path $PSScriptRoot "test-codex-runtime.mjs")
-if ($LASTEXITCODE -ne 0) { throw "Bundled Codex runtime smoke failed." }
+
 
 $env:NEXT_TELEMETRY_DISABLED = "1"
 $env:TAURI_BUNDLE_TARGETS = "msi,nsis"
@@ -166,6 +162,21 @@ if ($CheckOnly) {
     $nativeFeatures =if ($Feature -eq "cpu") { "" } else { $Feature }
     & (Join-Path $PSScriptRoot "test-windows-native.ps1") -Features $nativeFeatures
     exit 0
+}
+
+node (Join-Path $PSScriptRoot "collect-notices.mjs")
+if ($LASTEXITCODE -ne 0) { throw "Could not gather dependency notices." }
+$noticeFolder = Join-Path $frontendRoot "../licenses"
+$sourcePackage = Join-Path $noticeFolder 'encoder-source.tar'
+Assert-File $sourcePackage "Build the encoder with frontend/scripts/build-encoder.sh in MSYS2 before packaging."
+$expected = & tar -xOf $sourcePackage ./encoder.sha256
+if ($LASTEXITCODE -ne 0 -or $expected -notmatch '^([a-f0-9]{64})  ffmpeg\.exe$') {
+    throw "Invalid encoder source archive."
+}
+$encoder = Join-Path $tauriRoot "binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+$env:CLAWSCRIBE_SOURCE_ENCODER = "1"
+if ((Get-FileHash -LiteralPath $encoder -Algorithm SHA256).Hash -ne $Matches[1]) {
+    throw "The encoder does not match the included source archive."
 }
 
 pnpm exec tsc --noEmit
@@ -240,12 +251,7 @@ $metadata = @(
     "build_commit=$commit",
     "build_commit_short=$shortCommit",
     "build_date_utc=$buildDateUtc",
-    "codex_runtime_version=0.169.0",
-    "codex_runtime_target=$windowsTarget",
-    "codex_runtime_source_package=@openai/codex@0.169.0-win32-x64",
-    "codex_runtime_source_url=https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-win32-x64.tgz",
-    "codex_runtime_sha256=ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0",
-    "codex_runtime_license=Apache-2.0"
+    "codex_runtime=optional-on-demand"
 )
 $metadata += Get-Content -LiteralPath (Join-Path $tauriRoot "binaries/vc-runtime/versions.txt")
 $metadata | Set-Content -LiteralPath $metadataPath -Encoding ascii

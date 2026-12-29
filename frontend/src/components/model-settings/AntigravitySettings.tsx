@@ -1,3 +1,4 @@
+import { InstallProvider } from '@/components/model-settings/InstallProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { CommitInputRow, CopyCommandRow } from '@/components/settings/summary-provider-parts';
@@ -8,6 +9,7 @@ import type { ProviderStatus } from './shared';
 type AntigravityConfig = { programPath: string | null };
 type AntigravityStatus =
   | { state: 'not_installed' }
+  | { state: 'managed_sign_in' }
   | { state: 'not_signed_in'; version: string }
   | { state: 'ready'; version: string }
   | { state: 'error'; message: string };
@@ -77,6 +79,7 @@ export function useAntigravityProvider(active: boolean) {
 
   const health: ProviderStatus = busy ? { tone: 'neutral', text: 'Checking Antigravity…' }
     : status?.state === 'ready' ? { tone: 'ok', text: 'Ready', meta: status.version }
+    : status?.state === 'managed_sign_in' ? { tone: 'warning', text: 'Not signed in to Antigravity' }
     : status?.state === 'not_signed_in' ? { tone: 'warning', text: 'Not signed in to Antigravity', meta: status.version }
     : status?.state === 'not_installed' ? { tone: 'warning', text: 'Antigravity is not installed' }
     : status?.state === 'error' ? { tone: 'error', text: 'Could not check Antigravity' }
@@ -93,7 +96,9 @@ export function AntigravitySettings({ state, model, disabled, commitModel }: {
   if (busy) return <NoteRow role="status">Checking Antigravity…</NoteRow>;
   switch (status?.state) {
     case 'not_installed':
-      return <NoteRow>Install Antigravity yourself, then choose Check again.</NoteRow>;
+      return <div className="p-5"><InstallProvider provider="antigravity" onInstalled={() => void state.check()} /></div>;
+    case 'managed_sign_in':
+      return <CopyCommandRow id="antigravity-sign-in" title="Run in PowerShell to sign in" command={'& "$env:LOCALAPPDATA\\ClawScribe\\tools\\agy.exe"'} />;
     case 'not_signed_in':
       return <CopyCommandRow id="antigravity-sign-in" title="Sign-in command" command="agy"
         description="Open a terminal and run Antigravity to sign in, then choose Check again" />;

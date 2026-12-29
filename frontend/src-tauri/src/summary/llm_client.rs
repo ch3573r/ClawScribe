@@ -662,7 +662,7 @@ pub(crate) async fn resolve_configured_text(
         } else if provider == LLMProvider::Codex {
             let codex = environment
                 .codex
-                .ok_or("Bundled Codex configuration unavailable")?;
+                .ok_or("Codex configuration unavailable")?;
             model = codex.config.model.clone();
             duration = Duration::from_secs(codex.config.timeout_seconds.max(30));
             TextExecution::Codex(codex)

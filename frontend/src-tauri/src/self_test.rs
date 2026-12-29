@@ -18,7 +18,7 @@
 //! or the report could not be set up, 4 the profile folder was refused untouched.
 //!
 //! What it covers: the packaged sidecars, runtime libraries, bundled templates and
-//! Codex runtime next to the executable, upgrade of a synthetic legacy database
+//! software notices next to the executable, upgrade of a synthetic legacy database
 //! through this build's embedded migrations (including the known line-ending
 //! checksum drift),
 //! interrupted-recording discovery and recovery through the packaged encoder,
@@ -684,10 +684,12 @@ fn executable_folder() -> Result<PathBuf, String> {
         .ok_or_else(|| "The executable has no folder".to_string())
 }
 
-const PACKAGED_FILES: [&str; 5] = [
+const PACKAGED_FILES: [&str; 7] = [
     "ffmpeg.exe",
     "llama-helper.exe",
-    "codex-app-server.exe",
+    "LICENSE.md",
+    "NOTICE.md",
+    "THIRD_PARTY_NOTICES.md",
     "onnxruntime.dll",
     "sherpa-onnx-c-api.dll",
 ];
@@ -713,37 +715,6 @@ fn template_problem(folder: &Path, name: &str, embedded: &str) -> Option<String>
     }
 }
 
-/// The pinned Codex runtime: its manifest and a populated runtime folder, in the
-/// places the provider looks for them.
-fn codex_runtime_problem(folder: &Path) -> Option<String> {
-    let manifest = folder
-        .join("binaries")
-        .join("codex-app-server-runtime.json");
-    let pinned = std::fs::read(&manifest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value["runtime_sha256"].as_str().map(|sum| sum.len() == 64))
-        .unwrap_or(false);
-    if !pinned {
-        return Some("binaries/codex-app-server-runtime.json".to_string());
-    }
-    let populated = [
-        folder.join("codex-app-server-runtime"),
-        folder.join("binaries").join("codex-app-server-runtime"),
-    ]
-    .iter()
-    .any(|runtime| {
-        std::fs::read_dir(runtime)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(false)
-    });
-    if populated {
-        None
-    } else {
-        Some("codex-app-server-runtime".to_string())
-    }
-}
-
 /// Everything the installer should have placed beside the executable that is
 /// absent or unusable.
 fn layout_problems(folder: &Path, directml_expected: bool) -> Vec<String> {
@@ -759,11 +730,10 @@ fn layout_problems(folder: &Path, directml_expected: bool) -> Vec<String> {
     for (name, embedded) in BUNDLED_TEMPLATES {
         problems.extend(template_problem(folder, name, embedded));
     }
-    problems.extend(codex_runtime_problem(folder));
     problems
 }
 
-/// Sidecars, runtime libraries, bundled templates and the Codex runtime the
+/// Sidecars, runtime libraries, bundled templates and license files the
 /// installer places next to the executable.
 fn package_layout() -> Result<String, String> {
     let folder = executable_folder()?;
@@ -777,10 +747,14 @@ fn package_layout() -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "{} required files, {} templates, the runtime manifest and the Codex runtime present; DirectML runtime {}",
+        "{} required files, {} templates, including license files; DirectML runtime {}",
         PACKAGED_FILES.len(),
         BUNDLED_TEMPLATES.len(),
-        if directml { "required and present" } else { "not required" }
+        if directml {
+            "required and present"
+        } else {
+            "not required"
+        }
     ))
 }
 
@@ -1781,17 +1755,20 @@ mod tests {
         let resources = &config["bundle"]["resources"];
         assert_eq!(resources["templates/"], "templates/");
         assert_eq!(
-            resources["binaries/codex-app-server-runtime.json"],
-            "binaries/codex-app-server-runtime.json"
+            resources["../../THIRD_PARTY_NOTICES.md"],
+            "THIRD_PARTY_NOTICES.md"
         );
-        assert!(resources["binaries/codex-app-server-runtime/"].is_string());
+        assert!(resources
+            .get("binaries/codex-app-server-runtime/")
+            .is_none());
         let sidecars: Vec<&str> = config["bundle"]["externalBin"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        for name in ["llama-helper", "codex-app-server", "ffmpeg"] {
+        assert!(!sidecars.contains(&"binaries/codex-app-server"));
+        for name in ["llama-helper", "ffmpeg"] {
             assert!(
                 sidecars.contains(&format!("binaries/{name}").as_str()),
                 "{name}"
@@ -1815,22 +1792,6 @@ mod tests {
             )
             .unwrap();
         }
-        std::fs::create_dir_all(folder.join("binaries").join("codex-app-server-runtime")).unwrap();
-        std::fs::write(
-            folder
-                .join("binaries")
-                .join("codex-app-server-runtime")
-                .join("package.json"),
-            b"{}",
-        )
-        .unwrap();
-        std::fs::write(
-            folder
-                .join("binaries")
-                .join("codex-app-server-runtime.json"),
-            format!(r#"{{"runtime_sha256": "{}"}}"#, "a".repeat(64)),
-        )
-        .unwrap();
     }
 
     #[test]
@@ -1851,14 +1812,8 @@ mod tests {
                 "templates/standard_meeting.json",
                 "templates/standard_meeting.json",
             ),
-            (
-                "binaries/codex-app-server-runtime.json",
-                "binaries/codex-app-server-runtime.json",
-            ),
-            (
-                "binaries/codex-app-server-runtime/package.json",
-                "codex-app-server-runtime",
-            ),
+            ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+            ("LICENSE.md", "LICENSE.md"),
         ];
         for (removed, reported) in expectations {
             let dir = tempfile::tempdir().unwrap();

@@ -11,7 +11,7 @@ Normal ClawScribe meeting processing must work without any Codex runtime.
 
 For the separate provider that uses a user's own Claude Code installation,
 see [Claude Code setup and limitations](claude-code.md). Its authentication and
-process protocol are independent of the bundled Codex runtime.
+process protocol are independent of the optional Codex runtime.
 
 ## Boundary
 
@@ -20,7 +20,7 @@ private Codex backend traffic, or depend on a global `codex.exe`.
 
 The supported boundary is the official Codex app-server runtime:
 
-- bundled/pinned platform-specific runtime
+- verified local CLI or a pinned managed copy
 - JSON-RPC over stdio / JSONL
 - isolated ClawScribe `CODEX_HOME`
 - app-server account/thread/turn RPC methods
@@ -30,7 +30,7 @@ ClawScribe must not launch or suggest:
 - `%LOCALAPPDATA%\Microsoft\WindowsApps\codex.exe`
 - Microsoft Store app internals
 - user-browsed Codex executables
-- `codex` from `PATH`
+- unverified executables or shell shims from `PATH`
 - the user's normal `~/.codex` profile
 
 ## Provider Shape
@@ -59,7 +59,7 @@ compatibility. Runtime normalization forces an isolated ClawScribe-owned
 Startup:
 
 ```text
-resolve bundled/pinned runtime
+resolve verified CLI
 start Codex app-server with stdio transport
 send initialize
 send initialized
@@ -137,25 +137,6 @@ JSON.
 - Redact access tokens, refresh tokens, bearer strings, auth files, API keys,
   and full command environments from logs and UI output.
 
-## Packaging
+## Installation
 
-The Codex provider is valid only when ClawScribe can resolve its own pinned
-app-server runtime. If the bundled runtime is missing or its SHA256 does not
-match, Settings must show:
-
-```text
-Bundled Codex runtime is missing or damaged. Repair/reinstall ClawScribe.
-```
-
-with a controlled repair/install action. OpenAI API-key authentication must remain
-fully usable when the Codex runtime is missing.
-
-Pinned runtime metadata is recorded in [../codex-runtime.md](../codex-runtime.md)
-and in Windows release `BUILD-METADATA.txt`.
-
-## Current Implementation Status
-
-The product-facing implementation is `Advanced: Codex app-server`.
-CLI discovery, WindowsApps suggestions, user-browsed `codex.exe`, global
-`PATH`, existing-user Codex sessions, and `codex exec` fallback are disabled for
-the provider surface.
+See [Codex setup](../codex-runtime.md) for executable discovery and the optional download.

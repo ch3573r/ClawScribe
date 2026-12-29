@@ -41,8 +41,8 @@ const PROVIDER_SUMMARY: Record<ModelConfig['provider'], string> = {
   openai: 'OpenAI API with your own key',
   groq: 'Groq API with your own key',
   openrouter: 'OpenRouter API with your own key',
-  codex: 'Bundled Codex runtime signed in with ChatGPT',
-  'claude-code': 'Uses the Claude Code you installed and signed in to',
+  codex: 'Use a compatible Codex installation with a separate ChatGPT sign-in',
+  'claude-code': 'Uses the Claude Code CLI and your Claude sign-in',
   antigravity: 'Gemini through your Antigravity sign-in',
 };
 

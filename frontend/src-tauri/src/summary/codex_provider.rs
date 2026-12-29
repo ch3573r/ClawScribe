@@ -3,7 +3,6 @@ use crate::external_url::open_url_in_default_browser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,6 +10,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::time::{sleep, timeout};
+
+mod runtime;
 
 const DEFAULT_CODEX_MODEL: &str = "gpt-5.6-sol";
 const LEGACY_DEFAULT_CODEX_MODEL: &str = "gpt-5.1-codex";
@@ -23,8 +24,7 @@ const CODEX_RUNTIME_SOURCE_URL: &str =
 const CODEX_RUNTIME_SHA256: &str =
     "ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0";
 const CODEX_APP_SERVER_MISSING: &str =
-    "Bundled Codex runtime is missing or damaged. Repair/reinstall ClawScribe.";
-const CODEX_WINDOWSAPPS_REJECTED: &str = "Windows Store Codex app executables under WindowsApps are not supported for ClawScribe automation. Codex app-server mode uses the bundled ClawScribe runtime only.";
+    "No verified Codex runtime found. Install Codex in ClawScribe to use this provider.";
 const CODEX_REAUTH_MESSAGE: &str =
     "Codex app-server authentication is required. Sign in with ChatGPT again to store credentials securely.";
 const CODEX_LEGACY_REAUTH_MESSAGE: &str = "ClawScribe now keeps your ChatGPT sign-in in Windows Credential Manager instead of a file. Sign in once more to continue.";
@@ -49,6 +49,8 @@ pub enum CodexHomeMode {
 #[cfg(test)]
 mod app_server_tests {
     use super::*;
+    #[cfg(unix)]
+    use std::io::Write;
 
     fn saved_text_session(temp: &tempfile::TempDir, scenario: &str) -> AppServerSession {
         let script = temp.path().join("saved-text-server.cjs");
@@ -90,7 +92,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .expect("Node is required for protocol tests");
         let mut command = TokioCommand::new(node);
         command.arg(script).arg(scenario);
-        AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
+        AppServerSession::spawn_command(&provider, command, Some(temp.path()), false).unwrap()
     }
 
     fn account_session(
@@ -149,7 +151,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .expect("Node is required for protocol tests");
         let mut command = TokioCommand::new(node);
         command.arg(script).arg(scenario);
-        AppServerSession::spawn_command(&provider, command, Some(temp.path())).unwrap()
+        AppServerSession::spawn_command(&provider, command, Some(temp.path()), false).unwrap()
     }
 
     #[tokio::test]
@@ -609,48 +611,48 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     }
 
     #[test]
-    fn bundled_app_server_runtime_is_discovered() {
-        let temp = tempfile::tempdir().unwrap();
-        let resource_dir = temp.path().join("resources");
-        let exe = if cfg!(target_os = "windows") {
-            "codex-app-server.exe"
-        } else {
-            "codex-app-server"
-        };
-        let runtime = resource_dir.join("codex-app-server").join(exe);
-        fs::create_dir_all(runtime.parent().unwrap()).unwrap();
-        make_executable(&runtime);
-
-        let discovered = discover_codex_app_server_from(None, Some(&resource_dir)).unwrap();
-        assert_eq!(discovered, runtime);
-    }
-
-    #[test]
-    fn path_discovery_is_not_used_for_app_server_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let configured = temp.path().join("codex.exe");
-        make_executable(&configured);
-
-        let err =
-            discover_codex_app_server_from(Some(configured.to_str().unwrap()), None).unwrap_err();
-        assert!(err.contains("Configured global Codex executable paths are no longer supported"));
-    }
-
-    #[test]
-    fn windowsapps_codex_path_is_rejected() {
-        let err = discover_codex_app_server_from(
-            Some(r"C:\Users\<username>\AppData\Local\Microsoft\WindowsApps\codex.exe"),
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("WindowsApps"));
-        assert!(err.contains("not supported"));
+    fn legacy_binary_override_is_discarded() {
+        let config = normalize_codex_config(CodexProviderConfig {
+            codex_binary_path: Some("untrusted/codex.exe".into()),
+            ..Default::default()
+        });
+        assert!(config.codex_binary_path.is_none());
     }
 
     #[test]
     fn missing_runtime_is_non_blocking_status() {
-        let err = discover_codex_app_server_from(None, None).unwrap_err();
-        assert!(err.contains("Repair/reinstall ClawScribe"));
+        let status = missing_status(
+            &CodexProviderConfig::default(),
+            CODEX_APP_SERVER_MISSING.into(),
+        );
+        assert!(!status.found);
+        assert!(status.path.is_none());
+        assert_eq!(status.runtime_kind, "missing");
+        assert!(status.message.contains("Install Codex"));
+    }
+
+    #[test]
+    fn verified_package_uses_only_its_helpers_and_the_isolated_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("vendor").join(CODEX_RUNTIME_TARGET);
+        let binary = target.join("bin/codex.exe");
+        fs::create_dir_all(target.join("codex-path")).unwrap();
+        let home = temp.path().join("isolated-home");
+        let provider = CodexAppServerProvider::new(
+            CodexProviderConfig {
+                codex_home_path: Some(home.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            binary.clone(),
+        )
+        .unwrap();
+        let env: std::collections::HashMap<_, _> =
+            codex_sidecar_env(&provider, &binary).into_iter().collect();
+        assert_eq!(Path::new(&env["CODEX_HOME"]), home);
+        assert_eq!(Path::new(&env["CODEX_MANAGED_PACKAGE_ROOT"]), temp.path());
+        let mut path = std::env::split_paths(&env["PATH"]);
+        assert_eq!(path.next(), Some(target.join("codex-path")));
+        assert!(path.count() <= if cfg!(windows) { 2 } else { 0 });
     }
 
     #[test]
@@ -660,7 +662,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         assert!(plan.alternatives.is_empty());
         assert!(!plan.recommended.command.contains("npm install"));
         assert!(!plan.recommended.command.contains("codex.exe"));
-        assert!(plan.message.contains("WindowsApps"));
+        assert!(plan.message.contains("only after confirmation"));
     }
 
     #[test]
@@ -883,8 +885,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         let temp = tempfile::tempdir().unwrap();
         let runtime = temp.path().join("codex-app-server");
         make_executable(&runtime);
-        let provider =
-            CodexAppServerProvider::new(CodexProviderConfig::default(), runtime).unwrap();
+        let provider = CodexAppServerProvider::new(
+            CodexProviderConfig {
+                codex_home_path: Some(temp.path().join("home").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            runtime,
+        )
+        .unwrap();
 
         let err = provider
             .test_processing(Some(temp.path()))
@@ -1345,7 +1353,7 @@ pub struct CodexProcessingResult {
 #[derive(Debug, Clone)]
 pub struct CodexAppServerProvider {
     pub config: CodexProviderConfig,
-    pub app_server_binary: PathBuf,
+    source: runtime::Source,
     pub codex_home: Option<PathBuf>,
     /// When set, every session refuses to send anything unless the runtime
     /// reports the account with this identity hash in that same session.
@@ -1502,18 +1510,19 @@ impl CodexAppServerProvider {
             .filter(|home| *home != codex_path_key(&default_isolated_codex_home()))
     }
 
-    pub fn new(config: CodexProviderConfig, app_server_binary: PathBuf) -> Result<Self, String> {
-        let codex_home = config.effective_codex_home();
-        if let Some(home) = &codex_home {
-            prepare_isolated_codex_home(home, &config.model)?;
-        }
-        Ok(Self {
+    #[cfg(test)]
+    fn new(config: CodexProviderConfig, binary: PathBuf) -> Result<Self, String> {
+        Ok(Self::with_source(config, runtime::Source::Fixture(binary)))
+    }
+
+    fn with_source(config: CodexProviderConfig, source: runtime::Source) -> Self {
+        Self {
+            codex_home: config.effective_codex_home(),
             config,
-            app_server_binary,
-            codex_home,
+            source,
             required_account: None,
             dispatch_check: None,
-        })
+        }
     }
 
     /// This provider, bound to the approved account for automatic notes.
@@ -1534,9 +1543,6 @@ impl CodexAppServerProvider {
     /// Reads the signed-in account through `account/read`. Sends no meeting content.
     pub(crate) async fn signed_in_account(&self) -> super::request_config::AccountState {
         use super::request_config::AccountState;
-        if validate_codex_runtime_file(&self.app_server_binary).is_err() {
-            return AccountState::Unreadable;
-        }
         let Ok(mut session) = AppServerSession::start(self).await else {
             return AccountState::Unreadable;
         };
@@ -1550,13 +1556,16 @@ impl CodexAppServerProvider {
     }
 
     pub async fn check_installation(&self) -> Result<CodexInstallationStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
+        let verified = match self.source.resolve().await {
+            Ok(verified) => verified,
+            Err(message) => return Ok(missing_status(&self.config, message)),
+        };
         let codex_home = self
             .codex_home
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| default_isolated_codex_home().to_string_lossy().to_string());
-        let account = match AppServerSession::start(self).await {
+        let account = match AppServerSession::start_verified(self, &verified, None).await {
             Ok(mut session) => match session.account_read().await {
                 Ok(account) => account,
                 Err(e) if is_auth_failure_message(&e) => CodexAccountState::unauthenticated(),
@@ -1573,12 +1582,14 @@ impl CodexAppServerProvider {
 
         Ok(CodexInstallationStatus {
             found: true,
-            version: Some(CODEX_RUNTIME_VERSION.to_string()),
-            path: Some(self.app_server_binary.to_string_lossy().to_string()),
-            runtime_sha256: Some(CODEX_RUNTIME_SHA256.to_string()),
-            runtime_source_package: Some(CODEX_RUNTIME_SOURCE_PACKAGE.to_string()),
-            runtime_source_url: Some(CODEX_RUNTIME_SOURCE_URL.to_string()),
-            runtime_kind: "codex-app-server".to_string(),
+            version: verified.version.clone(),
+            path: Some(verified.binary.to_string_lossy().to_string()),
+            runtime_sha256: (verified.kind == "managed").then(|| CODEX_RUNTIME_SHA256.to_string()),
+            runtime_source_package: (verified.kind == "managed")
+                .then(|| CODEX_RUNTIME_SOURCE_PACKAGE.to_string()),
+            runtime_source_url: (verified.kind == "managed")
+                .then(|| CODEX_RUNTIME_SOURCE_URL.to_string()),
+            runtime_kind: verified.kind.to_string(),
             codex_home,
             codex_home_mode: self.config.effective_home_mode(),
             auth_status: account.auth_status,
@@ -1586,27 +1597,25 @@ impl CodexAppServerProvider {
             plan_type: account.plan_type,
             rate_limit_state: account.rate_limit_state,
             desktop_app_detected: false,
-            install_command: Some(codex_install_repair_plan().recommended.command),
+            install_command: None,
             message: format!(
-                "Bundled Codex app-server runtime found: {CODEX_RUNTIME_VERSION} ({CODEX_RUNTIME_TARGET})."
+                "Verified {} Codex CLI ({CODEX_RUNTIME_TARGET}).",
+                verified.kind
             ),
         })
     }
 
     pub async fn login_browser(&self) -> Result<CodexCommandStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let session = AppServerSession::start(self).await?;
         session.login("chatgpt").await
     }
 
     pub async fn login_device(&self) -> Result<CodexCommandStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let session = AppServerSession::start(self).await?;
         session.login("chatgptDeviceCode").await
     }
 
     pub async fn logout(&self) -> Result<CodexCommandStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let mut session = AppServerSession::start(self).await?;
         let result = session
             .request("account/logout", serde_json::json!({}))
@@ -1621,7 +1630,6 @@ impl CodexAppServerProvider {
     }
 
     pub async fn test_app_server(&self) -> Result<CodexCommandStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let mut session = AppServerSession::start(self).await?;
         let account = session.account_read().await.unwrap_or_else(|e| {
             if is_auth_failure_message(&e) {
@@ -1646,7 +1654,6 @@ impl CodexAppServerProvider {
     }
 
     pub async fn list_models(&self) -> Result<Vec<CodexModelInfo>, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let mut session = AppServerSession::start(self).await?;
         let mut models = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1680,7 +1687,6 @@ impl CodexAppServerProvider {
         &self,
         _scratch_parent: Option<&Path>,
     ) -> Result<CodexCommandStatus, String> {
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let mut session = AppServerSession::start(self).await?;
         session.require_authenticated().await?;
         let output = session
@@ -1782,7 +1788,6 @@ impl CodexAppServerProvider {
             .map_err(|e| format!("Failed to write output-schema.json: {e}"))?;
         fs::write(&prompt_path, build_meeting_prompt())
             .map_err(|e| format!("Failed to write prompt.md: {e}"))?;
-        validate_codex_runtime_file(&self.app_server_binary)?;
         let started = std::time::Instant::now();
         let scratch = scratch_dir.as_path();
         let custom_prompt = request.custom_prompt.as_deref();
@@ -1919,13 +1924,12 @@ impl CodexAppServerProvider {
         if token.is_cancelled() {
             return Err("Codex answer cancelled".into());
         }
-        let binary = self.app_server_binary.clone();
-        let verification =
-            tokio::task::spawn_blocking(move || validate_codex_runtime_file(&binary));
-        tokio::select! {biased;_=token.cancelled()=>return Err("Codex answer cancelled".into()),result=verification=>result.map_err(|_|"Bundled Codex validation failed")??};
-        let mut command = TokioCommand::new(&self.app_server_binary);
-        command.arg("app-server");
-        let mut session = AppServerSession::spawn_command(self, command, None)?;
+        let verified = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err("Codex answer cancelled".into()),
+            result = self.source.resolve() => result?,
+        };
+        let mut session = AppServerSession::spawn_verified(self, &verified, None)?;
         session
             .complete_text(&self.config.model, prompt, token)
             .await
@@ -2006,13 +2010,7 @@ pub async fn codex_save_config<R: Runtime>(
             .effective_codex_home()
             .as_deref()
             .map(codex_path_key)
-            != next.effective_codex_home().as_deref().map(codex_path_key)
-        || previous
-            .codex_binary_path
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            != next.codex_binary_path.as_deref().unwrap_or_default().trim();
+            != next.effective_codex_home().as_deref().map(codex_path_key);
     let approval = if changed {
         super::automatic::invalidate_selected_provider(&app, super::llm_client::LLMProvider::Codex)
             .await
@@ -2032,13 +2030,7 @@ pub async fn codex_save_config<R: Runtime>(
 pub async fn codex_check_installation<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<CodexInstallationStatus, String> {
-    let config = normalize_codex_config(
-        load_processing_config(&app)
-            .unwrap_or_default()
-            .processing
-            .codex,
-    );
-    codex_installation_status_for_config(&app, config).await
+    provider_from_app(&app)?.check_installation().await
 }
 
 #[tauri::command]
@@ -2046,25 +2038,6 @@ pub async fn codex_list_models<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<Vec<CodexModelInfo>, String> {
     provider_from_app(&app)?.list_models().await
-}
-
-#[tauri::command]
-pub async fn codex_find_automatically<R: Runtime>(
-    app: AppHandle<R>,
-) -> Result<CodexInstallationStatus, String> {
-    let mut config = normalize_codex_config(
-        load_processing_config(&app)
-            .unwrap_or_default()
-            .processing
-            .codex,
-    );
-    config.codex_binary_path = None;
-    codex_installation_status_for_config(&app, config).await
-}
-
-#[tauri::command]
-pub fn codex_prepare_install_command() -> CodexInstallRepairPlan {
-    codex_install_repair_plan()
 }
 
 #[tauri::command]
@@ -2120,107 +2093,59 @@ pub fn provider_from_app<R: Runtime>(
             .processing
             .codex,
     );
-    let runtime = discover_codex_app_server(app, config.codex_binary_path.as_deref())?;
-    validate_codex_runtime_file(&runtime)?;
-    CodexAppServerProvider::new(config, runtime)
+    Ok(CodexAppServerProvider::with_source(
+        config,
+        runtime::Source::Installed(app.path().app_local_data_dir().ok()),
+    ))
 }
 
-pub fn discover_codex_app_server<R: Runtime>(
-    app: &AppHandle<R>,
-    configured_path: Option<&str>,
-) -> Result<PathBuf, String> {
-    let resource_dir = app.path().resource_dir().ok();
-    discover_codex_app_server_from(configured_path, resource_dir.as_deref())
+#[tauri::command]
+pub async fn codex_install_runtime<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let local_data = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "Local app data is unavailable.")?;
+    tokio::task::spawn_blocking(move || runtime::install(local_data))
+        .await
+        .map_err(|_| "Codex installation could not finish.")?
 }
 
-pub fn discover_codex_binary<R: Runtime>(
-    app: &AppHandle<R>,
-    configured_path: Option<&str>,
-) -> Result<PathBuf, String> {
-    discover_codex_app_server(app, configured_path)
-}
-
-fn discover_codex_app_server_from(
-    configured_path: Option<&str>,
-    resource_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(path) = configured_path.filter(|s| !s.trim().is_empty()) {
-        let candidate = PathBuf::from(path);
-        if is_windowsapps_path(&candidate) {
-            return Err(CODEX_WINDOWSAPPS_REJECTED.to_string());
-        }
-        return Err(format!(
-            "Configured global Codex executable paths are no longer supported: {}. Codex app-server mode requires a bundled/pinned ClawScribe runtime or a controlled ClawScribe runtime installer.",
-            candidate.display()
-        ));
+fn missing_status(config: &CodexProviderConfig, message: String) -> CodexInstallationStatus {
+    CodexInstallationStatus {
+        found: false,
+        version: None,
+        path: None,
+        runtime_sha256: Some(CODEX_RUNTIME_SHA256.to_string()),
+        runtime_source_package: Some(CODEX_RUNTIME_SOURCE_PACKAGE.to_string()),
+        runtime_source_url: Some(CODEX_RUNTIME_SOURCE_URL.to_string()),
+        runtime_kind: "missing".to_string(),
+        codex_home: config
+            .effective_codex_home()
+            .unwrap_or_else(default_isolated_codex_home)
+            .to_string_lossy()
+            .to_string(),
+        codex_home_mode: config.effective_home_mode(),
+        auth_status: None,
+        account_email: None,
+        plan_type: None,
+        rate_limit_state: None,
+        desktop_app_detected: false,
+        install_command: Some(codex_install_repair_plan().recommended.command),
+        message,
     }
-
-    if let Some(resource_dir) = resource_dir {
-        for candidate in bundled_codex_app_server_candidates(resource_dir) {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    Err(CODEX_APP_SERVER_MISSING.to_string())
-}
-
-async fn codex_installation_status_for_config<R: Runtime>(
-    app: &AppHandle<R>,
-    config: CodexProviderConfig,
-) -> Result<CodexInstallationStatus, String> {
-    let codex_home = config
-        .effective_codex_home()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| default_isolated_codex_home().to_string_lossy().to_string());
-    match discover_codex_app_server(app, config.codex_binary_path.as_deref()) {
-        Ok(runtime) => {
-            CodexAppServerProvider::new(config, runtime)?
-                .check_installation()
-                .await
-        }
-        Err(message) => Ok(CodexInstallationStatus {
-            found: false,
-            version: None,
-            path: None,
-            runtime_sha256: Some(CODEX_RUNTIME_SHA256.to_string()),
-            runtime_source_package: Some(CODEX_RUNTIME_SOURCE_PACKAGE.to_string()),
-            runtime_source_url: Some(CODEX_RUNTIME_SOURCE_URL.to_string()),
-            runtime_kind: "codex-app-server".to_string(),
-            codex_home,
-            codex_home_mode: config.effective_home_mode(),
-            auth_status: None,
-            account_email: None,
-            plan_type: None,
-            rate_limit_state: None,
-            desktop_app_detected: false,
-            install_command: Some(codex_install_repair_plan().recommended.command),
-            message,
-        }),
-    }
-}
-
-fn is_windowsapps_path(path: &Path) -> bool {
-    path.to_string_lossy()
-        .to_ascii_lowercase()
-        .replace('/', "\\")
-        .contains("\\windowsapps\\")
 }
 
 fn codex_install_repair_plan() -> CodexInstallRepairPlan {
     let recommended = CodexInstallCommand {
-        label: "Repair bundled Codex app-server runtime".to_string(),
+        label: "Install Codex".to_string(),
         shell: "ClawScribe".to_string(),
-        command:
-            "Repair or reinstall ClawScribe so the bundled Codex app-server runtime is restored."
-                .to_string(),
+        command: "Choose Install Codex in ClawScribe settings.".to_string(),
     };
 
     CodexInstallRepairPlan {
         requires_confirmation: true,
         docs_url: "docs/auth/codex-auth.md".to_string(),
-        message: "Bundled Codex runtime is missing or damaged. Repair/reinstall ClawScribe. This build will not use global codex.exe, PATH, WindowsApps, or user-browsed Store app internals. OpenAI API-key authentication continues to work without Codex.".to_string(),
+        message: "ClawScribe downloads and verifies Codex from npm only after confirmation. The installation is private to ClawScribe.".to_string(),
         recommended,
         alternatives: vec![],
     }
@@ -2230,26 +2155,6 @@ pub fn codex_runtime_required_for_provider(provider: &str) -> bool {
     matches!(provider, "codex" | "codex-login" | "codex-chatgpt")
 }
 
-fn bundled_codex_app_server_candidates(resource_dir: &Path) -> Vec<PathBuf> {
-    let exe = if cfg!(target_os = "windows") {
-        "codex-app-server.exe"
-    } else {
-        "codex-app-server"
-    };
-    let mut candidates = vec![
-        resource_dir.join("codex-app-server").join(exe),
-        resource_dir.join("codex").join("app-server").join(exe),
-        resource_dir.join("bin").join("codex").join(exe),
-        resource_dir.join(exe),
-    ];
-    if cfg!(target_os = "windows") {
-        let target_exe = format!("codex-app-server-{CODEX_RUNTIME_TARGET}.exe");
-        candidates.insert(0, resource_dir.join(&target_exe));
-        candidates.insert(0, resource_dir.join("binaries").join(&target_exe));
-    }
-    candidates
-}
-
 fn normalize_codex_config(mut config: CodexProviderConfig) -> CodexProviderConfig {
     if config.model.trim().is_empty() || config.model.trim() == LEGACY_DEFAULT_CODEX_MODEL {
         config.model = default_codex_model();
@@ -2257,6 +2162,7 @@ fn normalize_codex_config(mut config: CodexProviderConfig) -> CodexProviderConfi
     if config.timeout_seconds == 0 {
         config.timeout_seconds = DEFAULT_CODEX_TIMEOUT_SECONDS;
     }
+    config.codex_binary_path = None;
     config.use_existing_user_codex_session = false;
     config.codex_home_mode = CodexHomeMode::ClawscribeIsolated;
     if config
@@ -2910,17 +2816,41 @@ impl AppServerSession {
         provider: &CodexAppServerProvider,
         cwd: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut command = TokioCommand::new(&provider.app_server_binary);
-        command.arg("app-server");
-        Self::start_command(provider, command, cwd).await
+        let verified = provider.source.resolve().await?;
+        Self::start_verified(provider, &verified, cwd).await
     }
 
+    fn spawn_verified(
+        provider: &CodexAppServerProvider,
+        verified: &runtime::Verified,
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
+        if let Some(home) = &provider.codex_home {
+            prepare_isolated_codex_home(home, &provider.config.model)?;
+        }
+        let mut command = TokioCommand::new(&verified.binary);
+        command.arg("app-server");
+        Self::spawn_command(provider, command, cwd, verified.kind == "managed")
+    }
+
+    async fn start_verified(
+        provider: &CodexAppServerProvider,
+        verified: &runtime::Verified,
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::initialize_session(Self::spawn_verified(provider, verified, cwd)?).await
+    }
+
+    #[cfg(test)]
     async fn start_command(
         provider: &CodexAppServerProvider,
         command: TokioCommand,
         cwd: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut session = Self::spawn_command(provider, command, cwd)?;
+        Self::initialize_session(Self::spawn_command(provider, command, cwd, false)?).await
+    }
+
+    async fn initialize_session(mut session: Self) -> Result<Self, String> {
         if let Err(error) = session.initialize().await {
             session.cleanup().await;
             return Err(error);
@@ -2932,6 +2862,7 @@ impl AppServerSession {
         provider: &CodexAppServerProvider,
         mut command: TokioCommand,
         cwd: Option<&Path>,
+        managed: bool,
     ) -> Result<Self, String> {
         let scratch = if cwd.is_none() {
             Some(tempfile::tempdir().map_err(|_| "Could not create Codex scratch folder")?)
@@ -2949,15 +2880,21 @@ impl AppServerSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         hide_tokio_child_console(&mut command);
-        for (key, value) in codex_sidecar_env(provider) {
-            command.env(key, value);
+        let binary = Path::new(command.as_std().get_program());
+        let mut envs = codex_sidecar_env(provider, binary);
+        if !managed {
+            // An independently installed CLI must not add adjacent tools to PATH.
+            envs.retain(|(name, _)| {
+                !matches!(name.as_str(), "PATH" | "CODEX_MANAGED_PACKAGE_ROOT")
+            });
+            if let Ok(root) = std::env::var("SystemRoot") {
+                envs.push(("PATH".into(), format!(r"{root}\System32")));
+            }
         }
-        let mut child = command.spawn().map_err(|e| {
-            format!(
-                "Failed to spawn bundled Codex app-server at {}: {e}",
-                provider.app_server_binary.display()
-            )
-        })?;
+        command.envs(envs);
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Codex app-server: {e}"))?;
         let stdin = child
             .stdin
             .take()
@@ -3762,56 +3699,23 @@ fn collect_output_text(value: &Value, output: &mut String) {
     }
 }
 
-fn validate_codex_runtime_file(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Err(CODEX_APP_SERVER_MISSING.to_string());
-    }
-    if cfg!(target_os = "windows")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name == format!("codex-app-server-{CODEX_RUNTIME_TARGET}.exe"))
-            .unwrap_or(false)
-    {
-        let actual = sha256_file(path)?;
-        if actual != CODEX_RUNTIME_SHA256 {
-            return Err(CODEX_APP_SERVER_MISSING.to_string());
-        }
-    }
-    Ok(())
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    use sha2::Digest;
-
-    let mut file = fs::File::open(path).map_err(|e| format!("Failed to open runtime: {e}"))?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0_u8; 1024 * 64];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| format!("Failed to hash runtime: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn codex_sidecar_env(provider: &CodexAppServerProvider) -> Vec<(String, String)> {
+fn codex_sidecar_env(provider: &CodexAppServerProvider, binary: &Path) -> Vec<(String, String)> {
     let mut envs = Vec::new();
     if let Some(home) = &provider.codex_home {
         envs.push(("CODEX_HOME".to_string(), home.to_string_lossy().to_string()));
     }
     envs.push(("CODEX_MANAGED_BY_CLAWSCRIBE".to_string(), "1".to_string()));
     envs.push(("CODEX_MANAGED_BY_NPM".to_string(), "1".to_string()));
-    if let Some(root) = codex_managed_package_root(&provider.app_server_binary) {
-        envs.push((
-            "CODEX_MANAGED_PACKAGE_ROOT".to_string(),
-            root.to_string_lossy().to_string(),
-        ));
-        if let Some(path) = codex_runtime_path_env(&root) {
+    if let Some(target) = binary.parent().and_then(Path::parent) {
+        if target.ends_with(Path::new("vendor").join(CODEX_RUNTIME_TARGET)) {
+            if let Some(package) = target.parent().and_then(Path::parent) {
+                envs.push((
+                    "CODEX_MANAGED_PACKAGE_ROOT".to_string(),
+                    package.to_string_lossy().to_string(),
+                ));
+            }
+        }
+        if let Some(path) = codex_runtime_path_env(target) {
             envs.push(("PATH".to_string(), path));
         }
     }
@@ -3833,24 +3737,8 @@ fn codex_sidecar_env(provider: &CodexAppServerProvider) -> Vec<(String, String)>
     envs
 }
 
-fn codex_managed_package_root(sidecar: &Path) -> Option<PathBuf> {
-    let dir = sidecar.parent()?;
-    for runtime in [
-        dir.join("codex-app-server-runtime"),
-        dir.join("binaries").join("codex-app-server-runtime"),
-    ] {
-        if runtime.exists() {
-            return Some(runtime);
-        }
-    }
-    None
-}
-
-fn codex_runtime_path_env(root: &Path) -> Option<String> {
-    let path_dir = root
-        .join("vendor")
-        .join(CODEX_RUNTIME_TARGET)
-        .join("codex-path");
+fn codex_runtime_path_env(target: &Path) -> Option<String> {
+    let path_dir = target.join("codex-path");
     if path_dir.is_dir() {
         let mut parts = vec![path_dir.to_string_lossy().to_string()];
         if cfg!(target_os = "windows") {

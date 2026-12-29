@@ -1,15 +1,21 @@
-# Codex Runtime
+# Codex setup
 
-ClawScribe bundles Codex only for the `Advanced: Codex app-server` provider.
-Normal meeting processing must continue to work through OpenAI/OpenAI-compatible
-API keys without any Codex runtime.
+Select **Codex** in Summary settings. On Windows x64 ClawScribe searches local
+program folders, npm package layouts and absolute PATH entries for a native
+`codex.exe` signed by OpenAI. Windows verifies the executable and its publisher
+using cached trust information. Store aliases, remote paths, links, scripts
+and shell shims are excluded. Your existing CLI keeps its own update process. npm layouts must be at least
+0.169.0. ClawScribe rejects local executables with adjacent DLLs. Once installed,
+a verified managed copy takes precedence over external copies.
 
-## Provider Order
+If no suitable CLI is available, choose **Install Codex**. The download goes
+directly to ClawScribe from npm. It uses no package manager or install scripts.
+ClawScribe checks the archive and each selected file before activating the
+versioned copy under its local app data directory. It excludes the optional
+voice host. The installer contains no Codex sidecar. Upgrading from a bundled
+version may require this step before automatic notes resume.
 
-1. OpenAI / OpenAI-compatible API key
-2. Advanced: Codex app-server
-
-## Bundled Runtime
+## Managed Windows download
 
 | Field | Value |
 | --- | --- |
@@ -21,43 +27,14 @@ API keys without any Codex runtime.
 | Source SHA256 | `c48d07b46034d2b0a6c091227993c50e19c389680169244d0dcbb96c4ebc429f` |
 | Runtime SHA256 | `ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0` |
 | License | Apache-2.0 |
-| Build date | 2026-11-15 |
-| Tauri sidecar path | `frontend/src-tauri/binaries/codex-app-server-x86_64-pc-windows-msvc.exe` |
 
-The Windows release workflow stages this runtime with
-`frontend/scripts/stage-codex-runtime.ps1`, verifies the NPM tarball SHA256,
-verifies the executable SHA256, and writes
-`frontend/src-tauri/binaries/codex-app-server-runtime.json`.
-
-The bundled catalog includes GPT-6.1 Sol (`gpt-6.1-sol`). Settings reads the live
-`model/list` catalog and follows pagination; saved model choices are preserved.
-Account and workspace access still determine which models can run. Choose
-**Check bundled runtime** after installing an updated runtime to refresh models.
-
-Both Windows release preflight and installer builds run
-`frontend/scripts/test-codex-runtime.mjs` on the designated runner. It checks the
-staged executable hash, initialization, signed-out account/logout behavior, and
-the picker-visible GPT-6.1 Sol entry using a fresh keyring-only profile. Native
-provider regressions cover summary output, chat reconciliation, auth failures,
-and fallback behavior. Authenticated sign-in, summaries, and meeting chat with
-the new runtime still require an installed-app check before stable promotion.
-
-The optional `codex-resources/voice` host from the NPM package is not staged.
-ClawScribe only runs text turns, and the voice host bundles separately licensed
-GStreamer/GLib and Microsoft Visual C++ runtime libraries.
-
-## Runtime Rules
-
-- Use Tauri `bundle.externalBin` for the app-server sidecar.
-- Launch only the ClawScribe-bundled sidecar from the app install/resource path.
-- Do not use a global `codex.exe`, `PATH` discovery, Microsoft Store Codex,
-  WindowsApps package internals, or user-browsed executables.
-- If the bundled runtime is missing or its SHA256 does not match, show:
-  `Bundled Codex runtime is missing or damaged. Repair/reinstall ClawScribe.`
+The download and file pins live in `frontend/src-tauri/src/summary/codex_provider/runtime.rs`
+and its parent module. Discovery and installation never select the provider
+for you. Sign in with ChatGPT through ClawScribe to refresh the live model list.
 
 ## Auth And State
 
-ClawScribe defaults to an isolated `CODEX_HOME` for the sidecar:
+ClawScribe defaults to an isolated `CODEX_HOME` for the CLI:
 
 ```text
 %APPDATA%\ClawScribe\codex
@@ -71,7 +48,7 @@ normalized to the isolated profile.
 
 The provider uses Codex app-server over stdio JSONL:
 
-1. Spawn bundled sidecar with `app-server`.
+1. Start the verified CLI with `app-server`.
 2. Send `initialize`.
 3. Send `initialized`.
 4. Use `account/read`, `account/login/start`, and `account/logout` for auth.

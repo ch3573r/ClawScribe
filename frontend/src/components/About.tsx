@@ -1,7 +1,7 @@
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import { SettingsCard, SettingsRow, SettingsStack } from "@/components/ui/settings-layout";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { openExternal } from "@/lib/openExternal";
 import { UpdateChannelSettings } from "./UpdateChannelSettings";
 import { useUpdateCheckContext } from "./UpdateCheckProvider";
 
@@ -20,15 +20,11 @@ export function About({ compact = false }: { compact?: boolean }) {
         <UpdateChannelSettings id={compact ? "about-dialog-prerelease" : "about-settings-prerelease"} />
       </SettingsCard>
       <SettingsCard title="Licensing and bundled software">
-        <SettingsRow title="Meetily Community Edition" description="ClawScribe is an OpenClaw fork of Meetily Community Edition 0.4.0, copyright Zackriya Solutions and contributors under the MIT License." />
-        <SettingsRow title="Codex app-server" description="The optional Codex provider bundles @openai/codex 0.169.0 for Windows x64 under Apache-2.0.">
-          <Tooltip>
-            <TooltipTrigger asChild><Button type="button" variant="outline" size="sm">Runtime checksum</Button></TooltipTrigger>
-            <TooltipContent className="max-w-72 break-all">SHA-256 ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0</TooltipContent>
-          </Tooltip>
+        <SettingsRow title="ClawScribe" description="Copyright © 2026 ch3573r. Based on Meetily Community Edition 0.4.0, copyright Zackriya Solutions and contributors. Both are MIT licensed." />
+        <SettingsRow title="Third-party software" description="The installation folder contains license texts and source information. FFmpeg runs separately under the GNU LGPL.">
+          <Button type="button" variant="outline" size="sm" onClick={() => void openExternal('https://github.com/ch3573r/ClawScribe/blob/main/THIRD_PARTY_NOTICES.md')}>View notices</Button>
         </SettingsRow>
-        <SettingsRow title="Claude Code" description="Uses your own Claude Code installation and sign-in. Your plan's limits apply." />
-        <SettingsRow title="Antigravity" description="On Windows, uses your Antigravity installation and Google sign-in for Gemini." />
+        <SettingsRow title="Optional command-line tools" description="Choose Codex, Claude Code or Antigravity in Summary settings to check for a local installation. ClawScribe can download a verified Windows copy on request." />
       </SettingsCard>
     </SettingsStack>
   );

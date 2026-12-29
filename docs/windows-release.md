@@ -2,7 +2,7 @@
 
 The primary release target is the Windows x64 Tauri desktop app. Product name:
 `ClawScribe`; identifier: `net.rismondo.openclaw.clawscribe`; installer publisher:
-`OpenClaw`; MSI upgrade code: `8b6aff03-4baa-5d80-9239-e65d85c288d3`.
+`Rismondo-Net`; MSI upgrade code: `8b6aff03-4baa-5d80-9239-e65d85c288d3`.
 Installer targets are NSIS setup and MSI.
 
 ## Build Prerequisites
@@ -85,12 +85,19 @@ Copy-Item target/x86_64-pc-windows-msvc/release/llama-helper.exe frontend/src-ta
 
 Run those commands from the repository root. The local release script requires
 this prebuilt helper; it does not compile it for you. It stages the sherpa
-runtime and, for installer builds, the pinned Codex runtime. See
-[codex-runtime.md](codex-runtime.md). The native build stages FFmpeg.
+runtime. Optional provider tools are installed on request after setup. For installer builds, run
+`bash frontend/scripts/build-encoder.sh` from the repository root in an MSYS2
+UCRT64 shell with make, diffutils, mingw-w64-ucrt-x86_64-nasm and
+mingw-w64-ucrt-x86_64-gcc. The release workflow does this before packaging.
+The script verifies the two upstream sources, builds and tests the encoder
+with synthetic files and stages the source archive. The packaging script
+requires its checksum to match the staged executable. It also collects
+package notices from the locked Cargo graph and the frozen pnpm installation.
+The development fallback encoder must never be shipped in its place.
 
-Install the Visual Studio 2022 C++ toolset's x64 redistributable files on the
+Install the Visual Studio 2022 or 2026 C++ toolset's x64 redistributable files on the
 build machine. The staging script resolves the installed toolset's
-`VCToolsRedistDir` or uses `vswhere` to find Visual Studio 2022 and its versioned
+`VCToolsRedistDir` or uses `vswhere` to find Visual Studio and its versioned
 `VC/Redist/MSVC` folders. A missing directory or DLL fails preflight and
 packaging. The script checks each file's Microsoft Authenticode signature and
 records its file version.
@@ -266,8 +273,7 @@ which **Validation Check** already covers. It still installs the frontend
 dependencies from the lockfile and rebuilds the exported frontend assets
 (`frontend/out`, which the native build embeds) from the checked-out commit,
 after deleting the old folder, so a stale build left on the runner is never
-compiled in. A reused Codex runtime is re-verified against its pinned hash
-instead of being downloaded again (`stage-codex-runtime.ps1 -SkipIfCurrent`).
+compiled in.
 
 `self_test::tests` runs in the full library suite. Besides unit tests of the
 command line, the profile isolation checks, the bundled-template list and the
@@ -344,7 +350,7 @@ What it checks (all against synthetic data):
 
 | Check | What is exercised |
 | --- | --- |
-| `package_layout`, `packaged_encoder` | Sidecars, runtime libraries (DirectML in DirectML and Windows GPU builds), every bundled summary template (equal to this build's copy and parseable), the Codex runtime manifest and runtime folder sit where the installer puts them, and the packaged encoder runs. The check never falls back to a PATH or downloaded encoder. The resource locations follow `tauri.conf.json`; the first acceptance run on the runner confirms them against a real unpacked installer. |
+| `package_layout`, `packaged_encoder` | Sidecars, runtime libraries (DirectML in DirectML and Windows GPU builds), every bundled summary template (equal to this build's copy and parseable), and the application license and notices sit where the installer puts them, and the packaged encoder runs. The check never falls back to a PATH or downloaded encoder. The resource locations follow `tauri.conf.json`; the first acceptance run on the runner confirms them against a real unpacked installer. |
 | `migration_upgrade` | A database built from the older migrations with synthetic meetings, one migration stamped with the other line-ending checksum, then opened through the production path without the credential-store step: pre-migration backup written, drift repaired, every embedded migration applied, the newest tables and columns present, legacy rows intact, integrity check passes. |
 | `recording_recovery` | A synthetic interrupted recording (capture chunks, marker, snapshot) is found by the recovery scan and recovered to compressed audio by the packaged encoder, then decoded and checked for length and level. |
 | `import_fixture` | A synthetic WAV and the recovered compressed audio are validated and decoded; an imported meeting with transcript lines is saved. |

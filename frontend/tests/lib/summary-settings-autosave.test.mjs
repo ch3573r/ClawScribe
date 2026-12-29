@@ -184,7 +184,7 @@ function modalHarness({ provider = 'claude', stored = false, onSave, catalogResp
   };
   const stub = name => ({ [name]: name });
   const panels = new Set([
-    'BuiltInSettings', 'HostedProviderSettings', 'OpenAIKeyLink', 'OllamaSettings', 'OllamaEndpoint',
+    'InstallProvider', 'BuiltInSettings', 'HostedProviderSettings', 'OpenAIKeyLink', 'OllamaSettings', 'OllamaEndpoint',
     'CompatibleOpenAISettings', 'CompatibleOpenAIAdvanced', 'CodexSettings', 'CodexAdvanced',
     'ClaudeCodeSettings', 'ClaudeCodeAdvanced', 'AntigravitySettings', 'AntigravityAdvanced',
     'ProviderTextField', 'SimpleModelSelect', 'ModelSaveFeedback',
@@ -416,6 +416,7 @@ test('Antigravity checks the newly saved program path and discards a stale statu
   const calls = [];
   let savedPath = null;
   const { useAntigravityProvider } = loadTsModule('src/components/model-settings/AntigravitySettings.tsx', {
+    '@/components/model-settings/InstallProvider': { InstallProvider: 'provider-install' },
     react: hooks.react,
     '@/components/settings/settings-parts': { NoteRow: 'note-row' },
     '@/components/ui/settings-layout': { SettingsRow: 'settings-row' },
@@ -582,12 +583,12 @@ test('Codex preview checks the stored setup without writing it and offers only s
     nodes(app.render()).find(node => node.type === 'select' && node.props.value === 'claude').props.onValueChange('codex');
     app.render(); await flush(); app.render();
     const codexCalls = () => app.calls.map(([command]) => command).filter(command => command.startsWith('codex_'));
-    assert.deepEqual(codexCalls(), ['codex_get_config']);
+    assert.deepEqual(codexCalls(), ['codex_get_config', 'codex_check_installation']);
     assert.equal(button('Sign in with ChatGPT').props.disabled, true);
     assert.equal(button('Check again').props.disabled, true);
     button('Check again').props.onClick();
     await flush();
-    assert.deepEqual(codexCalls(), ['codex_get_config']);
+    assert.deepEqual(codexCalls(), ['codex_get_config', 'codex_check_installation']);
     button('Use Codex').props.onClick();
     await flush(); app.render(); await flush();
     assert.ok(codexCalls().includes('codex_check_installation'));
@@ -1082,3 +1083,58 @@ test('the model dialog blocks Save for a missing model or an unready Claude Code
     assert.equal(app.saves.length, 0);
   }
 });
+
+test('Codex checks on selection but only installs on request and then checks again', async t => {
+  const app = modalHarness({ stored: true, responses: {
+    codex_get_config: { processing: { codex: { model: 'fixture-codex', timeoutSeconds: 900 } } },
+    codex_check_installation: { found: false },
+  } });
+  t.after(() => app.hooks.unmount());
+  app.render(); await flush();
+  nodes(app.render()).find(node => node.type === 'select' && node.props.value === 'claude').props.onValueChange('codex');
+  app.render(); await flush();
+  const calls = () => app.calls.map(([name]) => name).filter(name => name.startsWith('codex_'));
+  const button = nodes(app.render()).find(node => node.type === 'button' && text(node) === 'Install Codex');
+  assert.deepEqual(calls(), ['codex_get_config', 'codex_check_installation']);
+  assert.ok(button && !button.props.disabled);
+  button.props.onClick();
+  await flush();
+  assert.deepEqual(calls().slice(2), ['codex_install_runtime', 'codex_check_installation']);
+  assert.equal(app.saves.length, 0);
+});
+
+for (const provider of ['claude', 'antigravity', 'codex']) {
+  test(provider + ' waits for an install click, rejects duplicate clicks and rechecks only after success', async t => {
+    const hooks = createHookHarness();
+    t.after(() => hooks.unmount());
+    const calls = [];
+    let checks = 0;
+    const first = deferred();
+    const { InstallProvider } = loadTsModule('src/components/model-settings/InstallProvider.tsx', {
+      react: hooks.react, 'react/jsx-runtime': { jsx, jsxs: jsx },
+      '@/components/settings/commit-field': { safeMessage: () => 'Please retry' },
+      '@/components/ui/button': { Button: 'button' },
+      '@tauri-apps/api/core': { invoke: (...args) => {
+        calls.push(args);
+        return calls.length === 1 ? first.promise : Promise.resolve();
+      } },
+    });
+    const render = () => hooks.render(() => InstallProvider({ provider, onInstalled: () => { checks += 1; } }));
+    const button = () => nodes(render()).find(node => node.type === 'button').props;
+    const click = button().onClick;
+    assert.equal(calls.length, 0);
+    click();
+    click();
+    assert.equal(button().disabled, true);
+    assert.deepEqual(structuredClone(calls), [provider === 'codex' ? ['codex_install_runtime'] : ['install_provider_cli', { provider }]]);
+    first.reject(new Error('synthetic failure'));
+    await flush();
+    assert.equal(checks, 0);
+    assert.match(text(render()), /Please retry/);
+    button().onClick();
+    await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(checks, 1);
+    assert.doesNotMatch(text(render()), /Please retry/);
+  });
+}

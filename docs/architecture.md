@@ -636,7 +636,7 @@ endpoint can use the same model name with different limits.
 | Other cloud models, including OpenRouter | Configured context, or 32,768 by default |
 | Custom OpenAI-compatible endpoints | Configured context, or 8,192 by default |
 | Ollama and Built-in AI | Configured Ollama context or local model registry, capped at 16,384. The fallback is 8,192. |
-| Bundled Codex | 500,000 for GPT-6.1 Sol, otherwise 32,768 |
+| Codex | 500,000 for GPT-6.1 Sol, otherwise 32,768 |
 | Claude Code | 200,000 |
 
 Reasoning models and the Claude providers default to 16,000 output tokens.
@@ -1264,7 +1264,7 @@ signals its pending requests to stop.
 
 Configured text generation uses one absolute deadline across setup, queueing,
 retries and reads: HTTP 300 seconds or the compatible endpoint's configured
-duration, bundled Codex's configured duration with its 30-second minimum, and
+duration, optional Codex's configured duration with its 30-second minimum, and
 Built-in AI 900 seconds. The existing text helper delegates to the cancellable
 path. Reply metadata names the backend-normalized dispatched provider and model;
 it does not claim to observe a gateway's internal model routing.

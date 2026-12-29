@@ -25,9 +25,9 @@ const card = (status, extra = {}, platform = 'windows') => {
 
 test('Claude Code card explains installation and provides copyable commands without login UI', () => {
   const html = card({ state: 'not_installed' });
-  assert.match(html, /Uses the Claude Code you installed and signed in to\. Your Claude plan&#x27;s limits apply\./);
-  assert.match(html, /winget install Anthropic\.ClaudeCode/);
-  assert.match(html, /readOnly/);
+  assert.match(html, /Uses Claude Code with your own sign-in\. Your Claude plan&#x27;s limits apply\./);
+  assert.match(html, /Install Claude Code/);
+  assert.match(html, /Download from Anthropic/);
   assert.match(html, /Open install guide/);
   assert.match(html, /Check again/);
   assert.doesNotMatch(html, /Sign in with|API key|<img/);
@@ -36,7 +36,7 @@ test('Claude Code card explains installation and provides copyable commands with
 test('Claude Code installation command is Windows-only, with the guide on every platform', () => {
   for (const platform of ['macos', 'linux', null]) {
     const html = card({ state: 'not_installed' }, {}, platform);
-    assert.doesNotMatch(html, /winget|Install command/);
+    assert.doesNotMatch(html, /winget|Install Claude Code/);
     assert.match(html, /Open install guide/);
   }
 });
