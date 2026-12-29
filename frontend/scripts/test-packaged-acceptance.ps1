@@ -71,10 +71,8 @@ $ErrorActionPreference = "Stop"
 # Exit codes of the executable are inspected explicitly below.
 $PSNativeCommandUseErrorActionPreference = $false
 
-if ([string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-    $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER -or
-    $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER) {
-    throw "Packaged acceptance requires the designated local build runner."
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+    throw 'This check requires a GitHub-hosted runner.'
 }
 if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
     [System.Runtime.InteropServices.OSPlatform]::Windows

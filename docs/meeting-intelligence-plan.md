@@ -41,7 +41,7 @@ document parsers only through the compatibility tasks below.
 - Live context is a fixed window of up to 10 minutes with no setting (this plan once called it a default; the shipped build does not offer another value); one request in flight; request deadline is 30 seconds.
 - Preserve current histories, summary-source identifiers, provider isolation, credential storage, and backup restore compatibility.
 - Add migrations; never edit shipped migrations. Commit neither models nor private runtime data.
-- Run CI, builds, and native Windows diagnostics only on the trusted runner configured by `CLAWSCRIBE_BUILD_RUNNER`.
+- Follow the standard hosted runner policy in [Windows releases](windows-release.md).
 - Every implementation commit runs `node scripts/verify-public-repo-safety.mjs` first.
 - Version bumps, tags, publishing, and releases require a separate release request.
 

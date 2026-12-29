@@ -37,7 +37,7 @@ test('release publication preserves numeric updater filenames and verifies signe
   assert.match(releaseWorkflow.slice(verification), /node scripts\/verify-release-assets\.mjs --dir/);
 });
 
-test('native library tests run for trusted pull requests and main pushes on the local runner', () => {
+test('native library tests run for trusted pull requests and main pushes on the hosted runner', () => {
   assert.deepEqual(workflowPolicyErrors('native-library-tests.yml', nativeWorkflow), []);
   assert.match(nativeWorkflow, /^on:\n  pull_request:\n/m);
   assert.match(nativeWorkflow, /^  push:\n    branches:\n      - main\n/m);
@@ -139,7 +139,7 @@ test('release builds run packaged-binary acceptance after the native tests and b
   assert.ok(native > 0 && acceptance > native && metadata > acceptance);
   const step = releaseWorkflow.slice(acceptance, metadata);
   assert.match(step, /if: \$\{\{ !inputs\['check-only'\] \}\}/);
-  assert.match(step, /EXPECTED_BUILD_RUNNER: \$\{\{ vars\.CLAWSCRIBE_BUILD_RUNNER \}\}/);
+  assert.match(step, /RUNNER_ENVIRONMENT: \$\{\{ runner\.environment \}\}/);
   assert.match(step, /test-packaged-acceptance\.ps1 -Installer/);
   assert.match(step, /-MsiInstaller \$msiInstaller/);
   assert.ok(!step.includes('continue-on-error'));
@@ -158,8 +158,8 @@ test('both release build entry points stage and bundle the verified VC++ runtime
 });
 
 test('packaged acceptance unpacks instead of installing and stays on the runner', () => {
-  assert.match(acceptanceScript, /\$env:COMPUTERNAME -ine \$env:EXPECTED_BUILD_RUNNER/);
-  assert.match(acceptanceScript, /\$env:RUNNER_NAME -ine \$env:EXPECTED_BUILD_RUNNER/);
+  assert.match(acceptanceScript, /\$env:RUNNER_ENVIRONMENT -ne 'github-hosted'/);
+  assert.match(acceptanceScript, /\$env:GITHUB_ACTIONS -ne 'true'/);
   assert.match(acceptanceScript, /& \$sevenZip x -y "-o\$extract" -- \$installerPath/);
   // The installer is never executed, and nothing is stopped by name or pattern.
   assert.ok(!/&\s*\$installerPath/.test(acceptanceScript));
@@ -274,25 +274,15 @@ test('main links a pull request result only for the identical tree and otherwise
   assert.ok(fallback > release.indexOf('listWorkflowRuns({') && fallback < release.indexOf('catch (error)'));
 });
 
-test('the native workflow verifies the pinned toolchain instead of installing it on every run', () => {
-  assert.ok(!/choco\s+install/i.test(nativeWorkflow), 'no package installs in the workflow');
-  assert.ok(!nativeWorkflow.includes('dtolnay/rust-toolchain'), 'no per-run Rust install');
-  assert.ok(!/--allow-downgrade/.test(nativeWorkflow));
+test('the hosted workflow provisions the pinned toolchain on a fresh VM', () => {
   const toolchain = stepBlock(nativeWorkflow, 'Verify the pinned native toolchain');
-  assert.match(toolchain, /id: toolchain/);
-  assert.match(toolchain, /PROVISION: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\['provision-toolchain'\] \}\}/);
-  assert.match(toolchain, /if \(\$env:PROVISION -eq 'true'\) \{\n\s+\.\/frontend\/scripts\/ensure-native-toolchain\.ps1 -Provision -AllowMissingVulkanSdk\n\s+\} else \{\n\s+\.\/frontend\/scripts\/ensure-native-toolchain\.ps1\n\s+\}/);
-  // The only way to install anything is the manual input, which defaults to off.
-  assert.match(nativeWorkflow, /provision-toolchain:\n\s+description: [^\n]+\n\s+type: boolean\n\s+default: false/);
-  assert.equal([...nativeWorkflow.matchAll(/-Provision\b/g)].length, 1);
-  // The Vulkan SDK action runs only when the check found none (manual provisioning).
+  assert.match(toolchain, /ensure-native-toolchain\.ps1 -Provision -AllowMissingVulkanSdk/);
+  assert.doesNotMatch(nativeWorkflow, /provision-toolchain:/);
   const stage = stepBlock(nativeWorkflow, 'Stage the pinned Vulkan SDK');
   assert.match(stage, /if: \$\{\{ steps\.toolchain\.outputs\.vulkan_sdk == 'missing' \}\}/);
   assert.match(stage, /uses: \.\/\.github\/actions\/vulkan-sdk/);
-  // The runtime installer is reachable only through the manual branch.
   const loader = stepBlock(nativeWorkflow, 'Verify the Vulkan loader');
-  assert.equal([...loader.matchAll(/-InstallFromSdk/g)].length, 1);
-  assert.match(loader, /if \(\$env:PROVISION -eq 'true'\) \{\n\s+\.\/frontend\/scripts\/ensure-windows-vulkan-runtime\.ps1 -InstallFromSdk/);
+  assert.match(loader, /ensure-windows-vulkan-runtime\.ps1 -InstallFromSdk/);
   // Verification happens before anything is compiled.
   assert.ok(nativeWorkflow.indexOf('ensure-native-toolchain.ps1') < nativeWorkflow.indexOf('Build llama-helper sidecar'));
   assert.ok(nativeWorkflow.indexOf('Verify the Vulkan loader') < nativeWorkflow.indexOf('Build llama-helper sidecar'));
@@ -502,13 +492,13 @@ test('the self-test tests exercise real behaviour, not constants', () => {
 test('the docs describe the toolchain, frontend and acceptance behaviour accurately', () => {
   const docs = read('docs/windows-release.md');
   assert.ok(docs.includes('ensure-native-toolchain.ps1'));
-  assert.ok(docs.includes('provision-toolchain'));
+  assert.ok(docs.includes('windows-2025'));
   assert.ok(!docs.includes('`-NativeOnly` skips frontend install'), 'NativeOnly now installs and builds the frontend assets');
   assert.ok(docs.includes('rebuilds the exported frontend assets'));
   assert.ok(docs.includes('volume that holds the Cargo target folder'));
   assert.ok(docs.includes('forged marker'));
   assert.ok(docs.includes('exit code'));
-  assert.ok(read('.github/workflows/WORKFLOWS_OVERVIEW.md').includes('provision-toolchain'));
+  assert.ok(read('.github/workflows/WORKFLOWS_OVERVIEW.md').includes('windows-2025'));
 });
 
 // ---- Vulkan SDK acquisition: one isolated implementation ----------------------------------
@@ -590,4 +580,11 @@ test('the registered loader validation has a bounded read-only verify mode', () 
   }
   // The same summary evidence is produced by the SDK search.
   assert.match(read('frontend/scripts/vulkan-sdk-common.ps1'), /Vulkan SDK candidates/);
+});
+
+test('release metadata uses the dispatch repository and the environment-approved commit', () => {
+  assert.match(releaseWorkflow, /environment: windows-release/);
+  assert.match(releaseWorkflow, /HEAD\).Trim\(\) -ne \$env:GITHUB_SHA/);
+  assert.doesNotMatch(releaseWorkflow, /github[.]com\/ch3573r\/ClawScribe/);
+  assert.equal(releaseWorkflow.split('https://github.com/$env:GITHUB_REPOSITORY/releases/').length - 1, 3);
 });

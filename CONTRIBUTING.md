@@ -78,13 +78,11 @@ pnpm run tauri:build
 
 Windows release smoke checks:
 
-All CI validation, native build, and packaging checks run on the designated
-local self-hosted Windows machine. The `CLAWSCRIBE_BUILD_RUNNER` Actions variable
-identifies it without committing its name. There is no hosted fallback.
-Automatic PR checks accept only same-repository branches from owners, members,
-or collaborators. Fork PRs are skipped; a maintainer must review the exact code
-and transfer it to a trusted repository branch before running local validation.
-See [Windows releases](docs/windows-release.md) for setup and spending controls.
+Use standard GitHub-hosted runners for public CI. Frontend validation runs
+on Ubuntu and native checks and packaging run on Windows. Do not select paid
+runners or upload Actions caches or artifacts. Preserve trusted PR conditions.
+Only manual local-provider QA may target a separately enabled, guarded machine.
+See [Windows releases](docs/windows-release.md) for signing and runner policy.
 
 ```powershell
 cd frontend

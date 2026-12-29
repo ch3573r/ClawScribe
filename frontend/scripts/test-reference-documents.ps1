@@ -1,9 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if ([string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-    $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER -or
-    $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER) {
-    throw 'Document tests require the designated local runner.'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+    throw 'This check requires a GitHub-hosted runner.'
 }
 $sourceRoot = (Resolve-Path (Join-Path $PSScriptRoot '../src-tauri/src/knowledge/documents')).Path.Replace('\', '/')
 $testRoot = Join-Path $env:RUNNER_TEMP "clawscribe-document-tests-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"

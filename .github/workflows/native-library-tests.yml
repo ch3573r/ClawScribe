@@ -4,15 +4,7 @@ name: Native library tests
 # half (build-windows-release.ps1 -CheckOnly -NativeOnly: the same staging and the
 # same required test groups) for trusted pull request heads and pushes to main.
 # The release candidate workflow covers release/** branches.
-# Everything runs on the designated local runner with its persistent,
-# size-bounded build caches; there are no hosted runners and no Actions caches.
-#
-# The runner's pinned toolchain (Rust, LLVM, Vulkan SDK and loader) is verified,
-# never installed or replaced by a pull request or push. Only a manual run with
-# provision-toolchain may install what is missing. The frontend assets that the
-# native build embeds are rebuilt from the checked-out commit on every run. The
-# job holds read-only repository access and publishes, tags and uploads nothing.
-#
+# Each VM provisions the pinned toolchain. No remote build cache or artifact uploads.
 # A merge usually leaves main with exactly the tree its pull request tested. The
 # push run then links that result instead of repeating the suite.
 on:
@@ -44,10 +36,6 @@ on:
         description: 'Exact reviewed commit SHA to test'
         type: string
         default: ''
-      provision-toolchain:
-        description: 'Install a missing or different pinned toolchain on the runner (owner-started provisioning only)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -71,22 +59,19 @@ jobs:
   native-library-tests:
     name: Native library tests
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) && !startsWith(github.head_ref, 'release/')) }}
-    runs-on: [self-hosted, Windows, X64, clawscribe]
-    timeout-minutes: 90
+    runs-on: windows-2025
+    timeout-minutes: 180
     steps:
-      - name: Require the designated local build machine
+      - name: Check hosted runner and repository visibility
         id: verify_runner
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BUILD_REF: ${{ inputs['build-ref'] }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
-              [string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-              $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER -or
-              $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
-            throw 'Builds require the local machine configured in CLAWSCRIBE_BUILD_RUNNER.'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
           }
           if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and $env:BUILD_REF -notmatch '^[0-9a-f]{40}$') {
             throw 'Manual native tests require an immutable reviewed commit SHA.'
@@ -97,7 +82,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs['build-ref'] || github.event.pull_request.head.sha || github.sha }}
-          clean: false
+          clean: true
           persist-credentials: false
 
       - name: Setup pnpm
@@ -131,24 +116,11 @@ jobs:
             core.info(run ? `Already tested: ${run}` : 'No passing pull request run for this tree.');
             core.setOutput('run', run);
 
-      # Rust, LLVM and the Vulkan SDK are the pins of the release workflow. A
-      # missing or different one fails here with what to provision.
       - name: Verify the pinned native toolchain
         id: toolchain
         if: ${{ steps.tested.outputs.run == '' }}
-        env:
-          PROVISION: ${{ github.event_name == 'workflow_dispatch' && inputs['provision-toolchain'] }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ($env:PROVISION -eq 'true') {
-            ./frontend/scripts/ensure-native-toolchain.ps1 -Provision -AllowMissingVulkanSdk
-          } else {
-            ./frontend/scripts/ensure-native-toolchain.ps1
-          }
+        run: ./frontend/scripts/ensure-native-toolchain.ps1 -Provision -AllowMissingVulkanSdk
 
-      # Reached only by a manual provisioning run on a runner without the SDK. It
-      # stages the SDK in its own per-version folder, so a later run finds it by
-      # content, and never overwrites the runner's own VULKAN_SDK.
       - name: Stage the pinned Vulkan SDK
         if: ${{ steps.toolchain.outputs.vulkan_sdk == 'missing' }}
         uses: ./.github/actions/vulkan-sdk
@@ -156,19 +128,9 @@ jobs:
           version: 1.4.309.0
           install-missing: 'true'
 
-      # Probes for a loadable vulkan-1.dll. Only a manual provisioning run may
-      # install the SDK's signed runtime, and only when the loader is missing.
       - name: Verify the Vulkan loader
         if: ${{ steps.tested.outputs.run == '' }}
-        env:
-          PROVISION: ${{ github.event_name == 'workflow_dispatch' && inputs['provision-toolchain'] }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ($env:PROVISION -eq 'true') {
-            ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
-          } else {
-            ./frontend/scripts/ensure-windows-vulkan-runtime.ps1
-          }
+        run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
 
       - name: Remove host-tuned Whisper build caches
         if: ${{ steps.tested.outputs.run == '' }}
@@ -217,7 +179,7 @@ jobs:
             '',
             "**Commit:** $(git rev-parse HEAD)",
             '',
-            '- Designated local runner identity verified',
+            '- Public repository and hosted runner verified',
             '- Pinned toolchain verified (Rust, LLVM, Vulkan SDK and loader)',
             '- Frontend assets rebuilt from this commit before the native build',
             '- Locked native check and unoptimized library tests with debug assertions passed, including the self-test fixtures (migrate, import, loopback summary, reopen)',

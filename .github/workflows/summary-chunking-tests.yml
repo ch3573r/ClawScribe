@@ -35,22 +35,6 @@ on:
         description: 'Run the fixed public synthetic answer corpus with the pinned local provider'
         type: boolean
         default: false
-      inspect-runner-storage:
-        description: 'Inspect local generated build storage without running tests'
-        type: boolean
-        default: false
-      prune-generated-caches:
-        description: 'Remove only Rust incremental and Next.js caches before inspection'
-        type: boolean
-        default: false
-      prune-debug-build:
-        description: 'Remove the regenerable Rust debug build tree before inspection'
-        type: boolean
-        default: false
-      compress-release-dependencies:
-        description: 'Compress regular Rust release .rlib/.rmeta files without deleting them'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -65,23 +49,23 @@ concurrency:
 
 jobs:
   chunking:
-    runs-on: [self-hosted, Windows, X64, clawscribe]
-    timeout-minutes: ${{ inputs.knowledge && 60 || 5 }}
+    runs-on: windows-2025
+    timeout-minutes: ${{ inputs.knowledge && 180 || 5 }}
     steps:
-      - name: Require the designated local build machine
+      - name: Check hosted runner and repository visibility
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           KNOWLEDGE: ${{ inputs.knowledge }}
           BUILD_REF: ${{ inputs['build-ref'] }}
           ANSWER_ACCEPTANCE: ${{ inputs['answer-acceptance'] }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
-              [string]::IsNullOrWhiteSpace($env:EXPECTED_BUILD_RUNNER) -or
-              $env:RUNNER_NAME -ine $env:EXPECTED_BUILD_RUNNER -or
-              $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
-            throw 'Builds require the local machine configured in CLAWSCRIBE_BUILD_RUNNER.'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
+          }
+          if ($env:ANSWER_ACCEPTANCE -eq 'true' -and '${{ vars.CLAWSCRIBE_LOCAL_QA == 'true' }}' -ne 'true') {
+            throw 'Local provider evaluation requires a separately configured manual QA runner.'
           }
           if ($env:KNOWLEDGE -eq 'true' -and $env:BUILD_REF -notmatch '^[0-9a-f]{40}$') {
             throw 'An immutable reviewed commit SHA is required.'
@@ -89,91 +73,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.knowledge && inputs['build-ref'] || github.sha }}
-          clean: false
+          clean: true
           persist-credentials: false
-      - name: Inspect generated build storage
-        if: ${{ inputs['inspect-runner-storage'] }}
-        env:
-          PRUNE_GENERATED_CACHES: ${{ inputs['prune-generated-caches'] }}
-          PRUNE_DEBUG_BUILD: ${{ inputs['prune-debug-build'] }}
-          COMPRESS_RELEASE_DEPENDENCIES: ${{ inputs['compress-release-dependencies'] }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $workspace = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
-          $prune = @()
-          if ($env:PRUNE_DEBUG_BUILD -eq 'true') { $prune += 'target/debug' }
-          if ($env:PRUNE_GENERATED_CACHES -eq 'true') { $prune += @('target/debug/incremental', 'frontend/.next/cache') }
-          if ($prune.Count -gt 0) {
-            $prefix = $workspace.TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
-            foreach ($relative in $prune) {
-              $candidate = Join-Path $workspace $relative
-              if (Test-Path -LiteralPath $candidate -PathType Container) {
-                $resolved = (Resolve-Path -LiteralPath $candidate).Path
-                if (-not $resolved.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Cache is outside the workspace.' }
-                $entry = Get-Item -LiteralPath $resolved
-                while ($null -ne $entry) {
-                  if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Cache path contains a link.' }
-                  $entry = $entry.Parent
-                }
-                if (Get-ChildItem -LiteralPath $resolved -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }) { throw 'Cache contains a link.' }
-                Remove-Item -LiteralPath $resolved -Recurse -Force
-                Write-Host "Removed regenerable cache: $relative"
-              }
-            }
-          }
-          if ($env:COMPRESS_RELEASE_DEPENDENCIES -eq 'true') {
-            $candidate = Join-Path $workspace 'target/release/deps'
-            $resolved = (Resolve-Path -LiteralPath $candidate).Path
-            $prefix = $workspace.TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
-            if (-not $resolved.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Dependencies are outside the workspace.' }
-            $entry = Get-Item -LiteralPath $resolved
-            while ($null -ne $entry) {
-              if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Dependency path contains a link.' }
-              $entry = $entry.Parent
-            }
-            $files = @(Get-ChildItem -LiteralPath $resolved -File | Where-Object { $_.Extension -in @('.rlib', '.rmeta') })
-            if ($files | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }) { throw 'Dependency file is a link.' }
-            $compact = Join-Path $env:SystemRoot 'System32/compact.exe'
-            for ($offset = 0; $offset -lt $files.Count; $offset += 32) {
-              $last = [Math]::Min($offset + 31, $files.Count - 1)
-              $batch = @($files[$offset..$last] | ForEach-Object FullName)
-              & $compact /C /I /Q @batch | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw 'Generated dependency compression failed.' }
-            }
-            Write-Host "Compressed $($files.Count) regular Rust release dependency files without deletion."
-          }
-          $drive = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($workspace).Substring(0, 1))
-          Write-Host "Workspace volume: free=$($drive.Free) used=$($drive.Used) bytes"
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { Write-Host "Volume $($_.Name): free=$($_.Free) used=$($_.Used) bytes" }
-          $debug = Join-Path $workspace 'target/debug'
-          if (Test-Path -LiteralPath $debug -PathType Container) {
-            Get-ChildItem -LiteralPath $debug -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint } | ForEach-Object {
-              Write-Host "Debug link: $([System.IO.Path]::GetRelativePath($debug, $_.FullName))"
-            }
-          }
-          foreach ($relative in @('target/debug', 'target/release', 'frontend/src-tauri/target/debug', 'frontend/src-tauri/target/release', 'frontend/node_modules', 'frontend/.next')) {
-            $directory = Join-Path $workspace $relative
-            if (Test-Path -LiteralPath $directory -PathType Container) {
-              foreach ($entry in Get-ChildItem -LiteralPath $directory -Directory) {
-                $bytes = (Get-ChildItem -LiteralPath $entry.FullName -File -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-                Write-Host "$relative/$($entry.Name): $bytes bytes"
-              }
-              $bytes = (Get-ChildItem -LiteralPath $directory -File | Measure-Object Length -Sum).Sum
-              Write-Host "$relative root files: $bytes bytes"
-            }
-          }
-          $dependencies = Join-Path $workspace 'target/release/deps'
-          if (Test-Path -LiteralPath $dependencies -PathType Container) {
-            Get-ChildItem -LiteralPath $dependencies -File | Sort-Object Length -Descending | Select-Object -First 20 | ForEach-Object {
-              Write-Host "Release dependency $($_.Name): $($_.Length) bytes, modified $($_.LastWriteTimeUtc.ToString('o'))"
-            }
-          }
       - uses: dtolnay/rust-toolchain@1.99.0
-        if: ${{ !inputs.knowledge && !inputs['inspect-runner-storage'] && !inputs['answer-acceptance'] }}
+        if: ${{ !inputs.knowledge && !inputs['answer-acceptance'] }}
         with:
           targets: x86_64-pc-windows-msvc
       - name: Compile production chunker and its unit tests without desktop dependencies
-        if: ${{ !inputs.knowledge && !inputs['inspect-runner-storage'] && !inputs['answer-acceptance'] }}
+        if: ${{ !inputs.knowledge && !inputs['answer-acceptance'] }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -181,7 +88,7 @@ jobs:
           rustc --version
           rustc --edition=2021 --test frontend/src-tauri/src/summary/chunking.rs -o $testExe
       - name: Verify source coverage, Unicode, overlap, and token budgets
-        if: ${{ !inputs.knowledge && !inputs['inspect-runner-storage'] && !inputs['answer-acceptance'] }}
+        if: ${{ !inputs.knowledge && !inputs['answer-acceptance'] }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -191,16 +98,41 @@ jobs:
         with:
           python-version: '3.11'
           cache: ''
+      - if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        run: ./frontend/scripts/ensure-native-toolchain.ps1 -Provision -AllowMissingVulkanSdk
       - name: Use the pinned Vulkan SDK
         if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
         uses: ./.github/actions/vulkan-sdk
         with:
           version: 1.4.309.0
           install-missing: 'true'
+      - if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
+      - uses: pnpm/action-setup@v4
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-node@v4
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        with:
+          node-version: '24.21.0'
+      - name: Prepare embedded assets and external binaries
+        if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./frontend/scripts/configure-windows-portability.ps1
+          cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path frontend/src-tauri/binaries | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/llama-helper.exe frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe -Force
+          ./frontend/scripts/stage-codex-runtime.ps1 -TauriRoot frontend/src-tauri
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
       - name: Run knowledge validation
         if: ${{ inputs.knowledge && !inputs['answer-acceptance'] }}
         env:
-          EXPECTED_BUILD_RUNNER: ${{ vars.CLAWSCRIBE_BUILD_RUNNER }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           RUN_ACCEPTANCE: ${{ inputs.acceptance }}
           FULL_SUITE: ${{ inputs['full-suite'] }}
           CONVERSATION_ONLY: ${{ inputs['conversation-only'] }}
@@ -212,7 +144,7 @@ jobs:
 
   # Keep this local-provider job explicitly restricted to manual dispatch.
   answer-qa:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.knowledge && inputs['answer-acceptance'] }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.knowledge && inputs['answer-acceptance'] && vars.CLAWSCRIBE_LOCAL_QA == 'true' }}
     runs-on: [self-hosted, Windows, X64, clawscribe]
     timeout-minutes: 240
     permissions:
@@ -232,7 +164,7 @@ jobs:
               $env:COMPUTERNAME -ine $env:EXPECTED_BUILD_RUNNER) {
             throw 'Validation requires the designated local runner.'
           }
-          if ($env:BUILD_REF -notmatch '^[0-9a-f]{40}$' -or $env:GITHUB_REPOSITORY -ne 'ch3573r/ClawScribe') {
+          if ($env:BUILD_REF -notmatch '^[0-9a-f]{40}$' -or $env:GITHUB_REPOSITORY -notin @('ch3573r/ClawScribe','Rismondo-Net/ClawScribe')) {
             throw 'An immutable reviewed repository commit is required.'
           }
       - uses: actions/checkout@v4
