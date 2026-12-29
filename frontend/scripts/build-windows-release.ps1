@@ -164,20 +164,7 @@ if ($CheckOnly) {
     exit 0
 }
 
-node (Join-Path $PSScriptRoot "collect-notices.mjs")
-if ($LASTEXITCODE -ne 0) { throw "Could not gather dependency notices." }
-$noticeFolder = Join-Path $frontendRoot "../licenses"
-$sourcePackage = Join-Path $noticeFolder 'encoder-source.tar'
-Assert-File $sourcePackage "Build the encoder with frontend/scripts/build-encoder.sh in MSYS2 before packaging."
-$expected = & tar -xOf $sourcePackage ./encoder.sha256
-if ($LASTEXITCODE -ne 0 -or $expected -notmatch '^([a-f0-9]{64})  ffmpeg\.exe$') {
-    throw "Invalid encoder source archive."
-}
-$encoder = Join-Path $tauriRoot "binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
-$env:CLAWSCRIBE_SOURCE_ENCODER = "1"
-if ((Get-FileHash -LiteralPath $encoder -Algorithm SHA256).Hash -ne $Matches[1]) {
-    throw "The encoder does not match the included source archive."
-}
+& (Join-Path $PSScriptRoot "prepare-release-resources.ps1")
 
 pnpm exec tsc --noEmit
 if ($LASTEXITCODE -ne 0) { throw "Frontend typecheck failed." }

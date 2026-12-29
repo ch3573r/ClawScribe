@@ -443,6 +443,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
+          ./scripts/prepare-release-resources.ps1
           $releaseConfig = (Resolve-Path -LiteralPath "src-tauri/tauri.windows-release.conf.json").Path
           if ($features) {
             pnpm exec tauri build --config $releaseConfig --no-bundle -- --locked --features $features
