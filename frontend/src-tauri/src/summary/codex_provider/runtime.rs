@@ -13,7 +13,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const SOURCE_SHA256: &str = "c48d07b46034d2b0a6c091227993c50e19c389680169244d0dcbb96c4ebc429f";
+const SOURCE_SHA256: &str = "a268036769577a16341c3adfa83671ad659d18e955f8293ef803ef8ada7774ed";
 const MAX_DOWNLOAD: u64 = 220 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 600 * 1024 * 1024;
 const UNSUPPORTED: &str = "The Codex runtime requires Windows x64.";
@@ -32,8 +32,42 @@ struct Pin {
 const FILES: &[Pin] = &[
     Pin {
         path: "bin/codex.exe",
-        size: 382_529_840,
+        size: 412_357_936,
         sha256: CODEX_RUNTIME_SHA256,
+    },
+    Pin {
+        path: "bin/codex-code-mode-host.exe",
+        size: 68_006_704,
+        sha256: "117cfe4509a3f0510c40962d47e8032203caf97e3406a9d516306e92118e8936",
+    },
+    Pin {
+        path: "codex-resources/codex-command-runner.exe",
+        size: 2_296_624,
+        sha256: "5433b855171d9ee40a76636640fb85a8f036617b63326abfee1a0ad0278a8039",
+    },
+    Pin {
+        path: "codex-resources/codex-windows-sandbox-setup.exe",
+        size: 8_790_320,
+        sha256: "21a047337c2225f5918a37814502984e69df983a3882f740da3787b9a381ca5d",
+    },
+    Pin {
+        path: "codex-path/rg.exe",
+        size: 4_074_496,
+        sha256: "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
+    },
+    Pin {
+        path: "codex-package.json",
+        size: 206,
+        sha256: "a43612822644c6a5cad5b18f870bea80be50bc0033eb1e8046ccf4f072d54884",
+    },
+];
+
+const PREVIOUS_VERSION: &str = "0.169.0";
+const PREVIOUS_FILES: &[Pin] = &[
+    Pin {
+        path: "bin/codex.exe",
+        size: 382_529_840,
+        sha256: "ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0",
     },
     Pin {
         path: "bin/codex-code-mode-host.exe",
@@ -85,7 +119,7 @@ impl Source {
                 if !cfg!(all(windows, target_arch = "x86_64")) {
                     return Err(UNSUPPORTED.to_string());
                 }
-                let managed = local_data.map(|dir| target_dir(&managed_root(&dir)));
+                let managed = local_data.map(|dir| dir.join("codex-runtime"));
                 resolve_installed(managed).ok_or_else(|| CODEX_APP_SERVER_MISSING.to_string())
             }
             #[cfg(test)]
@@ -187,7 +221,7 @@ fn candidate_roots(prefixes: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn resolve_installed(managed: Option<PathBuf>) -> Option<Verified> {
-    if let Some(verified) = managed.and_then(resolve_managed) {
+    if let Some(verified) = managed.and_then(|base| managed_installation(&base)) {
         return Some(verified);
     }
     #[cfg(windows)]
@@ -227,23 +261,62 @@ fn package_version(binary: &Path) -> Result<Option<String>, ()> {
     let package: serde_json::Value = serde_json::from_reader(file.take(4096)).map_err(|_| ())?;
     let version = semver::Version::parse(package["version"].as_str().ok_or(())?).map_err(|_| ())?;
     if package["target"] != CODEX_RUNTIME_TARGET
-        || version < semver::Version::parse(CODEX_RUNTIME_VERSION).unwrap()
+        || version < semver::Version::parse("0.169.0").unwrap()
     {
         return Err(());
     }
     Ok(Some(version.to_string()))
 }
 
-fn resolve_managed(managed: PathBuf) -> Option<Verified> {
+fn managed_installation(base: &Path) -> Option<Verified> {
+    resolve_managed(
+        target_dir(&base.join(CODEX_RUNTIME_VERSION)),
+        FILES,
+        CODEX_RUNTIME_VERSION,
+    )
+    .or_else(|| {
+        resolve_managed(
+            target_dir(&base.join(PREVIOUS_VERSION)),
+            PREVIOUS_FILES,
+            PREVIOUS_VERSION,
+        )
+    })
+}
+
+pub(crate) fn maintenance(
+    local_data: &Path,
+    quick: bool,
+) -> Option<crate::summary::cli_install::Maintenance> {
+    let base = local_data.join("codex-runtime");
+    if !local_directory(&base) {
+        return None;
+    }
+    // The automatic notice only needs version directory hints. A manual
+    // review and every execution still require all pinned files to verify.
+    let installed = if quick {
+        [CODEX_RUNTIME_VERSION, PREVIOUS_VERSION]
+            .into_iter()
+            .find(|version| local_directory(&base.join(version)))
+            .map(str::to_owned)
+    } else {
+        managed_installation(&base).and_then(|v| v.version)
+    };
+    let exists = [CODEX_RUNTIME_VERSION, PREVIOUS_VERSION]
+        .iter()
+        .any(|version| local_directory(&base.join(version)));
+    crate::summary::cli_install::Maintenance::new("codex", CODEX_RUNTIME_VERSION, installed, exists)
+}
+
+fn resolve_managed(managed: PathBuf, pins: &[Pin], version: &str) -> Option<Verified> {
     // ClawScribe owns this versioned directory. Hold the verified files read-only
     // for the process lifetime, so repeat model and account checks skip ~500 MB.
     static CACHE: std::sync::Mutex<Option<Verified>> = std::sync::Mutex::new(None);
     let mut slot = CACHE.lock().ok()?;
     if let Some(cached) = slot
         .as_ref()
-        .filter(|v| v.binary == managed.join(FILES[0].path))
+        .filter(|v| v.binary == managed.join(pins[0].path))
     {
-        if let Some(handles) = reopen_locked(&managed, cached) {
+        if let Some(handles) = reopen_locked(&managed, cached, pins) {
             return Some(Verified {
                 binary: cached.binary.clone(),
                 kind: cached.kind,
@@ -252,19 +325,29 @@ fn resolve_managed(managed: PathBuf) -> Option<Verified> {
             });
         }
     }
-    *slot = discover(vec![], Some(managed.clone()), FILES);
+    let mut verified = discover(vec![], Some(managed.clone()), pins).or_else(|| {
+        if slot
+            .as_ref()
+            .is_some_and(|v| v.binary == managed.join(pins[0].path))
+        {
+            *slot = None;
+        }
+        None
+    })?;
+    verified.version = Some(version.to_owned());
+    *slot = Some(verified);
     let cached = slot.as_ref()?;
     Some(Verified {
         binary: cached.binary.clone(),
         kind: cached.kind,
         version: cached.version.clone(),
-        _files: reopen_locked(&managed, cached)?,
+        _files: reopen_locked(&managed, cached, pins)?,
     })
 }
 
-fn reopen_locked(managed: &Path, cached: &Verified) -> Option<Vec<File>> {
+fn reopen_locked(managed: &Path, cached: &Verified, pins: &[Pin]) -> Option<Vec<File>> {
     let mut handles = Vec::new();
-    for (pin, original) in FILES.iter().zip(&cached._files) {
+    for (pin, original) in pins.iter().zip(&cached._files) {
         let reopened = open_local_file(&managed.join(pin.path))?;
         #[cfg(windows)]
         if !crate::summary::cli_install::same_file(original, &reopened) {
@@ -454,7 +537,11 @@ pub(super) fn install(local_data: PathBuf) -> Result<(), String> {
     }
     let destination = managed_root(&local_data);
     // Settings may have been open while another installation finished.
-    if resolve_installed(Some(target_dir(&destination))).is_some() {
+    if resolve_managed(target_dir(&destination), FILES, CODEX_RUNTIME_VERSION).is_some()
+        || (!destination.exists()
+            && !destination.with_file_name(PREVIOUS_VERSION).exists()
+            && resolve_installed(None).is_some())
+    {
         return Ok(());
     }
     let parent = destination.parent().ok_or(STORAGE_ERROR)?;
@@ -621,6 +708,74 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"abc").unwrap();
         }
+    }
+
+    #[test]
+    fn startup_hints_never_authorize_an_incomplete_codex_installation() {
+        let data = tempfile::tempdir().unwrap();
+        let base = data.path().join("codex-runtime");
+        assert!(maintenance(data.path(), true).is_none());
+        fs::create_dir_all(base.join(PREVIOUS_VERSION)).unwrap();
+        let inventory =
+            |quick| serde_json::to_value(maintenance(data.path(), quick).unwrap()).unwrap();
+        let notice = inventory(true);
+        assert_eq!(notice["provider"], "codex");
+        assert_eq!(notice["installedVersion"], PREVIOUS_VERSION);
+        assert_eq!(notice["targetVersion"], CODEX_RUNTIME_VERSION);
+        assert_eq!(
+            inventory(false).get("installedVersion"),
+            Some(&serde_json::Value::Null)
+        );
+        fs::create_dir(base.join(CODEX_RUNTIME_VERSION)).unwrap();
+        assert_eq!(inventory(true)["installedVersion"], CODEX_RUNTIME_VERSION);
+        assert_eq!(
+            inventory(false).get("installedVersion"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn cached_previous_release_is_never_reported_as_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = target_dir(&dir.path().join(PREVIOUS_VERSION));
+        let current = target_dir(&dir.path().join(CODEX_RUNTIME_VERSION));
+        fixture(&previous);
+        let pins = pins();
+        assert_eq!(
+            resolve_managed(previous.clone(), &pins, PREVIOUS_VERSION)
+                .unwrap()
+                .version
+                .as_deref(),
+            Some(PREVIOUS_VERSION)
+        );
+        assert!(resolve_managed(current.clone(), &pins, CODEX_RUNTIME_VERSION).is_none());
+        assert!(resolve_managed(previous, &pins, PREVIOUS_VERSION).is_some());
+        fixture(&current);
+        assert_eq!(
+            resolve_managed(current, &pins, CODEX_RUNTIME_VERSION)
+                .unwrap()
+                .version
+                .as_deref(),
+            Some(CODEX_RUNTIME_VERSION)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires downloaded provider fixtures; no CLI is launched"]
+    fn verify_release_cli_fixtures_codex_archive_and_payload() {
+        let dir = PathBuf::from(std::env::var_os("CLAWSCRIBE_CLI_FIXTURES").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let target = target_dir(temp.path());
+        let mut archive = tempfile::tempfile().unwrap();
+        store_download(
+            File::open(dir.join("codex.tgz")).unwrap(),
+            &mut archive,
+            MAX_DOWNLOAD,
+            SOURCE_SHA256,
+        )
+        .unwrap();
+        extract(archive, &target, FILES).unwrap();
+        assert!(verify(&target, FILES).is_some());
     }
 
     #[test]

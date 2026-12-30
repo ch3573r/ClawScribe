@@ -878,16 +878,27 @@ test('compatible provider stays read-only after a failed load, then hydrates on 
   assert.equal(app.calls.filter(([command]) => command === 'api_save_custom_openai_config').length, 0);
 });
 
-test('Codex sign-out remains available for an unknown authentication status', async t => {
-  const app = modalHarness({ provider: 'codex', responses: {
-    codex_check_installation: { found: true, authStatus: 'future-account-type' },
-    codex_list_models: [],
-  } });
-  t.after(() => app.hooks.unmount());
-  app.render();
-  await flush();
-  const signOut = nodes(app.render()).find(node => node.type === 'button' && text(node) === 'Sign out');
-  assert.equal(signOut.props.disabled, false);
+test('Codex distinguishes failed account checks, optional auth and future signed-in account types', async () => {
+  for (const [authStatus, status, canSignOut] of [
+    ['unknown: check failed', 'Could not verify Codex sign-in', false],
+    ['app-server unavailable: check failed', 'Could not verify Codex sign-in', false],
+    ['not-required', 'Runtime found', false],
+    ['future-account-type', 'Runtime found', true],
+  ]) {
+    const app = modalHarness({ provider: 'codex', responses: {
+      codex_check_installation: { found: true, authStatus },
+      codex_list_models: [],
+    } });
+    try {
+      app.render();
+      await flush();
+      const view = app.render();
+      assert.ok(text(view).includes(status), authStatus);
+      const signOut = nodes(view).find(node => node.type === 'button' && text(node) === 'Sign out');
+      if (canSignOut) assert.equal(signOut?.props.disabled, false, authStatus);
+      else assert.equal(signOut, undefined, authStatus);
+    } finally { app.hooks.unmount(); }
+  }
 });
 
 test('installed Ollama models are buttons and a second model can be pulled with Enter', async t => {

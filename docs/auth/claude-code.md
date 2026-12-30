@@ -11,23 +11,25 @@ to its service; this provider is not offline inference.
 1. Choose **Claude Code** in Summary settings. Use an existing installation or
    choose **Install Claude Code** on Windows x64 to download the verified
    Anthropic executable into ClawScribe’s local tools folder.
-2. Run the sign-in command shown in Settings and complete sign-in in Claude Code.
-3. In ClawScribe Summary settings, choose **Claude Code** and **Check again**.
+2. For a managed copy, choose **Sign in with Claude Code**. ClawScribe opens
+   `claude auth login` in a separate window and checks status after it finishes.
+3. For an external installation, run `claude auth login` in a terminal and
+   select **Check again**.
 4. When ready, choose **Sonnet** (default), **Opus**, or **Haiku**. Claude Code
    resolves these aliases for your account. Save settings before generating notes
    or chat.
 
-ClawScribe does not bundle Claude Code. It does
-not implement sign-in, read Claude credential files or the keychain, accept a
-Claude token, or use the Claude Agent SDK. Authentication stays with the user's
-Claude Code installation. This integration is not endorsed by Anthropic.
+Claude Code handles credentials. ClawScribe never asks for a Claude token or
+reads Claude credential files or the keychain. It downloads the optional CLI
+separately. See [Provider updates](provider-updates.md) for updates and repairs.
+This integration is not endorsed by Anthropic.
 
 ## Program discovery and status
 
 The program is found through `PATH`, respecting supported Windows `PATHEXT`
 executable/shim extensions in order, then the native installer location
 `%USERPROFILE%\.local\bin\claude.exe` on Windows or `~/.local/bin/claude` on macOS
-and Linux. Empty and relative PATH entries are skipped to avoid launching a
+and Linux. ClawScribe then checks its verified managed copies. Empty and relative PATH entries are skipped to avoid launching a
 program from an incidental working directory. Under
 **Advanced → Program path**, the full path to an existing program overrides
 discovery. Windows accepts `.exe`, `.com`, `.cmd`, and `.bat` files; macOS and
@@ -94,6 +96,5 @@ these files or settings.
   other errors use fixed sanitized messages. CLI output and meeting text are
   never added to diagnostic messages or logs. Output buffers have finite limits.
 
-ClawScribe does not bypass Claude plan limits. To repair sign-in, run
-`claude auth login` yourself, then check again. The CLI protocol and wording can
-change; an unknown status is an error rather than assumed readiness.
+ClawScribe does not bypass Claude plan limits. To repair sign-in, repeat the
+sign-in step for your installation. An unknown status shows a check error.

@@ -10,14 +10,17 @@ macOS and Linux until sign-in and profile isolation can be verified there.
 
 1. Choose **Antigravity** under Advanced providers in **Settings → Summary**.
 2. Use an existing CLI or choose **Install Antigravity** to download a verified
-   copy from Google on Windows x64. Complete Google sign-in in the CLI.
-3. Choose **Check again**, then **Use Antigravity** when it reports **Ready**.
+   copy from Google on Windows x64. See [Provider updates](provider-updates.md).
+3. For a managed copy, choose **Sign in with Google**. ClawScribe opens
+   `agy login` with the same temporary profile setup as the usage check and
+   checks status when it finishes. For a system installation, run `agy` in a
+   terminal and choose **Check again**. Choose **Use Antigravity** when ready.
 4. Leave **Model ID** empty for the CLI's default model or enter a known model ID.
 
 Set **Advanced → Program path** to the direct executable. With the path blank,
 ClawScribe searches absolute local `PATH` entries followed by the user's
-`.local/bin` directory and the managed tools folder. Choose `agy.exe`. Use the direct path if the installation
-is reached through a link.
+`.local/bin` directory, `%LOCALAPPDATA%/agy/bin` and the managed tools folder.
+Choose `agy.exe`. Use the direct path if the installation is reached through a link.
 
 ## Observed with Windows agy 1.5.16
 

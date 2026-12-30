@@ -682,7 +682,7 @@ impl ClaudeCodeProvider {
                 .map_err(|_| map_error(&String::from_utf8_lossy(&auth.stderr)))?;
             let status = parse_auth_status(&value, version)?;
             if matches!(status, ClaudeCodeStatus::NotSignedIn)
-                && super::cli_install::CLAUDE.path().as_ref() == Some(&program)
+                && super::cli_install::CLAUDE.is_managed(&program)
             {
                 return Ok(ClaudeCodeStatus::ManagedSignIn);
             }

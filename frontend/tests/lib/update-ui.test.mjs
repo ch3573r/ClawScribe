@@ -108,6 +108,7 @@ test('automatic checks keep running in the tray, change channel and stop when di
       loadAutoUpdateCheckEnabled: () => initialPreference.promise,
     },
     './UpdateDialog': { UpdateDialog: () => null },
+    './ProviderUpdates': { ProviderUpdates: () => null },
     './UpdateNotification': { showUpdateNotification: info => notifications.push(info) },
     sonner: { toast: { dismiss() {} } },
   });

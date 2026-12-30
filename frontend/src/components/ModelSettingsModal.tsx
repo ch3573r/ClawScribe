@@ -111,6 +111,20 @@ export function ModelSettingsModal({
   };
   const currentOptions = options[provider] ?? [];
 
+  const cli = provider === 'claude-code' ? 'claude'
+    : provider === 'codex' || (provider === 'antigravity' && antigravityAvailable) ? provider : null;
+  useEffect(() => {
+    if (!cli || typeof window === 'undefined') return;
+    const updated = (event: Event) => {
+      if ((event as CustomEvent).detail !== cli) return;
+      if (cli === 'codex') void codex.recheck();
+      else if (cli === 'claude') void claudeCode.refresh();
+      else void antigravity.check();
+    };
+    window.addEventListener('managed-provider-updated', updated);
+    return () => window.removeEventListener('managed-provider-updated', updated);
+  }, [cli, codex.recheck, claudeCode.refresh, antigravity.check]);
+
   useEffect(() => {
     if (skipInitialFetch) return;
     let current = true;
@@ -352,6 +366,8 @@ export function ModelSettingsModal({
       {advancedOpen && view.advanced}
     </div>}
     <SettingsFooter actions={<>
+      {cli && <Button type="button" variant="ghost" size="sm" disabled={busy || view.checking}
+        onClick={() => window.dispatchEvent(new Event('review-provider-updates'))}>Provider updates</Button>}
       {view.advanced && <Button type="button" variant="ghost" size="sm" aria-expanded={advancedOpen} aria-controls="summary-provider-advanced"
         onClick={() => setAdvancedProvider(advancedOpen ? null : provider)}>Advanced</Button>}
       {view.check && <Button type="button" variant="ghost" size="sm" disabled={busy || view.checking || view.checkDisabled}

@@ -356,8 +356,16 @@ generate local notes automatically. Regenerating a summary keeps the saved
 notes readable. If translation fails, review the saved English draft and use
 **Retry translation** to translate that draft.
 
-**Claude Code** uses your Claude subscription. Follow the sign-in command
-shown in Settings. Claude Code manages its own credentials.
+On Windows x64, open **Settings → About → Provider updates** to check, update
+or repair copies of Codex, Claude Code and Antigravity installed by ClawScribe.
+With automatic update checks enabled, a startup notification offers **Review**
+when a managed tool needs attention. Checks use the versions approved for your
+ClawScribe release. Downloads require a click. Existing system installations
+keep their own updater. See [Provider updates](docs/auth/provider-updates.md).
+
+**Claude Code** uses your Claude subscription. Choose **Sign in with Claude Code**
+for a managed copy or run the sign-in command shown for a system installation.
+Claude Code manages its own credentials.
 It supports text summaries and
 meeting chat with tools disabled. Choose Sonnet (default), Opus, or Haiku. The
 CLI aliases use a bounded context budget. Prompts travel through stdin
@@ -367,7 +375,8 @@ Windows command shims and the optional Program path setting.
 
 **Antigravity** on Windows uses your existing CLI installation and Google sign-in to
 generate manual meeting summaries and chat replies with Gemini. Find it under
-Advanced providers in Summary settings. ClawScribe checks sign-in and uses the
+Advanced providers in Summary settings. For a managed copy, choose **Sign in
+with Google**. ClawScribe checks sign-in and uses the
 CLI's default model unless you enter a model ID.
 [Antigravity setup and limitations](docs/auth/antigravity.md)
 

@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { updateService, type UpdateChannel, type UpdateSnapshot } from '@/services/updateService';
 import { UpdateDialog } from './UpdateDialog';
+import { ProviderUpdates } from './ProviderUpdates';
 import { showUpdateNotification } from './UpdateNotification';
 import { toast } from 'sonner';
 import { AUTO_UPDATE_CHECK_CHANGED_EVENT, getAutoUpdateCheckEnabled, loadAutoUpdateCheckEnabled } from '@/lib/updatePreferences';
@@ -87,6 +88,7 @@ export function UpdateCheckProvider({ children }: { children: React.ReactNode })
     <UpdateCheckContext.Provider value={{ ...snapshot, checkForUpdates, setChannel, showUpdateDialog: handleShowDialog }}>
       {children}
       <UpdateDialog open={showDialog} onOpenChange={setShowDialog} />
+      <ProviderUpdates automatic={autoCheck} />
     </UpdateCheckContext.Provider>
   );
 }

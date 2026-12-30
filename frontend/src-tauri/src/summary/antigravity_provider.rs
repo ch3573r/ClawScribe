@@ -155,9 +155,7 @@ pub async fn antigravity_check_status<R: Runtime>(
     .map_err(|_| "Could not check Antigravity")?;
     Ok(match program {
         Ok(Some(path)) => match probe_status(|| Command::new(&path)).await {
-            AntigravityStatus::NotSignedIn { .. }
-                if super::cli_install::AGY.path().as_ref() == Some(&path) =>
-            {
+            AntigravityStatus::NotSignedIn { .. } if super::cli_install::AGY.is_managed(&path) => {
                 AntigravityStatus::ManagedSignIn
             }
             status => status,
@@ -234,7 +232,7 @@ fn resolve_program(config: &AntigravityConfig) -> Result<Option<PathBuf>, String
         .or_else(|| super::cli_install::AGY.installed()))
 }
 
-fn prepare_session(command: &mut Command, scratch: &Path) -> Result<(), String> {
+pub(super) fn prepare_session(command: &mut Command, scratch: &Path) -> Result<(), String> {
     prepare_session_with_environment(command, scratch, |name| std::env::var_os(name))
 }
 

@@ -1,4 +1,4 @@
-import { InstallProvider } from '@/components/model-settings/InstallProvider';
+import { InstallProvider, ManagedSignIn } from '@/components/model-settings/InstallProvider';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { CommitInputRow, CopyCommandRow } from '@/components/settings/summary-provider-parts';
@@ -98,7 +98,7 @@ export function AntigravitySettings({ state, model, disabled, commitModel }: {
     case 'not_installed':
       return <div className="p-5"><InstallProvider provider="antigravity" onInstalled={() => void state.check()} /></div>;
     case 'managed_sign_in':
-      return <CopyCommandRow id="antigravity-sign-in" title="Run in PowerShell to sign in" command={'& "$env:LOCALAPPDATA\\ClawScribe\\tools\\agy.exe"'} />;
+      return <ManagedSignIn onComplete={() => void state.check()} provider="antigravity" />;
     case 'not_signed_in':
       return <CopyCommandRow id="antigravity-sign-in" title="Sign-in command" command="agy"
         description="Open a terminal and run Antigravity to sign in, then choose Check again" />;

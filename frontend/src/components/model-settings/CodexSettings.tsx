@@ -178,11 +178,15 @@ export function useCodexSettings(active: boolean, preview: boolean, selected: st
   const configured = config.model || selected || DEFAULT_MODEL;
   const options = models.some(model => model.id === configured) ? models
     : [{ id: configured, displayName: configured, isDefault: false }, ...models];
-  const signedIn = !['', 'unauthenticated', 'not-required'].includes(runtime?.authStatus?.trim().toLowerCase() ?? '');
+  const auth = runtime?.authStatus?.trim().toLowerCase() ?? '';
+  const authError = auth.startsWith('unknown:') || auth.startsWith('app-server unavailable:');
+  const signedIn = !authError && !['', 'unauthenticated', 'not-required'].includes(auth);
   const loadMessage = ready ? null : load === 'error' ? LOAD_ERROR : 'Loading Codex settings…';
   const status: ProviderStatus = loadMessage ? { tone: load === 'error' ? 'error' : 'neutral', text: loadMessage }
     : busy ? { tone: 'neutral', text: 'Checking…' }
     : !runtime ? { tone: 'neutral', text: 'Not checked yet' }
+    : authError ? { tone: 'error', text: 'Could not verify Codex sign-in' }
+    : runtime.found && auth === 'unauthenticated' && !preview ? { tone: 'warning', text: 'Not signed in to Codex' }
     : runtime.found ? { tone: 'ok', text: 'Runtime found', meta: [runtime.version, runtime.planType].filter(Boolean).join(' · ') || undefined }
     : { tone: 'warning', text: 'Install Codex to continue' };
 
