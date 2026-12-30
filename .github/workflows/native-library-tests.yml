@@ -16,9 +16,13 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'frontend/scripts/portable-ggml.cmake'
+      - 'frontend/scripts/build-encoder.sh'
+      - 'scripts/verify-release-assets.mjs'
+      - '.github/actions/build-encoder/**'
       - 'frontend/scripts/*.ps1'
       - '!frontend/scripts/prepare-release-resources.ps1'
-      - '!frontend/scripts/read-encoder-hash.ps1'
       - '!frontend/scripts/test-packaged-acceptance.ps1'
       - 'frontend/scripts/*.mjs'
       - '.github/actions/vulkan-sdk/**'
@@ -54,6 +58,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Main can reuse an identical tested tree. Manual runs may target older scripts.
+  PARALLEL_HELPER_TESTS: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')) }}
 
 jobs:
   native-library-tests:
@@ -152,17 +158,34 @@ jobs:
         if: ${{ steps.tested.outputs.skip == '' }}
         run: ./frontend/scripts/limit-native-test-cache.ps1
 
+      - name: Restore signed Windows dependencies
+        id: dependencies
+        if: ${{ steps.tested.outputs.skip == '' }}
+        env:
+          WINDOWS_FEATURE: windows-gpu
+        run: |
+          # A manually selected historical commit can predate dependency reuse.
+          if (Test-Path frontend/scripts/restore-windows-dependencies.mjs) {
+            node frontend/scripts/restore-windows-dependencies.mjs
+          }
+
+      - name: Verify the restored encoder license, codecs and segmentation
+        if: ${{ steps.dependencies.outputs.encoder == 'true' }}
+        shell: bash
+        run: bash frontend/scripts/build-encoder.sh --verify-only
+
       - name: Build llama-helper sidecar
         if: ${{ steps.tested.outputs.skip == '' }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          . ./frontend/scripts/configure-windows-portability.ps1
-          "RUSTFLAGS=$env:RUSTFLAGS" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CMAKE_PROJECT_INCLUDE=$env:CMAKE_PROJECT_INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
-          New-Item -ItemType Directory -Force -Path frontend\src-tauri\binaries | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x86_64-pc-windows-msvc.exe -Force
+          if (Test-Path frontend/scripts/stage-llama-helper.ps1) {
+            ./frontend/scripts/stage-llama-helper.ps1 -Restored:('${{ steps.dependencies.outputs.helper }}' -eq 'true')
+          } else {
+            . ./frontend/scripts/configure-windows-portability.ps1
+            cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { throw 'Helper build failed.' }
+            New-Item -ItemType Directory -Force -Path frontend/src-tauri/binaries | Out-Null
+            Copy-Item target/x86_64-pc-windows-msvc/release/llama-helper.exe frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe -Force
+          }
 
       # The release preflight's native half: a clean rebuild of the embedded
       # frontend assets, locked cargo check, sidecar and runtime staging, then
@@ -178,7 +201,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cd frontend
-          .\scripts\build-windows-release.ps1 -Feature windows-gpu -CheckOnly -NativeOnly
+          $options = @{}
+          if ($env:PARALLEL_HELPER_TESTS -eq 'true') { $options.ParallelHelperTests = $true }
+          .\scripts\build-windows-release.ps1 -Feature windows-gpu -CheckOnly -NativeOnly @options
 
       - name: Trim stale test executables after the run
         if: ${{ always() && steps.verify_runner.outcome == 'success' && steps.checkout.outcome == 'success' && steps.tested.outputs.skip == '' }}
@@ -198,3 +223,33 @@ jobs:
             '- Locked native check and unoptimized library tests with debug assertions passed, including the self-test fixtures (migrate, import, loopback summary, reopen)',
             '- Installer builds and packaged-binary acceptance cover the optimized, LTO-linked executable. See docs/windows-release.md for live capture, speech models, provider and interface checks.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+  helper-tests:
+    name: Local summary helper tests
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) && !startsWith(github.head_ref, 'release/')) }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Check hosted runner and repository visibility
+        env:
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
+          }
+      - uses: actions/checkout@v4
+        if: ${{ env.PARALLEL_HELPER_TESTS == 'true' }}
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: true
+          persist-credentials: false
+      - name: Verify the helper toolchain
+        if: ${{ env.PARALLEL_HELPER_TESTS == 'true' }}
+        run: ./frontend/scripts/ensure-native-toolchain.ps1 -Provision -AllowMissingVulkanSdk
+      - name: Run helper tests from source
+        if: ${{ env.PARALLEL_HELPER_TESTS == 'true' }}
+        run: |
+          . ./frontend/scripts/configure-windows-portability.ps1
+          cargo test -p llama-helper --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "Local summary helper regression tests failed." }

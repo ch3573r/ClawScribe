@@ -45,5 +45,14 @@ module.exports = async function findTestedTree({ github, owner, repo, commit }) 
   });
   const job = jobs.find(({ name }) => name === 'Native library tests');
   const step = job?.steps?.find(({ name }) => name === 'Run the native library tests');
-  return job?.conclusion === 'success' && step?.conclusion === 'success' ? run.html_url : '';
+  return job?.conclusion === 'success' && step?.conclusion === 'success'
+    && helperTestsPassed(jobs) ? run.html_url : '';
 };
+
+// A skipped job can still yield a successful workflow conclusion.
+function helperTestsPassed(jobs) {
+  const helper = jobs.find(job => job.name === 'Local summary helper tests');
+  return helper?.conclusion === 'success' && helper.steps?.some(step =>
+    step.name === 'Run helper tests from source' && step.conclusion === 'success');
+}
+module.exports.helperTestsPassed = helperTestsPassed;

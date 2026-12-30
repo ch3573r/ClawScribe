@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($path in @('frontend/scripts/test-windows-native.ps1', 'frontend/scripts/build-windows-release.ps1', 'frontend/scripts/prepare-release-resources.ps1', 'frontend/scripts/read-encoder-hash.ps1', 'frontend/scripts/ensure-windows-vulkan-runtime.ps1', 'frontend/scripts/test-packaged-acceptance.ps1', 'frontend/scripts/limit-native-test-cache.ps1', 'frontend/scripts/ensure-native-toolchain.ps1', 'frontend/scripts/vulkan-sdk-common.ps1', 'frontend/scripts/resolve-vulkan-sdk.ps1', 'frontend/scripts/stage-vulkan-sdk.ps1', 'frontend/scripts/stage-vc-runtime.ps1', 'frontend/scripts/read-msi-file-table.ps1')) {
+          foreach ($path in @('frontend/scripts/test-windows-native.ps1', 'frontend/scripts/build-windows-release.ps1', 'frontend/scripts/prepare-release-resources.ps1', 'frontend/scripts/read-encoder-hash.ps1', 'frontend/scripts/ensure-windows-vulkan-runtime.ps1', 'frontend/scripts/test-packaged-acceptance.ps1', 'frontend/scripts/limit-native-test-cache.ps1', 'frontend/scripts/ensure-native-toolchain.ps1', 'frontend/scripts/vulkan-sdk-common.ps1', 'frontend/scripts/resolve-vulkan-sdk.ps1', 'frontend/scripts/stage-vulkan-sdk.ps1', 'frontend/scripts/stage-vc-runtime.ps1', 'frontend/scripts/stage-llama-helper.ps1', 'frontend/scripts/read-msi-file-table.ps1')) {
             $tokens = $null
             $parseErrors = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$parseErrors)
