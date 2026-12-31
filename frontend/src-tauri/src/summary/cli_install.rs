@@ -144,15 +144,24 @@ impl Tool {
     // Recognize its layout even when Windows returns a verbatim path, then
     // use normal managed discovery so only a verified release can run.
     fn is_managed_in(&self, base: &Path, path: &Path) -> bool {
-        let tools = comparable_text(&base.join("ClawScribe/tools").to_string_lossy());
+        let tools = base.join("ClawScribe/tools");
         let path = comparable_text(&path.to_string_lossy());
-        let Some(relative) = path.strip_prefix(&tools).and_then(|p| p.strip_prefix('/')) else {
-            return false;
+        let matches_layout = |root: &Path| {
+            let root = comparable_text(&root.to_string_lossy());
+            let Some(relative) = path.strip_prefix(&root).and_then(|p| p.strip_prefix('/')) else {
+                return false;
+            };
+            relative == self.name
+                || relative.split_once('/').is_some_and(|(version, name)| {
+                    name == self.name && semver::Version::parse(version).is_ok()
+                })
         };
-        relative == self.name
-            || relative.split_once('/').is_some_and(|(version, name)| {
-                name == self.name && semver::Version::parse(version).is_ok()
-            })
+        // Windows expands 8.3 names when discovery canonicalizes the program.
+        // Compare both spellings of our own root without probing the candidate.
+        matches_layout(&tools)
+            || (cfg!(windows)
+                && require_unlinked_directory(&tools).is_ok()
+                && tools.canonicalize().is_ok_and(|root| matches_layout(&root)))
     }
 
     pub(super) fn resolve(&self, candidate: Option<PathBuf>) -> Option<PathBuf> {
