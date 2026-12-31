@@ -26,6 +26,9 @@ export function InstallProvider({ provider, onInstalled, disabled, action = 'Ins
     try {
       if (provider === 'codex') await invoke('codex_install_runtime');
       else await invoke('install_provider_cli', { provider });
+      if (action === 'Install' && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('managed-provider-installed', { detail: provider }));
+      }
       await onInstalled();
     } catch (reason) {
       setError(safeMessage(reason, 'Installation failed. Check your connection and free disk space, then try again.'));

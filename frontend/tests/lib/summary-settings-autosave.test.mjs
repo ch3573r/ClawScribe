@@ -186,7 +186,7 @@ function modalHarness({ provider = 'claude', stored = false, onSave, catalogResp
   const panels = new Set([
     'InstallProvider', 'BuiltInSettings', 'HostedProviderSettings', 'OpenAIKeyLink', 'OllamaSettings', 'OllamaEndpoint',
     'CompatibleOpenAISettings', 'CompatibleOpenAIAdvanced', 'CodexSettings', 'CodexAdvanced',
-    'ClaudeCodeSettings', 'ClaudeCodeAdvanced', 'AntigravitySettings', 'AntigravityAdvanced',
+    'ClaudeCodeSettings', 'ClaudeCodeAdvanced', 'AntigravitySettings', 'AntigravityAdvanced', 'SignInStep',
     'ProviderTextField', 'SimpleModelSelect', 'ModelSaveFeedback',
   ]);
   let pickerRendering = false;
@@ -363,7 +363,7 @@ test('provider switching waits for Claude Code readiness and rejects a short hos
 test('Antigravity can replace the active provider after it reports readiness', async t => {
   const app = modalHarness({ stored: true, responses: {
     antigravity_get_config: { programPath: null },
-    antigravity_check_status: { state: 'not_signed_in', version: '1.5.16' },
+    antigravity_check_status: { state: 'not_signed_in', version: '1.5.16', command: 'agy' },
   } });
   t.after(() => app.hooks.unmount());
   const find = predicate => nodes(app.render()).find(predicate);
@@ -376,6 +376,15 @@ test('Antigravity can replace the active provider after it reports readiness', a
   assert.equal(app.context.modelConfig.provider, 'claude');
   assert.deepEqual(app.calls.filter(([name]) => name.startsWith('antigravity_')).map(([name]) => name),
     ['antigravity_get_config', 'antigravity_check_status']);
+  app.responses.antigravity_check_status = { state: 'error', message: 'Connection failed', sign_in: null };
+  action('Check again').props.onClick(); await flush();
+  assert.match(text(app.render()), /Connection failed/);
+  assert.equal(find(node => node.type?.name === 'ManagedSignIn'), undefined);
+  assert.doesNotMatch(text(app.render()), /Not signed in|Sign-in command|Sign in with Google/);
+  app.responses.antigravity_check_status = { state: 'error', message: 'Unknown status', sign_in: { kind: 'managed' } };
+  action('Check again').props.onClick(); await flush();
+  assert.equal(find(node => node.type?.name === 'ManagedSignIn')?.props.provider, 'antigravity');
+  assert.equal(action('Use Antigravity').props.disabled, true);
   app.responses.antigravity_check_status = { state: 'ready', version: '1.5.16' };
   action('Check again').props.onClick(); await flush();
   assert.match(text(app.render()), /Ready/);
@@ -882,6 +891,7 @@ test('Codex distinguishes failed account checks, optional auth and future signed
   for (const [authStatus, status, canSignOut] of [
     ['unknown: check failed', 'Could not verify Codex sign-in', false],
     ['app-server unavailable: check failed', 'Could not verify Codex sign-in', false],
+    ['Signed out', 'Not signed in to Codex', false],
     ['not-required', 'Runtime found', false],
     ['future-account-type', 'Runtime found', true],
   ]) {

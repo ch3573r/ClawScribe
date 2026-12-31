@@ -12,10 +12,10 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(300);
-const LOGIN: &str = "Claude Code is not signed in. Open a terminal and run: claude auth login";
+const LOGIN: &str = "Claude Code is not signed in. Open Summary settings to sign in";
 const NOT_INSTALLED: &str =
     "Claude Code was not found. Install it in Summary settings or update Program path";
-const INVALID_PROGRAM: &str =
+pub(super) const INVALID_PROGRAM: &str =
     "Choose the Claude Code program: a local file named claude, claude.exe, claude.cmd or claude.bat";
 const GENERIC_ERROR: &str = "Claude Code returned an error";
 
@@ -29,7 +29,9 @@ pub struct ClaudeCodeConfig {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaudeCodeStatus {
     NotInstalled,
-    NotSignedIn,
+    NotSignedIn {
+        command: String,
+    },
     ManagedSignIn,
     Ready {
         version: String,
@@ -172,7 +174,9 @@ fn parse_auth_status(value: &Value, version: String) -> Result<ClaudeCodeStatus,
         );
     }
     if flags.iter().any(|flag| !flag) {
-        return Ok(ClaudeCodeStatus::NotSignedIn);
+        return Ok(ClaudeCodeStatus::NotSignedIn {
+            command: String::new(),
+        });
     }
     // Only subscription labels, never arbitrary strings that could contain an account ID.
     let plan = value
@@ -198,7 +202,7 @@ fn claude_account_identity(value: &Value) -> super::request_config::AccountState
     use super::request_config::{account_hash, AccountState, SignedInAccount};
     match parse_auth_status(value, String::new()) {
         Ok(ClaudeCodeStatus::Ready { .. }) => {}
-        Ok(ClaudeCodeStatus::NotSignedIn) => return AccountState::SignedOut,
+        Ok(ClaudeCodeStatus::NotSignedIn { .. }) => return AccountState::SignedOut,
         _ => return AccountState::Unreadable,
     }
     let field = |key: &str| {
@@ -259,7 +263,7 @@ fn map_error(reason: &str) -> String {
         || reason.contains("oauth"))
         && reason.contains("expired")
     {
-        "Claude Code sign-in expired. Open a terminal and run: claude auth login".into()
+        "Claude Code sign-in expired. Open Summary settings to sign in".into()
     } else if reason.contains("authenticat")
         || reason.contains("login")
         || reason.contains("not logged in")
@@ -442,6 +446,36 @@ fn validate_program_path(configured: &str) -> Result<PathBuf, String> {
 }
 
 fn resolve_program(config: &ClaudeCodeConfig) -> Result<Option<PathBuf>, String> {
+    let candidate = discover_external(config, std::env::var_os("PATH"), home_directory(), false)?;
+    Ok(super::cli_install::CLAUDE.resolve(candidate))
+}
+
+/// The program that takes precedence over the managed copy, from the saved
+/// settings and file metadata only. Nothing is run, hashed or looked up on a
+/// network path. An error means the program in use is not known.
+pub(super) fn external_program(app: &AppHandle<impl Runtime>) -> Result<Option<PathBuf>, String> {
+    let provider = provider_from_data(&app_data(app)?)?;
+    discover_external(
+        &provider.config,
+        std::env::var_os("PATH"),
+        home_directory(),
+        true,
+    )
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// Everything that runs ahead of the managed copy, in order. `local_only`
+/// stops with an error at the first network folder: what it holds decides
+/// which program runs, and only asking the server would tell.
+fn discover_external(
+    config: &ClaudeCodeConfig,
+    path: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    local_only: bool,
+) -> Result<Option<PathBuf>, String> {
     if let Some(configured) = config
         .program_path
         .as_deref()
@@ -450,28 +484,74 @@ fn resolve_program(config: &ClaudeCodeConfig) -> Result<Option<PathBuf>, String>
     {
         return validate_program_path(configured).map(Some);
     }
-    if let Some(found) = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+    let check = |dir: &Path| {
+        if local_only
+            && !dir
+                .to_str()
+                .is_some_and(crate::local_path::is_local_path_text)
+        {
+            return Err("A network folder was not checked for Claude Code".to_string());
+        }
+        Ok(())
+    };
+    for dir in path
+        .iter()
+        .flat_map(std::env::split_paths)
         .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| program_candidates(&dir.join("claude")))
-        .find(|path| is_program_file(path) && !is_project_local_shim(path))
     {
-        return Ok(std::fs::canonicalize(found).ok());
+        check(&dir)?;
+        if let Some(found) = program_candidates(&dir.join("claude"))
+            .into_iter()
+            .find(|path| is_program_file(path) && !is_project_local_shim(path))
+        {
+            return Ok(std::fs::canonicalize(found).ok());
+        }
     }
-    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let name = if cfg!(windows) {
         "claude.exe"
     } else {
         "claude"
     };
-    Ok(std::env::var_os(home_key)
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(".local").join("bin").join(name))
+    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        return Ok(None);
+    };
+    check(&home)?;
+    Ok(Some(home.join(".local").join("bin").join(name))
         .filter(|path| is_program_file(path))
-        .and_then(|path| std::fs::canonicalize(path).ok())
-        .or_else(|| super::cli_install::CLAUDE.installed()))
+        .and_then(|path| std::fs::canonicalize(path).ok()))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn inventory_discovery_follows_precedence_without_asking_a_network_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let [first, share, home] = ["first", "share", "home"].map(|name| temp.path().join(name));
+    let home_bin = home.join(".local").join("bin");
+    for dir in [&first, &share, &home_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("claude.exe"), "x").unwrap();
+    }
+    crate::local_path::mark_remote_for_tests(&share);
+    let find = |dirs: &[&PathBuf], local_only| {
+        discover_external(
+            &ClaudeCodeConfig::default(),
+            Some(std::env::join_paths(dirs).unwrap()),
+            Some(home.clone()),
+            local_only,
+        )
+    };
+    let program = |dir: &Path| Some(dir.join("claude.exe").canonicalize().unwrap());
+    assert_eq!(find(&[&first, &share], true).unwrap(), program(&first));
+    assert!(find(&[&share, &first], true).is_err());
+    assert_eq!(find(&[&share, &first], false).unwrap(), program(&share));
+    assert_eq!(find(&[], true).unwrap(), program(&home_bin));
+    std::fs::remove_file(home_bin.join("claude.exe")).unwrap();
+    assert_eq!(find(&[], true).unwrap(), None);
+    // An unusable saved path never falls back to another copy.
+    let config = ClaudeCodeConfig {
+        program_path: Some(temp.path().join("claude.exe").display().to_string()),
+    };
+    assert!(discover_external(&config, None, Some(home), true).is_err());
 }
 fn is_program_file(path: &Path) -> bool {
     if !path.is_file() {
@@ -681,10 +761,17 @@ impl ClaudeCodeProvider {
             let value = serde_json::from_slice(&auth.stdout)
                 .map_err(|_| map_error(&String::from_utf8_lossy(&auth.stderr)))?;
             let status = parse_auth_status(&value, version)?;
-            if matches!(status, ClaudeCodeStatus::NotSignedIn)
-                && super::cli_install::CLAUDE.is_managed(&program)
-            {
-                return Ok(ClaudeCodeStatus::ManagedSignIn);
+            if matches!(status, ClaudeCodeStatus::NotSignedIn { .. }) {
+                if super::cli_install::CLAUDE.is_managed(&program) {
+                    return Ok(ClaudeCodeStatus::ManagedSignIn);
+                }
+                #[cfg(windows)]
+                let executable = super::cli_install::powershell_program(&program);
+                #[cfg(not(windows))]
+                let executable = format!("'{}'", program.to_string_lossy().replace('\'', "'\\''"));
+                return Ok(ClaudeCodeStatus::NotSignedIn {
+                    command: format!("{executable} auth login"),
+                });
             }
             if matches!(status, ClaudeCodeStatus::Ready { .. }) && !auth.status.success() {
                 return Err(map_error(&String::from_utf8_lossy(&auth.stderr)));

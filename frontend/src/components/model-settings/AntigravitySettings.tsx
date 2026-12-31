@@ -7,12 +7,13 @@ import { SaveError, type CommitResult } from '@/components/settings/commit-field
 import type { ProviderStatus } from './shared';
 
 type AntigravityConfig = { programPath: string | null };
+type SignIn = { kind: 'managed' } | { kind: 'command'; command: string };
 type AntigravityStatus =
   | { state: 'not_installed' }
   | { state: 'managed_sign_in' }
-  | { state: 'not_signed_in'; version: string }
+  | { state: 'not_signed_in'; version: string; command: string }
   | { state: 'ready'; version: string }
-  | { state: 'error'; message: string };
+  | { state: 'error'; message: string; sign_in?: SignIn | null };
 
 export const ANTIGRAVITY_DEFAULT_MODEL = 'antigravity-default';
 export const ANTIGRAVITY_WINDOWS_ONLY = 'Antigravity is available on Windows only.';
@@ -60,6 +61,12 @@ export function useAntigravityProvider(active: boolean) {
     return () => { epoch.current += 1; checking.current = false; };
   }, [active, check]);
 
+  const refresh = useCallback((reloadConfig = true) => {
+    epoch.current += 1;
+    checking.current = false;
+    return check(reloadConfig);
+  }, [check]);
+
   const savePath = async (value: string) => {
     const current = epoch.current;
     try {
@@ -69,9 +76,7 @@ export function useAntigravityProvider(active: boolean) {
       if (current !== epoch.current) return;
       setProgramPath(config.programPath ?? '');
       // Discard a check that may have started before the saved path changed.
-      epoch.current += 1;
-      checking.current = false;
-      await check();
+      await refresh(false);
     } catch {
       throw new SaveError('Could not save the program path. Choose a local Antigravity program');
     }
@@ -84,10 +89,16 @@ export function useAntigravityProvider(active: boolean) {
     : status?.state === 'not_installed' ? { tone: 'warning', text: 'Antigravity is not installed' }
     : status?.state === 'error' ? { tone: 'error', text: 'Could not check Antigravity' }
     : { tone: 'neutral', text: 'Not checked yet' };
-  return { status, programPath, busy, health, check, savePath };
+  return { status, programPath, busy, health, check, refresh, savePath };
 }
 
 type AntigravityState = ReturnType<typeof useAntigravityProvider>;
+
+function SignInStep({ signIn, onComplete }: { signIn: SignIn; onComplete: () => void }) {
+  if (signIn.kind === 'managed') return <ManagedSignIn onComplete={onComplete} provider="antigravity" />;
+  return <CopyCommandRow id="antigravity-sign-in" title="Sign-in command" command={signIn.command}
+    description="Run this in PowerShell to sign in, then choose Check again" />;
+}
 
 export function AntigravitySettings({ state, model, disabled, commitModel }: {
   state: AntigravityState; model: string; disabled: boolean; commitModel: (value: string) => Promise<CommitResult>;
@@ -98,17 +109,19 @@ export function AntigravitySettings({ state, model, disabled, commitModel }: {
     case 'not_installed':
       return <div className="p-5"><InstallProvider provider="antigravity" onInstalled={() => void state.check()} /></div>;
     case 'managed_sign_in':
-      return <ManagedSignIn onComplete={() => void state.check()} provider="antigravity" />;
+      return <SignInStep signIn={{ kind: 'managed' }} onComplete={() => void state.check()} />;
     case 'not_signed_in':
-      return <CopyCommandRow id="antigravity-sign-in" title="Sign-in command" command="agy"
-        description="Open a terminal and run Antigravity to sign in, then choose Check again" />;
+      return <SignInStep signIn={{ kind: 'command', command: status.command }} onComplete={() => void state.check()} />;
     case 'ready':
       return <CommitInputRow id="antigravity-model" title="Model ID" placeholder="Antigravity default"
         description="Leave empty to use Antigravity’s default model" maxLength={128}
         value={model === ANTIGRAVITY_DEFAULT_MODEL ? '' : model} disabled={disabled}
         validate={antigravityModelProblem} onCommit={commitModel} />;
     case 'error':
-      return <NoteRow tone="error">{status.message}</NoteRow>;
+      return <>
+        <NoteRow tone="error">{status.message}</NoteRow>
+        {status.sign_in && <SignInStep signIn={status.sign_in} onComplete={() => void state.check()} />}
+      </>;
     default:
       return null;
   }

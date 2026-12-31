@@ -42,7 +42,9 @@ test('Claude Code installation command is Windows-only, with the guide on every 
 });
 
 test('Claude Code signed-out and ready states expose only applicable information', () => {
-  assert.match(card({ state: 'not_signed_in' }), /claude auth login/);
+  const signedOut = card({ state: 'not_signed_in', command: "& 'custom/claude.exe' auth login" });
+  assert.match(signedOut, /PowerShell/);
+  assert.match(signedOut, /custom\/claude.exe.*auth login/);
   const ready = card({ state: 'ready', version: '2.1.0', plan: 'Max' });
   assert.match(ready, /2\.1\.0/);
   assert.match(ready, /Max/);

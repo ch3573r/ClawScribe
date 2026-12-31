@@ -13,8 +13,9 @@ to its service; this provider is not offline inference.
    Anthropic executable into ClawScribe’s local tools folder.
 2. For a managed copy, choose **Sign in with Claude Code**. ClawScribe opens
    `claude auth login` in a separate window and checks status after it finishes.
-3. For an external installation, run `claude auth login` in a terminal and
-   select **Check again**.
+3. For an external installation, run the exact sign-in command shown in
+   Settings in PowerShell on Windows or a terminal on macOS and Linux.
+   Select **Check again**.
 4. When ready, choose **Sonnet** (default), **Opus**, or **Haiku**. Claude Code
    resolves these aliases for your account. Save settings before generating notes
    or chat.

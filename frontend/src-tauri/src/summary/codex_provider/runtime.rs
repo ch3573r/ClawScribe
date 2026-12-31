@@ -96,6 +96,12 @@ const PREVIOUS_FILES: &[Pin] = &[
     },
 ];
 
+// Newest first. The order also decides which verified copy runs.
+const RELEASES: [(&str, &[Pin]); 2] = [
+    (CODEX_RUNTIME_VERSION, FILES),
+    (PREVIOUS_VERSION, PREVIOUS_FILES),
+];
+
 #[derive(Debug, Clone)]
 pub(super) enum Source {
     Installed(Option<PathBuf>),
@@ -269,42 +275,113 @@ fn package_version(binary: &Path) -> Result<Option<String>, ()> {
 }
 
 fn managed_installation(base: &Path) -> Option<Verified> {
-    resolve_managed(
-        target_dir(&base.join(CODEX_RUNTIME_VERSION)),
-        FILES,
-        CODEX_RUNTIME_VERSION,
-    )
-    .or_else(|| {
-        resolve_managed(
-            target_dir(&base.join(PREVIOUS_VERSION)),
-            PREVIOUS_FILES,
-            PREVIOUS_VERSION,
-        )
-    })
+    RELEASES
+        .into_iter()
+        .find_map(|(version, pins)| resolve_managed(target_dir(&base.join(version)), pins, version))
 }
 
 pub(crate) fn maintenance(
     local_data: &Path,
     quick: bool,
 ) -> Option<crate::summary::cli_install::Maintenance> {
-    let base = local_data.join("codex-runtime");
-    if !local_directory(&base) {
+    inventory(&local_data.join("codex-runtime"), RELEASES, quick, || {
+        resolve_installed(None).is_some()
+    })
+}
+
+fn inventory(
+    base: &Path,
+    releases: [(&'static str, &'static [Pin]); 2],
+    quick: bool,
+    external: impl FnOnce() -> bool,
+) -> Option<crate::summary::cli_install::Maintenance> {
+    use crate::summary::cli_install::{ActiveSource, Maintenance};
+    let (folders, complete) = managed_versions(base);
+    // The automatic notice only compares file sizes. A manual review and every
+    // execution still require all pinned files to verify.
+    let installed = releases
+        .into_iter()
+        .find(|(version, pins)| {
+            let root = target_dir(&base.join(version));
+            if quick {
+                sizes_match(&root, pins)
+            } else {
+                resolve_managed(root, pins, version).is_some()
+            }
+        })
+        .map(|(version, _)| version.to_owned());
+    if installed.is_none() && folders.is_empty() {
         return None;
     }
-    // The automatic notice only needs version directory hints. A manual
-    // review and every execution still require all pinned files to verify.
-    let installed = if quick {
-        [CODEX_RUNTIME_VERSION, PREVIOUS_VERSION]
-            .into_iter()
-            .find(|version| local_directory(&base.join(version)))
-            .map(str::to_owned)
+    // A verified managed copy runs first. Windows hashes an external CLI to
+    // check its signature, so the startup check leaves that open.
+    let active = if installed.is_some() {
+        ActiveSource::Managed
+    } else if !quick && external() {
+        ActiveSource::External
     } else {
-        managed_installation(&base).and_then(|v| v.version)
+        ActiveSource::Unknown
     };
-    let exists = [CODEX_RUNTIME_VERSION, PREVIOUS_VERSION]
-        .iter()
-        .any(|version| local_directory(&base.join(version)));
-    crate::summary::cli_install::Maintenance::new("codex", CODEX_RUNTIME_VERSION, installed, exists)
+    let bytes = complete.then(|| folder_bytes(folders)).flatten();
+    Maintenance::new(
+        "codex",
+        CODEX_RUNTIME_VERSION,
+        installed,
+        true,
+        active,
+        bytes,
+    )
+}
+
+/// Every version folder ClawScribe created, including releases it no longer
+/// knows. They are reported and never run. False when the list is incomplete.
+fn managed_versions(base: &Path) -> (Vec<PathBuf>, bool) {
+    if !local_directory(base) {
+        return (Vec::new(), false);
+    }
+    crate::summary::cli_install::version_folders(base)
+}
+
+fn sizes_match(root: &Path, pins: &[Pin]) -> bool {
+    pins.iter().all(|pin| {
+        let path = root.join(pin.path);
+        path.parent().is_some_and(local_directory)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == pin.size)
+    })
+}
+
+/// Links are not followed. A tree larger than any release has no known size.
+fn folder_bytes(mut pending: Vec<PathBuf>) -> Option<u64> {
+    const MAX_ENTRIES: usize = 4096;
+    let (mut seen, mut total) = (0, 0u64);
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(folder).ok()? {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return None;
+            }
+            let path = entry.ok()?.path();
+            let meta = path.symlink_metadata().ok()?;
+            if is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Installing is only skipped for an external CLI while there is no managed
+/// copy. Otherwise a repair of an obsolete copy would report success and
+/// leave it in place.
+fn external_is_enough(base: &Path, external: impl FnOnce() -> bool) -> bool {
+    managed_versions(base).0.is_empty() && external()
 }
 
 fn resolve_managed(managed: PathBuf, pins: &[Pin], version: &str) -> Option<Verified> {
@@ -536,15 +613,13 @@ pub(super) fn install(local_data: PathBuf) -> Result<(), String> {
         return Err(UNSUPPORTED.into());
     }
     let destination = managed_root(&local_data);
+    let parent = destination.parent().ok_or(STORAGE_ERROR)?;
     // Settings may have been open while another installation finished.
     if resolve_managed(target_dir(&destination), FILES, CODEX_RUNTIME_VERSION).is_some()
-        || (!destination.exists()
-            && !destination.with_file_name(PREVIOUS_VERSION).exists()
-            && resolve_installed(None).is_some())
+        || external_is_enough(parent, || resolve_installed(None).is_some())
     {
         return Ok(());
     }
-    let parent = destination.parent().ok_or(STORAGE_ERROR)?;
     ensure_directory(parent)?;
     let staging = tempfile::tempdir_in(parent).map_err(|_| STORAGE_ERROR)?;
     let mut archive = tempfile::tempfile_in(staging.path()).map_err(|_| STORAGE_ERROR)?;
@@ -714,24 +789,62 @@ mod tests {
     fn startup_hints_never_authorize_an_incomplete_codex_installation() {
         let data = tempfile::tempdir().unwrap();
         let base = data.path().join("codex-runtime");
+        let pins: &'static [Pin] = Box::leak(pins().into_boxed_slice());
+        let releases = [(CODEX_RUNTIME_VERSION, pins), (PREVIOUS_VERSION, pins)];
+        let entry = |quick, external| {
+            serde_json::to_value(inventory(&base, releases, quick, || external).unwrap()).unwrap()
+        };
         assert!(maintenance(data.path(), true).is_none());
         fs::create_dir_all(base.join(PREVIOUS_VERSION)).unwrap();
-        let inventory =
-            |quick| serde_json::to_value(maintenance(data.path(), quick).unwrap()).unwrap();
-        let notice = inventory(true);
+        let notice = entry(true, true);
         assert_eq!(notice["provider"], "codex");
-        assert_eq!(notice["installedVersion"], PREVIOUS_VERSION);
         assert_eq!(notice["targetVersion"], CODEX_RUNTIME_VERSION);
+        assert!(notice["installedVersion"].is_null());
+        assert_eq!(notice["activeSource"], "unknown");
+        assert_eq!(notice["managedBytes"], 0);
+
+        fixture(&target_dir(&base.join(PREVIOUS_VERSION)));
+        let previous = entry(false, true);
+        assert_eq!(previous["installedVersion"], PREVIOUS_VERSION);
+        assert_eq!(previous["activeSource"], "managed");
+
+        // Same sizes, wrong content: a startup hint, but never verified.
+        let current = target_dir(&base.join(CODEX_RUNTIME_VERSION));
+        fixture(&current);
+        fs::write(current.join("bin/codex.exe"), b"bad").unwrap();
+        assert_eq!(entry(true, true)["installedVersion"], CODEX_RUNTIME_VERSION);
+        assert_eq!(entry(false, true)["installedVersion"], PREVIOUS_VERSION);
         assert_eq!(
-            inventory(false).get("installedVersion"),
-            Some(&serde_json::Value::Null)
+            entry(true, true)["managedBytes"],
+            2 * 3 * FILES.len() as u64
         );
-        fs::create_dir(base.join(CODEX_RUNTIME_VERSION)).unwrap();
-        assert_eq!(inventory(true)["installedVersion"], CODEX_RUNTIME_VERSION);
-        assert_eq!(
-            inventory(false).get("installedVersion"),
-            Some(&serde_json::Value::Null)
-        );
+    }
+
+    #[test]
+    fn a_skipped_version_is_offered_for_repair_and_never_run() {
+        let data = tempfile::tempdir().unwrap();
+        let base = data.path().join("codex-runtime");
+        fs::create_dir_all(base.join(".tmpdownload")).unwrap();
+        assert!(maintenance(data.path(), true).is_none());
+        assert!(external_is_enough(&base, || true));
+
+        // A release older than both pins, left by a skipped app version.
+        fixture(&target_dir(&base.join("0.150.0")));
+        for (quick, external, active) in [
+            (true, true, "unknown"),
+            (false, true, "external"),
+            (false, false, "unknown"),
+        ] {
+            let entry =
+                serde_json::to_value(inventory(&base, RELEASES, quick, || external).unwrap())
+                    .unwrap();
+            assert!(entry["installedVersion"].is_null());
+            assert_eq!(entry["activeSource"], active);
+            assert_eq!(entry["managedBytes"], 3 * FILES.len() as u64);
+        }
+        assert!(managed_installation(&base).is_none());
+        // The repair has to download even though an external CLI works.
+        assert!(!external_is_enough(&base, || true));
     }
 
     #[test]

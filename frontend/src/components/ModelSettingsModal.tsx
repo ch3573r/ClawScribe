@@ -119,11 +119,11 @@ export function ModelSettingsModal({
       if ((event as CustomEvent).detail !== cli) return;
       if (cli === 'codex') void codex.recheck();
       else if (cli === 'claude') void claudeCode.refresh();
-      else void antigravity.check();
+      else void antigravity.refresh();
     };
     window.addEventListener('managed-provider-updated', updated);
     return () => window.removeEventListener('managed-provider-updated', updated);
-  }, [cli, codex.recheck, claudeCode.refresh, antigravity.check]);
+  }, [cli, codex.recheck, claudeCode.refresh, antigravity.refresh]);
 
   useEffect(() => {
     if (skipInitialFetch) return;

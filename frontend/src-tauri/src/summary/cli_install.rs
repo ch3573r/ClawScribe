@@ -1,4 +1,4 @@
-use crate::local_path::{is_link, is_local_path_text, require_unlinked_directory};
+use crate::local_path::{comparable_text, is_link, is_local_path_text, require_unlinked_directory};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
     fs::File,
@@ -72,16 +72,51 @@ pub(crate) fn same_file(a: &File, b: &File) -> bool {
     id(a).is_some_and(|x| Some(x) == id(b))
 }
 
+/// Folders directly below a ClawScribe-owned root that are named like a
+/// release. Bounded, and links are left out. False when the list is incomplete.
+pub(super) fn version_folders(root: &Path) -> (Vec<PathBuf>, bool) {
+    const MAX_ENTRIES: usize = 256;
+    let mut folders = Vec::new();
+    if require_unlinked_directory(root).is_err() {
+        return (folders, false);
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (folders, false);
+    };
+    let mut complete = true;
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_ENTRIES {
+            return (folders, false);
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| semver::Version::parse(name).is_ok())
+            && path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+        {
+            folders.push(path);
+        }
+    }
+    (folders, complete)
+}
+
+fn local_base() -> Option<PathBuf> {
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        return None;
+    }
+    dirs::data_local_dir().filter(|base| base.to_str().is_some_and(is_local_path_text))
+}
+
 impl Tool {
     pub(crate) fn path(&self) -> Option<PathBuf> {
-        if !cfg!(all(windows, target_arch = "x86_64")) {
-            return None;
-        }
-        let base = dirs::data_local_dir()?;
-        if !is_local_path_text(base.to_str()?) {
-            return None;
-        }
-        Some(self.path_in(&base))
+        Some(self.path_in(&local_base()?))
     }
 
     fn path_in(&self, base: &Path) -> PathBuf {
@@ -102,36 +137,97 @@ impl Tool {
     }
 
     pub(super) fn is_managed(&self, path: &Path) -> bool {
-        [*self, self.previous()]
-            .iter()
-            .any(|tool| tool.path().as_deref() == Some(path))
+        local_base().is_some_and(|base| self.is_managed_in(&base, path))
     }
 
-    fn maintenance(&self, provider: &'static str, quick: bool) -> Option<Maintenance> {
-        let old = self.previous();
-        let current = self.path()?;
-        let previous = old.path()?;
-        let exists = [current, previous].iter().any(|path| {
-            path.parent()
-                .is_some_and(|p| require_unlinked_directory(p).is_ok())
-                && path.symlink_metadata().is_ok()
-        });
-        let installed = [*self, old]
+    // A previous Program path or PATH entry may select a superseded copy.
+    // Recognize its layout even when Windows returns a verbatim path, then
+    // use normal managed discovery so only a verified release can run.
+    fn is_managed_in(&self, base: &Path, path: &Path) -> bool {
+        let tools = comparable_text(&base.join("ClawScribe/tools").to_string_lossy());
+        let path = comparable_text(&path.to_string_lossy());
+        let Some(relative) = path.strip_prefix(&tools).and_then(|p| p.strip_prefix('/')) else {
+            return false;
+        };
+        relative == self.name
+            || relative.split_once('/').is_some_and(|(version, name)| {
+                name == self.name && semver::Version::parse(version).is_ok()
+            })
+    }
+
+    pub(super) fn resolve(&self, candidate: Option<PathBuf>) -> Option<PathBuf> {
+        candidate
+            .filter(|path| !self.is_managed(path))
+            .or_else(|| self.installed())
+    }
+
+    /// Every copy ClawScribe may have installed: the unversioned file of early
+    /// releases and one per version folder, whatever the current pins are.
+    /// Copies without a pin are reported and never run.
+    fn copies_in(&self, base: &Path) -> (Vec<(PathBuf, std::fs::Metadata)>, bool) {
+        let tools = base.join("ClawScribe/tools");
+        if require_unlinked_directory(&tools).is_err() {
+            return (Vec::new(), false);
+        }
+        let (folders, complete) = version_folders(&tools);
+        let copies = std::iter::once(tools)
+            .chain(folders)
+            .filter_map(|folder| {
+                let path = folder.join(self.name);
+                let meta = path.symlink_metadata().ok()?;
+                Some((path, meta))
+            })
+            .collect();
+        (copies, complete)
+    }
+
+    /// `external` finds the program that takes precedence over managed copies.
+    /// An error means that the program in use cannot be established.
+    fn maintenance_in(
+        &self,
+        base: &Path,
+        provider: &'static str,
+        quick: bool,
+        external: impl FnOnce() -> Result<Option<PathBuf>, String>,
+    ) -> Option<Maintenance> {
+        let (mut copies, complete) = self.copies_in(base);
+        let installed = [*self, self.previous()]
             .iter()
             .find(|t| {
+                let path = t.path_in(base);
                 if quick {
-                    t.path().is_some_and(|p| {
-                        p.parent()
-                            .is_some_and(|d| require_unlinked_directory(d).is_ok())
-                            && p.symlink_metadata()
-                                .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == t.bytes)
-                    })
+                    path.parent()
+                        .is_some_and(|d| require_unlinked_directory(d).is_ok())
+                        && path
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == t.bytes)
                 } else {
-                    t.verified().is_some()
+                    t.verify_at(path).is_some()
                 }
             })
             .map(|t| t.version.to_string());
-        Maintenance::new(provider, self.version, installed, exists)
+        let exists = !copies.is_empty();
+        if !exists && installed.is_none() {
+            return None;
+        }
+        copies.retain(|(_, meta)| meta.is_file() && !is_link(meta));
+        let bytes = complete.then(|| {
+            copies
+                .iter()
+                .fold(0u64, |total, (_, meta)| total.saturating_add(meta.len()))
+        });
+        let active = match external() {
+            Ok(Some(path)) if !self.is_managed_in(base, &path) => ActiveSource::External,
+            Ok(_) if installed.is_some() => ActiveSource::Managed,
+            Err(error)
+                if error == super::antigravity_provider::INVALID_PROGRAM
+                    || error == super::claude_code_provider::INVALID_PROGRAM =>
+            {
+                ActiveSource::InvalidPath
+            }
+            _ => ActiveSource::Unknown,
+        };
+        Maintenance::new(provider, self.version, installed, exists, active, bytes)
     }
 
     fn verified(&self) -> Option<PathBuf> {
@@ -267,12 +363,26 @@ impl Tool {
     }
 }
 
+/// The copy the provider would run next, by its real precedence.
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActiveSource {
+    Managed,
+    External,
+    InvalidPath,
+    Unknown,
+}
+
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Maintenance {
     provider: &'static str,
     target_version: &'static str,
     installed_version: Option<String>,
+    active_source: ActiveSource,
+    /// Disk space of all managed copies. Left out when it cannot be established.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_bytes: Option<u64>,
 }
 
 impl Maintenance {
@@ -281,16 +391,22 @@ impl Maintenance {
         target_version: &'static str,
         installed_version: Option<String>,
         exists: bool,
+        active_source: ActiveSource,
+        managed_bytes: Option<u64>,
     ) -> Option<Self> {
         (exists || installed_version.is_some()).then_some(Self {
             provider,
             target_version,
             installed_version,
+            active_source,
+            managed_bytes,
         })
     }
 }
 
-// Offline inventory only. Never run a CLI, probe accounts or inspect a user's PATH on startup.
+// Offline inventory only. Never run a CLI, probe accounts or use the network.
+// `quick` runs at startup and reads file metadata without hashing. PATH is only
+// inspected for providers with a managed copy.
 #[tauri::command]
 pub(crate) async fn managed_provider_versions<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -302,11 +418,20 @@ pub(crate) async fn managed_provider_versions<R: tauri::Runtime>(
     }
     let data = app.path().app_local_data_dir().ok();
     tokio::task::spawn_blocking(move || {
+        let base = local_base();
         [
             data.as_deref()
                 .and_then(|path| super::codex_provider::runtime::maintenance(path, quick)),
-            CLAUDE.maintenance("claude", quick),
-            AGY.maintenance("antigravity", quick),
+            base.as_deref().and_then(|base| {
+                CLAUDE.maintenance_in(base, "claude", quick, || {
+                    super::claude_code_provider::external_program(&app)
+                })
+            }),
+            base.as_deref().and_then(|base| {
+                AGY.maintenance_in(base, "antigravity", quick, || {
+                    super::antigravity_provider::external_program(&app)
+                })
+            }),
         ]
         .into_iter()
         .flatten()
@@ -314,6 +439,20 @@ pub(crate) async fn managed_provider_versions<R: tauri::Runtime>(
     })
     .await
     .map_err(|_| "Could not check provider versions.".into())
+}
+
+/// Quote the resolved executable for the external provider's sign-in command.
+pub(super) fn powershell_program(program: &Path) -> String {
+    let program = crate::database::meeting_files::plain_path(program);
+    let mut path = String::new();
+    for ch in program.to_string_lossy().chars() {
+        path.push(ch);
+        // PowerShell also ends a single-quoted string at typographic quotes.
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            path.push(ch);
+        }
+    }
+    format!("& '{path}'")
 }
 
 fn select_tool(provider: &str) -> Result<Tool, String> {
@@ -479,6 +618,83 @@ mod tests {
             );
             assert_ne!(tool.path_in(root), old.path_in(root));
         }
+    }
+
+    fn entry(
+        tool: Tool,
+        base: &Path,
+        quick: bool,
+        external: Result<Option<PathBuf>, String>,
+    ) -> Option<serde_json::Value> {
+        tool.maintenance_in(base, "claude", quick, || external)
+            .map(|entry| serde_json::to_value(entry).unwrap())
+    }
+
+    fn put(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn copies_from_skipped_releases_are_offered_for_repair_after_any_pin_change() {
+        for tool in [CLAUDE, AGY] {
+            // The unversioned file must be found by layout, not through a pin.
+            for folder in ["", "0.0.1"] {
+                let dir = tempfile::tempdir().unwrap();
+                let tools = dir.path().join("ClawScribe/tools");
+                std::fs::create_dir_all(tools.join("1.0.0")).unwrap();
+                put(&tools.join("not-a-version").join(tool.name), "other");
+                assert!(entry(tool, dir.path(), true, Ok(None)).is_none());
+                let path = tools.join(folder).join(tool.name);
+                put(&path, "obsolete");
+                let configured = path.canonicalize().unwrap();
+                assert!(tool.is_managed_in(dir.path(), &configured));
+                for quick in [true, false] {
+                    let found =
+                        entry(tool, dir.path(), quick, Ok(Some(configured.clone()))).unwrap();
+                    assert!(found["installedVersion"].is_null());
+                    assert_eq!(found["targetVersion"], tool.version);
+                    // It is never run, so no copy is in use.
+                    assert_eq!(found["activeSource"], "unknown");
+                    assert_eq!(found["managedBytes"], 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_source_follows_the_program_that_takes_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let tool = Tool {
+            bytes: 3,
+            digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..CLAUDE
+        };
+        let current = tool.path_in(base);
+        let outside = base.join("outside/claude.exe");
+        put(&current, "abc");
+        put(&outside, "abc");
+        for quick in [true, false] {
+            let active =
+                |external| entry(tool, base, quick, external).unwrap()["activeSource"].clone();
+            assert_eq!(active(Ok(None)), "managed");
+            assert_eq!(active(Ok(Some(outside.clone()))), "external");
+            assert_eq!(active(Err("unreadable".into())), "unknown");
+            assert_eq!(
+                active(Err(
+                    crate::summary::claude_code_provider::INVALID_PROGRAM.into()
+                )),
+                "invalidPath"
+            );
+            // A saved path arrives in its canonical spelling.
+            assert_eq!(active(Ok(Some(current.canonicalize().unwrap()))), "managed");
+        }
+        // Without a verified copy an external program is still the one in use.
+        let damaged = Tool { bytes: 4, ..tool };
+        let found = entry(damaged, base, true, Ok(Some(outside))).unwrap();
+        assert!(found["installedVersion"].is_null());
+        assert_eq!(found["activeSource"], "external");
     }
 
     #[test]

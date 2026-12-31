@@ -13,8 +13,11 @@ macOS and Linux until sign-in and profile isolation can be verified there.
    copy from Google on Windows x64. See [Provider updates](provider-updates.md).
 3. For a managed copy, choose **Sign in with Google**. ClawScribe opens
    `agy login` with the same temporary profile setup as the usage check and
-   checks status when it finishes. For a system installation, run `agy` in a
-   terminal and choose **Check again**. Choose **Use Antigravity** when ready.
+   checks status when it finishes. For your own installation, copy the sign-in
+   command into PowerShell and choose **Check again** afterwards. The command
+   uses the full program path, so it works when `agy` is not on `PATH`. It runs
+   `agy login` from version 1.5.28 and starts `agy` on earlier versions, which
+   ask you to sign in on launch. Choose **Use Antigravity** when ready.
 4. Leave **Model ID** empty for the CLI's default model or enter a known model ID.
 
 Set **Advanced → Program path** to the direct executable. With the path blank,
@@ -28,7 +31,16 @@ Choose `agy.exe`. Use the direct path if the installation is reached through a l
 `--output-format json`. The usage command completed with exit 0 and a JSON
 object containing `status: SUCCESS` and `command.name: usage`. It started no
 model turn and spent no model quota in the probe. ClawScribe shows the version
-and readiness result. Automatic notes and reviewed personal excerpts need a
+and readiness result. Other results are reported as follows:
+
+| Result of the check | What Settings shows |
+| --- | --- |
+| The CLI says you are not signed in | **Not signed in to Antigravity** with a sign-in step |
+| Connection or proxy failure | A connection error |
+| Quota or rate limit | A usage limit error |
+| Unrecognized output, unexplained failure or timeout | A check error with an optional sign-in step |
+
+Settings shows fixed messages and never the CLI's own diagnostics. Automatic notes and reviewed personal excerpts need a
 verifiable account at dispatch, which the usage result cannot provide.
 
 For each generation the CLI accepts `--print=` first, then
@@ -94,9 +106,10 @@ On Windows the process supervisor uses a kill-on-close job for descendants.
 
 ### Still unverified
 
-- The actual signed-out CLI response was not observed. Usage responses other
-  than the observed successful envelope show **Not signed in**. Failures to
-  start, supervise, or read the CLI version show a check error.
+- The actual signed-out CLI response was not observed. ClawScribe recognizes
+  common sign-in diagnostics. Any other response shows a check error with an
+  optional sign-in step. Failures to start, supervise, or read the CLI version
+  show a check error without one.
 - Profile and credential-store behavior on macOS and Linux was not tested.
   Changing `HOME` can affect access to the macOS keychain. Linux libsecret can
   also need session-bus and runtime-directory access. Both platforms stay disabled.

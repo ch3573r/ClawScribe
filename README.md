@@ -358,8 +358,9 @@ notes readable. If translation fails, review the saved English draft and use
 
 On Windows x64, open **Settings → About → Provider updates** to check, update
 or repair copies of Codex, Claude Code and Antigravity installed by ClawScribe.
-With automatic update checks enabled, a startup notification offers **Review**
-when a managed tool needs attention. Checks use the versions approved for your
+With automatic checks enabled, the notification waits until the window is
+visible. About shows how many tools need attention. Choose **Review** to see
+which copies are in use. Checks use the versions approved for your
 ClawScribe release. Downloads require a click. Existing system installations
 keep their own updater. See [Provider updates](docs/auth/provider-updates.md).
 

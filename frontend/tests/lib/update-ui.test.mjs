@@ -77,6 +77,21 @@ test('the check button and status sit in the card footer, with no time invented'
   assert.doesNotMatch(checkedLabel(at, new Date(2026, 10, 20, 12, 0)), /today/);
 });
 
+test('About keeps showing how many provider tools need attention', () => {
+  const about = pendingProviderTools => {
+    const { About } = loadTsModule('src/components/About.tsx', {
+      'next/image': { __esModule: true, default: () => null },
+      './UpdateChannelSettings': { UpdateChannelSettings: () => null },
+      './UpdateCheckProvider': { useUpdateCheckContext: () => ({ currentVersion: '1.0.0', pendingProviderTools }) },
+      '@/lib/openExternal': { openExternal() {} },
+    });
+    return renderToStaticMarkup(React.createElement(About));
+  };
+  assert.doesNotMatch(about(0), /attention/);
+  assert.match(about(1), /1 needs attention/);
+  assert.match(about(2), /2 need attention/);
+});
+
 test('automatic checks keep running in the tray, change channel and stop when disabled', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const window = new EventTarget();
@@ -100,7 +115,7 @@ test('automatic checks keep running in the tray, change channel and stop when di
   };
   const { UpdateCheckProvider } = loadTsModule('src/components/UpdateCheckProvider.tsx', {
     react: { ...hook.react, useSyncExternalStore: () => snapshot },
-    'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+    'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
     '@/services/updateService': { updateService },
     '@/lib/updatePreferences': {
       AUTO_UPDATE_CHECK_CHANGED_EVENT: 'auto-update',
@@ -114,6 +129,10 @@ test('automatic checks keep running in the tray, change channel and stop when di
   });
   const render = () => hook.render(() => UpdateCheckProvider({ children: null }));
   render(); render();
+  const view = render();
+  assert.equal(view.props.value.pendingProviderTools, 0);
+  view.props.children.find(child => child?.props?.onPendingChange).props.onPendingChange(2);
+  assert.equal(render().props.value.pendingProviderTools, 2);
   window.dispatchEvent(new Event('storage'));
   render();
   t.mock.timers.tick(2000);

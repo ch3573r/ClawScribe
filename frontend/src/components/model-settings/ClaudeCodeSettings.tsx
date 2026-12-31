@@ -72,7 +72,8 @@ export function ClaudeCodeSettings({ state, autosave, model, chooseModel, disabl
     case 'managed_sign_in':
       return <ManagedSignIn onComplete={state.refresh} provider="claude" />;
     case 'not_signed_in':
-      return <CopyCommandRow id="claude-code-command" title="Sign-in command" description="Run this in a terminal to sign in" command="claude auth login" />;
+      return <CopyCommandRow id="claude-code-command" title="Sign-in command"
+        description={windows ? 'Run this in PowerShell to sign in' : 'Run this in a terminal to sign in'} command={status.command} />;
     case 'ready':
       return <SimpleModelSelect value={model} disabled={disabled} feedback={feedback} onChoose={chooseModel}
         options={CLAUDE_CODE_MODELS.map(alias => ({ value: alias, label: alias.charAt(0).toUpperCase() + alias.slice(1) }))} />;

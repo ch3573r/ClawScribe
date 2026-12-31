@@ -298,6 +298,7 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
         super::antigravity_provider::NOT_INSTALLED,
         super::antigravity_provider::INVALID_PROGRAM,
         super::antigravity_provider::USAGE_LIMIT,
+        super::antigravity_provider::OFFLINE,
         super::antigravity_provider::LOGIN,
         super::processor::TRANSLATION_CITATIONS_CHANGED,
     ]
@@ -311,7 +312,7 @@ pub(super) fn known_provider_failure(error: &str) -> Option<String> {
     if error.starts_with("Claude Code sign-in expired")
         || error.starts_with("Claude Code is not signed in")
     {
-        return Some("Run claude auth login, then retry.".into());
+        return Some("Sign in to Claude Code in Summary settings, then retry.".into());
     }
     if error == super::antigravity_provider::MODEL_UNAVAILABLE {
         return Some("Choose an available Antigravity model in Summary settings.".into());

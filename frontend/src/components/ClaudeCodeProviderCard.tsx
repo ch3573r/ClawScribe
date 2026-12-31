@@ -12,7 +12,7 @@ import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/
 export const CLAUDE_CODE_MODELS = ['sonnet', 'opus', 'haiku'];
 export type ClaudeCodeStatus =
   | { state: 'not_installed' }
-  | { state: 'not_signed_in' }
+  | { state: 'not_signed_in'; command: string }
   | { state: 'managed_sign_in' }
   | { state: 'ready'; version: string; plan: string | null }
   | { state: 'error'; message: string };
@@ -124,8 +124,8 @@ export function ClaudeCodeProviderCard({ status, busy, programPath, model, onPro
       </>}
       {!busy && status?.state === 'managed_sign_in' && <ManagedSignIn onComplete={onCheck} provider="claude" />}
       {!busy && status?.state === 'not_signed_in' && <>
-        <p className="text-sm text-muted-foreground">Open a terminal and run this command to sign in.</p>
-        <CopyCommand command="claude auth login" label="Sign-in command" />
+        <p className="text-sm text-muted-foreground">Run this in {isWindows ? 'PowerShell' : 'a terminal'} to sign in.</p>
+        <CopyCommand command={status.command} label="Sign-in command" />
       </>}
       {!busy && status?.state === 'ready' && <>
         <p role="status" className="text-sm text-success">Ready · {status.version}{status.plan ? ` · ${status.plan}` : ''}</p>
