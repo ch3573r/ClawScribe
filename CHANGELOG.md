@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.75.0-preview.2
+
+- Open Settings → About → Provider updates to update or repair ClawScribe’s copies of Codex, Claude Code and Antigravity. See which copy is active and which tools still need attention, even after starting in the tray or skipping a release.
+- Start sign-in for managed Claude Code and Antigravity from Summary settings. Antigravity distinguishes sign-in problems from connection errors, usage limits and inconclusive checks.
+- Backups keep extracted text and citations when reference files are missing. Review affected meetings in the backup report. An older complete backup can restore the missing files, even for meetings already in your library.
+- ClawScribe warns about failed or incomplete scheduled backups. It reserves a slot for a backup with all reference files when possible. Excluding audio takes priority after three new audio-free backups. Earlier builds cannot restore backups that omit missing reference files.
+- To update from preview.1, enable **Include prereleases** in About. Both previews show 0.75.0 in Windows. Use the in-app updater or the NSIS setup installer. Stable stays on 0.73.1.
+- Live provider sign-in and physical audio capture were not tested for this preview. See the [preview notes](https://github.com/ch3573r/ClawScribe/blob/v0.75.0-preview.2/docs/releases/0.75.0-preview.2.md).
+
 ## 0.75.0-preview.1
 
 - Select Codex, Claude Code or Antigravity in Summary settings to check for a compatible CLI. If needed, choose Install to download a verified copy for ClawScribe. Your system PATH stays unchanged.

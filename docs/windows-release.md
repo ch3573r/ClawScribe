@@ -528,7 +528,7 @@ commit separately instead of relabeling the binaries.
 
 ## Artifacts And Signing
 
-For source version 0.75.0-preview.1, installer filenames are:
+For source version 0.75.0-preview.2, installer filenames are:
 
 ```text
 ClawScribe_0.75.0_x64-setup.exe

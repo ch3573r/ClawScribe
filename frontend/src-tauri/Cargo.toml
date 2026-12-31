@@ -1,6 +1,6 @@
 [package]
 name = "clawscribe"
-version = "0.75.0-preview.1"
+version = "0.75.0-preview.2"
 description = "Local-first Windows meeting recorder"
 authors = ["ch3573r"]
 license = "MIT"
