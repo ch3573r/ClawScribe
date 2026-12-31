@@ -78,7 +78,6 @@ pub(crate) fn pin_backup_folder(path: &Path) -> io::Result<Vec<File>> {
     platform::pin_directories(path)
 }
 
-#[cfg(test)]
 pub(crate) fn backup_identity(path: &Path) -> io::Result<serde_json::Value> {
     let file = platform::open_audio(path, false)?;
     owned_backup_identity(&file)

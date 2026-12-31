@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHookHarness, flush } from './hook-harness.mjs';
+import { createHookHarness, deferred, flush } from './hook-harness.mjs';
 import { loadTsModule } from './load-ts-module.mjs';
 
 const jsx = (type, props) => ({ type, props });
@@ -48,4 +48,46 @@ test('the first scheduled backup can exclude audio and previews the selected siz
   onScheduleChanged();
   await flush();
   assert.match(copy(render()), /The last backup does not include recording audio/);
+  status = { ...status, missing_documents: 2, last_complete: 80 };
+  onScheduleChanged();
+  await flush();
+  assert.match(copy(render()), /reference files are missing.*Last saved with all reference files/);
+});
+
+test('a late read cannot hide a backup failure, retries stay quiet and recovery clears the warning', async t => {
+  const hooks = createHookHarness();
+  t.after(hooks.unmount);
+  const notices = [];
+  const dismissed = [];
+  const startup = deferred();
+  let changed;
+  let next = startup.promise;
+  const router = { push() {} };
+  const { BackupScheduleNotice } = loadTsModule('src/components/BackupScheduleNotice.tsx', {
+    react: hooks.react,
+    'next/navigation': { useRouter: () => router },
+    '@tauri-apps/api/event': { listen: async (_, callback) => { changed = callback; return () => {}; } },
+    '@tauri-apps/api/core': { invoke: () => next },
+    sonner: { toast: { warning: (title, options) => notices.push([title, options]), dismiss: id => dismissed.push(id) } },
+  });
+  hooks.render(() => BackupScheduleNotice());
+  await flush();
+  next = { enabled: true, last_error: 'synthetic private detail' };
+  changed();
+  await flush();
+  startup.resolve({ enabled: true, last_error: null });
+  await flush();
+  changed();
+  await flush();
+  assert.equal(notices.length, 1);
+  assert.doesNotMatch(JSON.stringify(notices), /synthetic private detail/);
+  assert.deepEqual(dismissed, []);
+  next = { enabled: true, last_success: 90, last_error: null, missing_documents: 1 };
+  changed();
+  await flush();
+  assert.match(notices.at(-1)[0], /missing reference files/);
+  next = { enabled: true, last_success: 100, last_error: null };
+  changed();
+  await flush();
+  assert.deepEqual(dismissed, [notices[0][1].id]);
 });

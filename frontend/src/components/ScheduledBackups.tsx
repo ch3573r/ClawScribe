@@ -1,24 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { observeBackupSchedule, refreshBackupSchedule, type ScheduleStatus } from '@/lib/backupSchedule';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { formatArchiveBytes } from '@/lib/archive-review';
-
-interface ScheduleStatus {
-  enabled: boolean;
-  exclude_audio: boolean;
-  running: boolean;
-  destination: string | null;
-  last_success: number | null;
-  last_backup_audio_excluded: boolean;
-  last_error: string | null;
-  incomplete_meetings: number;
-  skipped_template_items: number;
-  omitted_saved_live_answers: number;
-}
 
 interface ArchiveStorage {
   saved_audio_bytes: number;
@@ -35,33 +22,13 @@ export function ScheduledBackups({ disabled }: { disabled: boolean }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
-  const statusVersion = useRef(0);
   const switchId = useId();
   const excludeId = useId();
 
-  const refresh = useCallback(async () => {
-    const request = ++statusVersion.current;
-    try {
-      const next = await invoke<ScheduleStatus>('scheduled_backup_status');
-      if (request === statusVersion.current) {
-        setStatus(next);
-        setError('');
-      }
-    } catch (failure) {
-      if (request === statusVersion.current) setError(String(failure));
-    }
-  }, []);
-  useEffect(() => {
-    let active = true;
-    const refreshIfActive = () => { if (active) void refresh(); };
-    const subscription = listen('backup-schedule-changed', refreshIfActive);
-    void subscription.then(refreshIfActive, refreshIfActive);
-    return () => {
-      active = false;
-      statusVersion.current += 1;
-      void subscription.then(unlisten => unlisten(), () => {});
-    };
-  }, [refresh]);
+  useEffect(() => observeBackupSchedule((next, problem) => {
+    setStatus(next);
+    setError(problem);
+  }), []);
 
   useEffect(() => {
     if (disabled) return;
@@ -86,7 +53,7 @@ export function ScheduledBackups({ disabled }: { disabled: boolean }) {
       } else {
         await invoke('set_scheduled_backups', options);
       }
-      await refresh();
+      await refreshBackupSchedule();
     } catch (failure) {
       setError(String(failure));
     } finally {
@@ -104,7 +71,7 @@ export function ScheduledBackups({ disabled }: { disabled: boolean }) {
     <section aria-label="Scheduled backups" className="space-y-3 border-t border-border pt-4">
       <div>
         <h3 className="text-sm font-medium">Scheduled backups</h3>
-        <p className="text-sm text-muted-foreground">Save a backup each day while ClawScribe is open. Keep the three newest scheduled copies.</p>
+        <p className="text-sm text-muted-foreground">Save a backup each day while ClawScribe is open. Keep up to three scheduled copies, reserving one with all reference files when possible.</p>
       </div>
       {!status && !error && <p role="status" className="text-sm">Loading scheduled backup settings…</p>}
       {status && <>
@@ -136,6 +103,11 @@ export function ScheduledBackups({ disabled }: { disabled: boolean }) {
             : `Last saved ${new Date(status.last_success * 1000).toLocaleString()}.`}
           {!status.running && status.last_backup_audio_excluded && ' The last backup does not include recording audio.'}
           {!status.running && status.incomplete_meetings > 0 && ` Incomplete audio in ${status.incomplete_meetings} meetings.`}
+          {!status.running && status.missing_documents > 0 && <span className="mt-1 block text-warning-foreground">
+            {status.missing_documents} reference {status.missing_documents === 1 ? 'file is' : 'files are'} missing.
+            {status.last_complete != null && ` Last saved with all reference files on ${new Date(status.last_complete * 1000).toLocaleString()}.`}
+            {' '}Keep a separate copy of an earlier backup with the originals.
+          </span>}
           {!status.running && status.skipped_template_items > 0 && ` Skipped ${status.skipped_template_items} template ${status.skipped_template_items === 1 ? 'item' : 'items'}.`}
           {!status.running && status.omitted_saved_live_answers > 0 && ` Excluded ${status.omitted_saved_live_answers} saved live ${status.omitted_saved_live_answers === 1 ? 'answer' : 'answers'}.`}
         </p>
