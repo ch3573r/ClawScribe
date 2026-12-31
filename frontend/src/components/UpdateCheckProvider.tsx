@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { updateService, type UpdateChannel, type UpdateSnapshot } from '@/services/updateService';
 import { UpdateDialog } from './UpdateDialog';
+import { ProviderUpdates } from './ProviderUpdates';
 import { showUpdateNotification } from './UpdateNotification';
 import { toast } from 'sonner';
 import { AUTO_UPDATE_CHECK_CHANGED_EVENT, getAutoUpdateCheckEnabled, loadAutoUpdateCheckEnabled } from '@/lib/updatePreferences';
@@ -11,6 +12,7 @@ interface UpdateCheckContextType extends UpdateSnapshot {
   checkForUpdates: (force?: boolean) => Promise<void>;
   setChannel: (channel: UpdateChannel) => Promise<void>;
   showUpdateDialog: () => void;
+  pendingProviderTools: number;
 }
 const UpdateCheckContext = createContext<UpdateCheckContextType | undefined>(undefined);
 const AUTOMATIC_CHECK_INTERVAL_MS = 60 * 60 * 1000;
@@ -19,6 +21,7 @@ export function UpdateCheckProvider({ children }: { children: React.ReactNode })
   const snapshot = useSyncExternalStore(updateService.subscribe, updateService.getSnapshot, updateService.getServerSnapshot);
   const [showDialog, setShowDialog] = useState(false);
   const [autoCheck, setAutoCheck] = useState(false);
+  const [pendingProviderTools, setPendingProviderTools] = useState(0);
   const handleShowDialog = useCallback(() => setShowDialog(true), []);
 
   useEffect(() => { toast.dismiss('clawscribe-update'); }, [snapshot.channel]);
@@ -84,9 +87,10 @@ export function UpdateCheckProvider({ children }: { children: React.ReactNode })
 
   const setChannel = useCallback((channel: UpdateChannel) => updateService.setChannel(channel), []);
   return (
-    <UpdateCheckContext.Provider value={{ ...snapshot, checkForUpdates, setChannel, showUpdateDialog: handleShowDialog }}>
+    <UpdateCheckContext.Provider value={{ ...snapshot, checkForUpdates, setChannel, showUpdateDialog: handleShowDialog, pendingProviderTools }}>
       {children}
       <UpdateDialog open={showDialog} onOpenChange={setShowDialog} />
+      <ProviderUpdates automatic={autoCheck} onPendingChange={setPendingProviderTools} />
     </UpdateCheckContext.Provider>
   );
 }

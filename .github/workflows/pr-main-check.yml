@@ -82,6 +82,10 @@ jobs:
       - name: Test the release asset verifier
         run: node --test scripts/verify-release-assets.test.mjs
 
+      - name: Test provider version comparisons offline
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('scripts/provider-versions.test.mjs') != '' }}
+        run: node --test scripts/provider-versions.test.mjs
+
       - name: Test the native validation wiring
         run: node --test scripts/native-validation-wiring.test.mjs
 

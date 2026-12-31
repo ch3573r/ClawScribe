@@ -81,7 +81,7 @@ fn errors_are_fixed_actionable_messages_never_raw_diagnostics() {
     assert!(map_error("usage limit reached").contains("plan limit"));
     assert!(map_error("rate limit").contains("plan limit"));
     assert!(map_error("authentication expired").contains("expired"));
-    assert!(map_error("Please login").contains("claude auth login"));
+    assert!(map_error("Please login").contains("Summary settings"));
     assert_eq!(
         map_error("secret transcript or token"),
         "Claude Code returned an error"
@@ -237,7 +237,12 @@ async fn fake_status_covers_installed_signed_out_unknown_and_error() {
     ] {
         let fixture = Fixture::new(mode);
         let status = fixture.provider().status().await;
-        assert_eq!(serde_json::to_value(status).unwrap()["state"], expected);
+        let status = serde_json::to_value(status).unwrap();
+        assert_eq!(status["state"], expected);
+        if mode == "signed-out" {
+            let command = status["command"].as_str().unwrap();
+            assert!(command.ends_with("' auth login") && command.contains("claude"));
+        }
     }
 }
 
@@ -734,7 +739,7 @@ fn observed_signed_out_result_and_status_shapes_are_understood() {
     assert!(error.contains("sign-in expired"), "{error}");
     let failed = br#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate"}"#;
     let error = super::parse_result(failed).unwrap_err();
-    assert!(error.contains("claude auth login"), "{error}");
+    assert!(error.contains("Summary settings"), "{error}");
 }
 
 static ENVIRONMENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

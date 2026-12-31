@@ -1,12 +1,12 @@
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
-import { SettingsCard, SettingsRow, SettingsStack } from "@/components/ui/settings-layout";
+import { SettingsCard, SettingsRow, SettingsStack, StatusText } from "@/components/ui/settings-layout";
 import { openExternal } from "@/lib/openExternal";
 import { UpdateChannelSettings } from "./UpdateChannelSettings";
 import { useUpdateCheckContext } from "./UpdateCheckProvider";
 
 export function About({ compact = false }: { compact?: boolean }) {
-  const { currentVersion } = useUpdateCheckContext();
+  const { currentVersion, pendingProviderTools } = useUpdateCheckContext();
   return (
     <SettingsStack>
       <SettingsCard>
@@ -18,6 +18,10 @@ export function About({ compact = false }: { compact?: boolean }) {
           </div>
         </div>
         <UpdateChannelSettings id={compact ? "about-dialog-prerelease" : "about-settings-prerelease"} />
+        <SettingsRow title="Provider tools" description="Review the copies of Codex, Claude Code and Antigravity that ClawScribe installed.">
+          {pendingProviderTools > 0 && <StatusText tone="warning">{pendingProviderTools === 1 ? "1 needs attention" : `${pendingProviderTools} need attention`}</StatusText>}
+          <Button type="button" variant="outline" size="sm" onClick={() => window.dispatchEvent(new Event('review-provider-updates'))}>Provider updates</Button>
+        </SettingsRow>
       </SettingsCard>
       <SettingsCard title="Licensing and bundled software">
         <SettingsRow title="ClawScribe" description="Copyright © 2026 ch3573r. Based on Meetily Community Edition 0.4.0, copyright Zackriya Solutions and contributors. Both are MIT licensed." />

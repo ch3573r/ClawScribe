@@ -1,4 +1,4 @@
-import { InstallProvider } from '@/components/model-settings/InstallProvider';
+import { InstallProvider, ManagedSignIn } from '@/components/model-settings/InstallProvider';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { platform } from '@tauri-apps/plugin-os';
@@ -12,7 +12,7 @@ import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/
 export const CLAUDE_CODE_MODELS = ['sonnet', 'opus', 'haiku'];
 export type ClaudeCodeStatus =
   | { state: 'not_installed' }
-  | { state: 'not_signed_in' }
+  | { state: 'not_signed_in'; command: string }
   | { state: 'managed_sign_in' }
   | { state: 'ready'; version: string; plan: string | null }
   | { state: 'error'; message: string };
@@ -47,7 +47,7 @@ export function useClaudeCodeSettings(active: boolean) {
     return () => { epoch.current += 1; };
   }, [active]);
 
-  const check = async () => {
+  const check = async (persist = true) => {
     if (!active || inFlight.current) return;
     const current = epoch.current;
     inFlight.current = true;
@@ -56,7 +56,7 @@ export function useClaudeCodeSettings(active: boolean) {
       // The core runs only a saved path that passed its checks, so the path is
       // saved first (and refused with a message if it is not acceptable).
       try {
-        await invoke('claude_code_save_config', { config: { programPath: programPath.trim() || null } });
+        if (persist) await invoke('claude_code_save_config', { config: { programPath: programPath.trim() || null } });
       } catch (failure) {
         if (current === epoch.current) setStatus({ state: 'error', message: typeof failure === 'string' && failure.length < 200 ? failure : 'Choose the Claude Code program: a local file named claude, claude.exe, claude.cmd or claude.bat' });
         return;
@@ -72,7 +72,7 @@ export function useClaudeCodeSettings(active: boolean) {
   const save = async () => {
     await invoke('claude_code_save_config', { config: { programPath: programPath.trim() || null } });
   };
-  return { status, programPath, setProgramPath, busy, check, save };
+  return { status, programPath, setProgramPath, busy, check: () => check(), refresh: () => check(false), save };
 }
 
 interface Props {
@@ -122,10 +122,10 @@ export function ClaudeCodeProviderCard({ status, busy, programPath, model, onPro
         {isWindows && <InstallProvider provider="claude" onInstalled={onCheck} />}
         <Button type="button" variant="outline" onClick={installGuide}>Open install guide</Button>
       </>}
-      {!busy && status?.state === 'managed_sign_in' && <CopyCommand command={'& "$env:LOCALAPPDATA\\ClawScribe\\tools\\claude.exe" auth login'} label="Run in PowerShell to sign in" />}
+      {!busy && status?.state === 'managed_sign_in' && <ManagedSignIn onComplete={onCheck} provider="claude" />}
       {!busy && status?.state === 'not_signed_in' && <>
-        <p className="text-sm text-muted-foreground">Open a terminal and run this command to sign in.</p>
-        <CopyCommand command="claude auth login" label="Sign-in command" />
+        <p className="text-sm text-muted-foreground">Run this in {isWindows ? 'PowerShell' : 'a terminal'} to sign in.</p>
+        <CopyCommand command={status.command} label="Sign-in command" />
       </>}
       {!busy && status?.state === 'ready' && <>
         <p role="status" className="text-sm text-success">Ready · {status.version}{status.plan ? ` · ${status.plan}` : ''}</p>
