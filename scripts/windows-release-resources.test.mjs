@@ -6,6 +6,43 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+test('helper staging keeps the portable profile on hits and compiles only on misses', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const root = mkdtempSync(join(tmpdir(), 'clawscribe-helper-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scripts = join(root, 'frontend/scripts');
+  mkdirSync(scripts, { recursive: true });
+  for (const script of ['stage-llama-helper.ps1', 'configure-windows-portability.ps1']) {
+    copyFileSync(new URL('../frontend/scripts/' + script, import.meta.url), join(scripts, script));
+  }
+  const envFile = join(root, 'env');
+  const binary = join(root, 'frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe');
+  const run = restored => spawnSync('pwsh', ['-NoProfile', '-Command',
+    '& ./frontend/scripts/stage-llama-helper.ps1 -Restored:($env:RESTORED -eq "true")'],
+  { cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_ENV: envFile, RESTORED: String(restored),
+    RUSTFLAGS: '', CARGO_ENCODED_RUSTFLAGS: '', PATH: root + ';' + process.env.PATH } });
+
+  const build = join(root, 'target/x86_64-pc-windows-msvc/release');
+  mkdirSync(build, { recursive: true });
+  writeFileSync(join(build, 'llama-helper.exe'), 'compiled');
+  writeFileSync(join(root, 'cargo.cmd'),
+    '@if not "%*"=="build -p llama-helper --release --locked --target x86_64-pc-windows-msvc" exit /b 1\r\n');
+  assert.notEqual(run(true).status, 0, 'a reported hit must already be staged');
+  const miss = run(false);
+  assert.equal(miss.status, 0, miss.stderr);
+  assert.equal(readFileSync(binary, 'utf8'), 'compiled');
+  writeFileSync(join(root, 'cargo.cmd'), '@exit /b 1\r\n');
+  writeFileSync(binary, 'restored');
+  writeFileSync(envFile, '');
+  const hit = run(true);
+  assert.equal(hit.status, 0, hit.stderr);
+  assert.equal(readFileSync(binary, 'utf8'), 'restored');
+  const flags = readFileSync(envFile, 'utf8');
+  assert.match(flags, /RUSTFLAGS=-C target-cpu=x86-64-v2/);
+  assert.match(flags, /CMAKE_PROJECT_INCLUDE=.*portable-ggml\.cmake/);
+});
+
 test('installer preparation requires matching encoder source and nonempty notices', {
   skip: process.platform !== 'win32',
 }, t => {

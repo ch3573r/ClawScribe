@@ -89,6 +89,10 @@ jobs:
       - name: Test the native validation wiring
         run: node --test scripts/native-validation-wiring.test.mjs
 
+      - name: Test Windows dependency reuse
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('scripts/windows-dependencies.test.mjs') != '' }}
+        run: node --test scripts/windows-dependencies.test.mjs
+
       - name: Test the native result lookup
         run: node --test scripts/find-tested-tree.test.mjs
 

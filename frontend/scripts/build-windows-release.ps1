@@ -8,7 +8,8 @@ param(
     # With -CheckOnly: run only the native Rust validation and native tests.
     # Frontend typecheck and tests are covered by their own job. The frontend
     # assets the native build embeds are still rebuilt from the reviewed sources.
-    [switch]$NativeOnly
+    [switch]$NativeOnly,
+    [switch]$ParallelHelperTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -160,7 +161,7 @@ if ($CheckOnly) {
         if ($LASTEXITCODE -ne 0) { throw "Frontend regression tests failed." }
     }
     $nativeFeatures =if ($Feature -eq "cpu") { "" } else { $Feature }
-    & (Join-Path $PSScriptRoot "test-windows-native.ps1") -Features $nativeFeatures
+    & (Join-Path $PSScriptRoot "test-windows-native.ps1") -Features $nativeFeatures -ParallelHelperTests:$ParallelHelperTests
     exit 0
 }
 

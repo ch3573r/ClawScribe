@@ -1,5 +1,6 @@
 param(
-    [string]$Features = "windows-gpu"
+    [string]$Features = "windows-gpu",
+    [switch]$ParallelHelperTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,8 +99,10 @@ try {
     # Match the DLL set shipped beside the installed application. Cargo's test
     # executable lives outside Tauri's bundle layout.
     $env:PATH = "$runtime;$previousPath"
-    & cargo test -p llama-helper --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
-    if ($LASTEXITCODE -ne 0) { throw "Local summary helper regression tests failed." }
+    if (!$ParallelHelperTests) {
+        & cargo test -p llama-helper --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+        if ($LASTEXITCODE -ne 0) { throw "Local summary helper regression tests failed." }
+    }
 
     $metadataText = & cargo metadata --locked --format-version 1 --no-deps --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw "Cargo metadata failed." }
