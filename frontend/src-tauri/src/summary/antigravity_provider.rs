@@ -13,8 +13,7 @@ use tokio::{process::Command, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(300);
-pub(super) const LOGIN: &str =
-    "Antigravity is not signed in. Open a terminal and run agy to sign in";
+pub(super) const LOGIN: &str = "Antigravity is not signed in. Open Summary settings to sign in";
 pub(super) const WINDOWS_ONLY: &str = "Antigravity is available on Windows only.";
 pub(super) const NOT_INSTALLED: &str =
     "Antigravity was not found. Install it in Summary settings or update Program path";
@@ -22,6 +21,12 @@ pub(super) const INVALID_PROGRAM: &str = "Choose the full path to a local Antigr
 const GENERIC_ERROR: &str = "Antigravity returned an error";
 const UNREADABLE: &str = "Antigravity returned an unreadable response";
 const TIMED_OUT: &str = "Antigravity timed out. Try again";
+pub(super) const OFFLINE: &str =
+    "Antigravity could not connect. Check your connection and try again";
+const USAGE_UNREADABLE: &str =
+    "Antigravity returned an unreadable usage response. Try again or sign in again";
+const SIGN_IN_UNCONFIRMED: &str =
+    "Could not confirm your Antigravity sign-in. Try again or sign in again";
 const INTERRUPTED: &str = "Antigravity interrupted the request. Try again";
 pub(super) const USAGE_LIMIT: &str =
     "Antigravity usage limit reached. Try again after your limit resets";
@@ -49,10 +54,49 @@ pub struct AntigravityConfig {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AntigravityStatus {
     NotInstalled,
-    NotSignedIn { version: String },
+    NotSignedIn {
+        version: String,
+        command: String,
+    },
     ManagedSignIn,
-    Ready { version: String },
-    Error { message: String },
+    Ready {
+        version: String,
+    },
+    Error {
+        message: String,
+        /// Offered when the check could not tell whether the user is signed in.
+        sign_in: Option<SignIn>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignIn {
+    Managed,
+    Command { command: String },
+}
+
+impl SignIn {
+    fn new(program: &Path, version: &semver::Version) -> Self {
+        if super::cli_install::AGY.is_managed(program) {
+            Self::Managed
+        } else {
+            Self::Command {
+                command: sign_in_command(program, version),
+            }
+        }
+    }
+}
+
+/// PowerShell command for the checked program, whether or not it is on PATH.
+fn sign_in_command(program: &Path, version: &semver::Version) -> String {
+    // `agy login` was added in 1.5.28. Earlier versions sign in on launch.
+    let login = if *version >= semver::Version::new(1, 5, 28) {
+        " login"
+    } else {
+        ""
+    };
+    format!("{}{login}", super::cli_install::powershell_program(program))
 }
 
 #[derive(Clone)]
@@ -154,16 +198,12 @@ pub async fn antigravity_check_status<R: Runtime>(
     .await
     .map_err(|_| "Could not check Antigravity")?;
     Ok(match program {
-        Ok(Some(path)) => match probe_status(|| Command::new(&path)).await {
-            AntigravityStatus::NotSignedIn { .. }
-                if super::cli_install::AGY.path().as_ref() == Some(&path) =>
-            {
-                AntigravityStatus::ManagedSignIn
-            }
-            status => status,
-        },
+        Ok(Some(path)) => probe_status(&path, || Command::new(&path)).await,
         Ok(None) => AntigravityStatus::NotInstalled,
-        Err(message) => AntigravityStatus::Error { message },
+        Err(message) => AntigravityStatus::Error {
+            message,
+            sign_in: None,
+        },
     })
 }
 
@@ -208,10 +248,31 @@ fn validate_program(path: &str) -> Result<PathBuf, String> {
     if !crate::local_path::is_local_canonical(&resolved) || !program_file(&resolved) {
         return Err(INVALID_PROGRAM.into());
     }
-    Ok(resolved)
+    Ok(without_verbatim_prefix(resolved))
+}
+
+/// Windows canonical paths start with `\\?\`, which neither matches the managed
+/// path nor belongs in a command shown to the user.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if crate::local_path::is_local_path_text(plain) => plain.into(),
+        _ => path,
+    }
+}
+
+/// The user's own installation, if that is the copy ClawScribe would run.
+/// Checks file metadata only; it never hashes or starts a program.
+pub(super) fn external_program(app: &AppHandle<impl Runtime>) -> Result<Option<PathBuf>, String> {
+    let provider = provider_from_data(&app_data(app)?)?;
+    resolve_unmanaged(&provider.config)
 }
 
 fn resolve_program(config: &AntigravityConfig) -> Result<Option<PathBuf>, String> {
+    Ok(super::cli_install::AGY.resolve(resolve_unmanaged(config)?))
+}
+
+/// The configured program or the first one found, without the managed fallback.
+fn resolve_unmanaged(config: &AntigravityConfig) -> Result<Option<PathBuf>, String> {
     if let Some(path) = config
         .program_path
         .as_deref()
@@ -225,16 +286,20 @@ fn resolve_program(config: &AntigravityConfig) -> Result<Option<PathBuf>, String
     let fallback = home
         .map(PathBuf::from)
         .map(|path| path.join(".local").join("bin"));
-    Ok(std::env::split_paths(&path)
-        .chain(fallback)
-        .chain(dirs::data_local_dir().map(|dir| dir.join("agy/bin")))
-        .map(|dir| dir.join(PROGRAM_NAME))
-        .filter_map(|path| validate_program(path.to_str()?).ok())
-        .next()
-        .or_else(|| super::cli_install::AGY.installed()))
+    Ok(first_program(
+        std::env::split_paths(&path)
+            .chain(fallback)
+            .chain(dirs::data_local_dir().map(|dir| dir.join("agy").join("bin"))),
+    ))
 }
 
-fn prepare_session(command: &mut Command, scratch: &Path) -> Result<(), String> {
+fn first_program(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    directories
+        .into_iter()
+        .find_map(|dir| validate_program(dir.join(PROGRAM_NAME).to_str()?).ok())
+}
+
+pub(super) fn prepare_session(command: &mut Command, scratch: &Path) -> Result<(), String> {
     prepare_session_with_environment(command, scratch, |name| std::env::var_os(name))
 }
 
@@ -308,48 +373,105 @@ async fn run_isolated(
     .await
 }
 
-async fn probe_status(make_command: impl Fn() -> Command) -> AntigravityStatus {
-    let result = async {
-        let token = CancellationToken::new();
-        let mut command = make_command();
-        command.arg("--version");
-        let output = run_isolated(
-            command,
-            String::new(),
-            token.clone(),
-            Duration::from_secs(10),
-        )
-        .await?;
-        let version = [&output.stdout, &output.stderr]
-            .into_iter()
-            .filter(|_| output.status.success())
-            .filter_map(|bytes| std::str::from_utf8(bytes).ok().map(str::trim))
-            .filter(|text| text.len() <= 40)
-            .find_map(|text| semver::Version::parse(text).ok())
-            .ok_or("Could not read the Antigravity version. Check Program path")?
-            .to_string();
-
-        let mut command = make_command();
-        command.args(["--print=/usage", "--output-format", "json"]);
-        let output = run_isolated(command, String::new(), token, Duration::from_secs(15)).await?;
-        let usage = serde_json::from_slice::<Value>(&output.stdout).ok();
-        if output.status.success()
-            && usage.is_some_and(|value| {
-                value.get("status").and_then(Value::as_str) == Some("SUCCESS")
-                    && value.pointer("/command/name").and_then(Value::as_str) == Some("usage")
-            })
-        {
-            Ok(AntigravityStatus::Ready { version })
-        } else {
-            Ok(AntigravityStatus::NotSignedIn { version })
+async fn probe_status(program: &Path, make_command: impl Fn() -> Command) -> AntigravityStatus {
+    let version = match probe_version(make_command()).await {
+        Ok(version) => version,
+        Err(message) if message == NOT_INSTALLED => return AntigravityStatus::NotInstalled,
+        Err(message) => {
+            return AntigravityStatus::Error {
+                message,
+                sign_in: None,
+            }
         }
+    };
+    let mut command = make_command();
+    command.args(["--print=/usage", "--output-format", "json"]);
+    let usage = run_isolated(
+        command,
+        String::new(),
+        CancellationToken::new(),
+        Duration::from_secs(15),
+    )
+    .await
+    .and_then(|output| {
+        check_usage(output.status.success(), &output.stdout, &output.stderr).map_err(str::to_owned)
+    });
+    let Err(message) = usage else {
+        return AntigravityStatus::Ready {
+            version: version.to_string(),
+        };
+    };
+    let sign_in = SignIn::new(program, &version);
+    if message == LOGIN {
+        return match sign_in {
+            SignIn::Managed => AntigravityStatus::ManagedSignIn,
+            SignIn::Command { command } => AntigravityStatus::NotSignedIn {
+                version: version.to_string(),
+                command,
+            },
+        };
     }
-    .await;
-    match result {
-        Ok(status) => status,
-        Err(message) if message == NOT_INSTALLED => AntigravityStatus::NotInstalled,
-        Err(message) => AntigravityStatus::Error { message },
+    // Signing in cannot fix a connection or quota failure. A signed-out CLI may
+    // wait for input or answer in a form this version does not recognize.
+    let ambiguous = [TIMED_OUT, USAGE_UNREADABLE, SIGN_IN_UNCONFIRMED].contains(&message.as_str());
+    AntigravityStatus::Error {
+        message,
+        sign_in: ambiguous.then_some(sign_in),
     }
+}
+
+async fn probe_version(mut command: Command) -> Result<semver::Version, String> {
+    command.arg("--version");
+    let output = run_isolated(
+        command,
+        String::new(),
+        CancellationToken::new(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let version = [&output.stdout, &output.stderr]
+        .into_iter()
+        .filter(|_| output.status.success())
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok().map(str::trim))
+        .filter(|text| text.len() <= 40)
+        .find_map(|text| semver::Version::parse(text).ok());
+    version.ok_or_else(|| "Could not read the Antigravity version. Check Program path".into())
+}
+
+/// Reports a fixed message. Only an explicit diagnostic counts as signed out.
+fn check_usage(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<(), &'static str> {
+    let reported = match serde_json::from_slice::<Value>(stdout) {
+        Ok(usage) => {
+            if success
+                && usage.get("status").and_then(Value::as_str) == Some("SUCCESS")
+                && usage.pointer("/command/name").and_then(Value::as_str) == Some("usage")
+            {
+                return Ok(());
+            }
+            usage
+                .get("error")
+                .and_then(error_details)
+                .or_else(|| error_details(&usage))
+        }
+        Err(_) => map_error(&String::from_utf8_lossy(stdout)),
+    };
+    let stderr = String::from_utf8_lossy(stderr);
+    // A failed connection can also surface as an authentication error.
+    if is_offline(&stderr.to_ascii_lowercase()) {
+        return Err(match reported {
+            Some(USAGE_LIMIT) => USAGE_LIMIT,
+            Some(LOGIN) => SIGN_IN_UNCONFIRMED,
+            _ => OFFLINE,
+        });
+    }
+    Err(reported
+        .or_else(|| stderr_diagnostic(&stderr))
+        .filter(|message| *message != MODEL_UNAVAILABLE)
+        .unwrap_or(if success {
+            USAGE_UNREADABLE
+        } else {
+            SIGN_IN_UNCONFIRMED
+        }))
 }
 
 impl AntigravityProvider {
@@ -407,9 +529,33 @@ async fn generate_with_command(
     parse_session(output.status.success(), &output.stdout, &output.stderr)
 }
 
+fn is_offline(lowercase: &str) -> bool {
+    [
+        "dial tcp",
+        "x509",
+        "tls handshake timeout",
+        "i/o timeout",
+        "context deadline exceeded",
+        "no such host",
+        "enotfound",
+        "eai_again",
+        "econnrefused",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "network is unreachable",
+        "no internet",
+        "proxy authentication required",
+    ]
+    .iter()
+    .any(|message| lowercase.contains(message))
+}
+
 fn map_error(diagnostic: &str) -> Option<&'static str> {
     let text = diagnostic.to_ascii_lowercase();
-    if [
+    if is_offline(&text) {
+        Some(OFFLINE)
+    } else if [
         "not signed in",
         "not logged in",
         "unauthenticated",
@@ -444,7 +590,7 @@ fn map_error(diagnostic: &str) -> Option<&'static str> {
 
 fn error_details(value: &Value) -> Option<&'static str> {
     value.as_str().and_then(map_error).or_else(|| {
-        ["code", "message", "finished_reason"]
+        ["status", "code", "message", "finished_reason"]
             .into_iter()
             .filter_map(|key| value.get(key).and_then(Value::as_str))
             .find_map(map_error)
@@ -483,6 +629,16 @@ fn terminal_result(stdout: &[u8]) -> Option<PrintResult> {
     None
 }
 
+fn stderr_diagnostic(stderr: &str) -> Option<&'static str> {
+    stderr
+        .lines()
+        .rev()
+        .filter_map(|line| line.strip_prefix("AGY_ERROR:"))
+        .filter_map(|json| serde_json::from_str::<Value>(json).ok())
+        .find_map(|value| error_details(&value))
+        .or_else(|| map_error(stderr))
+}
+
 fn parse_session(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<String, String> {
     let terminal = terminal_result(stdout);
     if let Some(result) = &terminal {
@@ -505,14 +661,7 @@ fn parse_session(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<String, 
             return Err(error.into());
         }
     }
-    let stderr = String::from_utf8_lossy(stderr);
-    let diagnostic = stderr
-        .lines()
-        .rev()
-        .filter_map(|line| line.strip_prefix("AGY_ERROR:"))
-        .filter_map(|json| serde_json::from_str::<Value>(json).ok())
-        .find_map(|value| error_details(&value))
-        .or_else(|| map_error(&stderr));
+    let diagnostic = stderr_diagnostic(&String::from_utf8_lossy(stderr));
     let fallback = if success && terminal.is_none() {
         UNREADABLE
     } else {

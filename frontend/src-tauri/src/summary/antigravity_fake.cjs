@@ -29,9 +29,18 @@ process.stdin.on('end', () => {
     return;
   }
   if (args[0] === '--print=/usage') {
-    if (mode === 'usage-signed-out') {
-      console.error('Fixture account unavailable');
-      process.exitCode = 3;
+    const failures = {
+      'usage-signed-out': 'Not signed in. Fixture account: private@example.invalid',
+      'usage-offline': 'Failed to authenticate: dial tcp: lookup example.invalid: no such host',
+      'usage-quota': 'AGY_ERROR: {"code":"RESOURCE_EXHAUSTED","message":"Private diagnostic"}',
+      'usage-ambiguous': 'Fixture account unavailable: private@example.invalid',
+    };
+    if (failures[mode]) {
+      console.error(failures[mode]);
+      process.exitCode = 1;
+    } else if (mode === 'usage-signed-out-json') {
+      send({ status: 'ERROR', error: { code: 'UNAUTHENTICATED', message: 'Private diagnostic' } });
+      process.exitCode = 1;
     } else if (mode === 'usage-malformed') console.log('Unrecognized usage output');
     else send({ status: 'SUCCESS', command: { name: mode === 'usage-other' ? 'other' : 'usage' } });
     return;

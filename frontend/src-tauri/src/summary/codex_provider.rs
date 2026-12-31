@@ -11,18 +11,18 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::time::{sleep, timeout};
 
-mod runtime;
+pub(crate) mod runtime;
 
 const DEFAULT_CODEX_MODEL: &str = "gpt-5.6-sol";
 const LEGACY_DEFAULT_CODEX_MODEL: &str = "gpt-5.1-codex";
 const DEFAULT_CODEX_TIMEOUT_SECONDS: u64 = 600;
-const CODEX_RUNTIME_VERSION: &str = "0.169.0";
+const CODEX_RUNTIME_VERSION: &str = "0.180.0";
 const CODEX_RUNTIME_TARGET: &str = "x86_64-pc-windows-msvc";
-const CODEX_RUNTIME_SOURCE_PACKAGE: &str = "@openai/codex@0.169.0-win32-x64";
+const CODEX_RUNTIME_SOURCE_PACKAGE: &str = "@openai/codex@0.180.0-win32-x64";
 const CODEX_RUNTIME_SOURCE_URL: &str =
-    "https://registry.npmjs.org/@openai/codex/-/codex-0.169.0-win32-x64.tgz";
+    "https://registry.npmjs.org/@openai/codex/-/codex-0.180.0-win32-x64.tgz";
 const CODEX_RUNTIME_SHA256: &str =
-    "ce1945eb440b5481ed1233ebaf32b7056ee7e4e452fa62ffe1cbfb26103cdee0";
+    "1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2";
 const CODEX_APP_SERVER_MISSING: &str =
     "No verified Codex runtime found. Install Codex in ClawScribe to use this provider.";
 const CODEX_REAUTH_MESSAGE: &str =
@@ -1580,15 +1580,16 @@ impl CodexAppServerProvider {
             },
         };
 
+        let current_managed = verified.kind == "managed"
+            && verified.version.as_deref() == Some(CODEX_RUNTIME_VERSION);
         Ok(CodexInstallationStatus {
             found: true,
             version: verified.version.clone(),
             path: Some(verified.binary.to_string_lossy().to_string()),
-            runtime_sha256: (verified.kind == "managed").then(|| CODEX_RUNTIME_SHA256.to_string()),
-            runtime_source_package: (verified.kind == "managed")
+            runtime_sha256: current_managed.then(|| CODEX_RUNTIME_SHA256.to_string()),
+            runtime_source_package: current_managed
                 .then(|| CODEX_RUNTIME_SOURCE_PACKAGE.to_string()),
-            runtime_source_url: (verified.kind == "managed")
-                .then(|| CODEX_RUNTIME_SOURCE_URL.to_string()),
+            runtime_source_url: current_managed.then(|| CODEX_RUNTIME_SOURCE_URL.to_string()),
             runtime_kind: verified.kind.to_string(),
             codex_home,
             codex_home_mode: self.config.effective_home_mode(),
@@ -2727,7 +2728,7 @@ impl CodexAccountState {
     }
 }
 
-// Pinned 0.169.0 ThreadStartParams / TurnStartParams. Apply independently of home mode.
+// Pinned 0.180.0 ThreadStartParams / TurnStartParams. Apply independently of home mode.
 fn restricted_thread_params(model: &str, cwd: &Path) -> Value {
     serde_json::json!({ "model": model, "cwd": cwd, "approvalPolicy": "never",
         "sandbox": "read-only", "ephemeral": true,

@@ -1,0 +1,30 @@
+name: Provider version review
+on:
+  schedule:
+    - cron: '17 7 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  versions:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Check hosted runner and repository visibility
+        shell: pwsh
+        env:
+          REPOSITORY_PUBLIC: ${{ github.event.repository.private == false }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:REPOSITORY_PUBLIC -ne 'true') {
+            throw 'Only standard GitHub runners for public repositories are allowed.'
+          }
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.21.0'
+      - name: Compare verified Windows pins with vendor releases
+        run: node scripts/provider-versions.mjs

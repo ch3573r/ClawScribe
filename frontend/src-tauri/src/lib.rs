@@ -1081,6 +1081,8 @@ pub fn run() {
             openai::openai::get_openai_models,
             summary::codex_provider::codex_get_config,
             summary::cli_install::install_provider_cli,
+            summary::cli_install::managed_provider_versions,
+            summary::cli_install::sign_in_managed_cli,
             summary::claude_code_provider::claude_code_get_config,
             summary::claude_code_provider::claude_code_save_config,
             summary::claude_code_provider::claude_code_check_status,

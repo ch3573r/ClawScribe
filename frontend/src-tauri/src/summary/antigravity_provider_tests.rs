@@ -161,7 +161,8 @@ fn session_environment_preserves_proxy_and_certificate_variables_only_from_the_a
 #[tokio::test]
 async fn version_and_usage_probe_reports_readiness_without_sending_prompts() {
     let fixture = Fixture::new();
-    let found = probe_status(|| fixture.command("ready")).await;
+    let program = Path::new(r"C:\Synthetic tools\agy.exe");
+    let found = probe_status(program, || fixture.command("ready")).await;
     assert_eq!(
         serde_json::to_value(found).unwrap(),
         json!({"state":"ready", "version":"1.5.16"})
@@ -178,18 +179,56 @@ async fn version_and_usage_probe_reports_readiness_without_sending_prompts() {
         assert_eq!(run["input"], "");
         assert_isolated(run);
     }
-    for mode in ["usage-signed-out", "usage-malformed", "usage-other"] {
-        let status = probe_status(|| fixture.command(mode)).await;
-        assert_eq!(
-            serde_json::to_value(status).unwrap(),
-            json!({"state":"not_signed_in", "version":"1.5.16"})
-        );
+    let command = r"& 'C:\Synthetic tools\agy.exe'";
+    let recovery = json!({"kind":"command", "command":command});
+    let signed_out = json!({"state":"not_signed_in", "version":"1.5.16", "command":command});
+    let error = |message: &str, sign_in: &Value| json!({"state":"error", "message":message, "sign_in":sign_in});
+    for (mode, expected) in [
+        ("usage-signed-out", signed_out.clone()),
+        ("usage-signed-out-json", signed_out),
+        ("usage-offline", error(OFFLINE, &Value::Null)),
+        ("usage-quota", error(USAGE_LIMIT, &Value::Null)),
+        ("usage-malformed", error(USAGE_UNREADABLE, &recovery)),
+        ("usage-other", error(USAGE_UNREADABLE, &recovery)),
+        ("usage-ambiguous", error(SIGN_IN_UNCONFIRMED, &recovery)),
+    ] {
+        let status = probe_status(program, || fixture.command(mode)).await;
+        assert_eq!(serde_json::to_value(status).unwrap(), expected, "{mode}");
         assert_isolated(&fixture.observed());
     }
-    let unknown = probe_status(|| fixture.command("bad-version")).await;
-    assert!(matches!(unknown, AntigravityStatus::Error { .. }));
-    let missing = probe_status(|| Command::new(fixture.dir.path().join(PROGRAM_NAME))).await;
+    // Telemetry noise cannot turn an explicit limit into a connectivity error.
+    for (status, expected) in [
+        ("RESOURCE_EXHAUSTED", USAGE_LIMIT),
+        ("UNAUTHENTICATED", SIGN_IN_UNCONFIRMED),
+    ] {
+        let reply = json!({"error":{"status": status, "code": 401}}).to_string();
+        assert_eq!(
+            check_usage(false, reply.as_bytes(), b"telemetry connection refused"),
+            Err(expected)
+        );
+    }
+    let unknown = probe_status(program, || fixture.command("bad-version")).await;
+    assert!(matches!(
+        unknown,
+        AntigravityStatus::Error { sign_in: None, .. }
+    ));
+    let missing = probe_status(program, || {
+        Command::new(fixture.dir.path().join(PROGRAM_NAME))
+    })
+    .await;
     assert!(matches!(missing, AntigravityStatus::NotInstalled));
+}
+
+#[test]
+fn sign_in_command_quotes_the_program_and_matches_its_version() {
+    let command = |path: &str, version: &str| {
+        sign_in_command(Path::new(path), &semver::Version::parse(version).unwrap())
+    };
+    assert_eq!(command(r"C:\a b\agy.exe", "1.5.27"), r"& 'C:\a b\agy.exe'");
+    assert_eq!(
+        command("C:\\it's $x \u{2019}\\agy.exe", "1.5.28"),
+        "& 'C:\\it''s $x \u{2019}\u{2019}\\agy.exe' login"
+    );
 }
 
 #[test]
@@ -204,7 +243,16 @@ fn saved_program_paths_are_local_and_accept_only_the_native_program_name() {
     }
     #[cfg(unix)]
     let valid = valid.canonicalize().unwrap();
-    assert!(validate_program(valid.to_str().unwrap()).is_ok());
+    let resolved = validate_program(valid.to_str().unwrap()).unwrap();
+    assert!(!resolved.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(
+        first_program([
+            PathBuf::from("relative"),
+            dir.path().join("missing"),
+            valid.parent().unwrap().to_owned(),
+        ]),
+        Some(resolved)
+    );
     let wrong = valid.with_file_name("node.exe");
     std::fs::copy(&valid, &wrong).unwrap();
     assert_eq!(
