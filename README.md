@@ -12,11 +12,11 @@ recovery, and brings everything from the 0.72 and 0.73 previews to stable. See
 the [release notes](docs/releases/0.73.1.md) and
 [download the latest stable Windows release](https://github.com/ch3573r/ClawScribe/releases/latest).
 
-**0.75.0-preview.1** checks for Codex, Claude Code and Antigravity when you
-select them in Summary settings. If a compatible tool is missing, you can
-install a verified copy for ClawScribe. Codex is no longer bundled. If you
-use it for automatic notes, check its setup after upgrading. See the
-[preview notes](docs/releases/0.75.0-preview.1.md) for setup and updater details.
+**0.75.0-preview.2** lets you update or repair ClawScribe’s copies of Codex,
+Claude Code and Antigravity. Library backups now keep extracted text and
+citations when a reference file is missing. See the
+[preview notes](docs/releases/0.75.0-preview.2.md) for recovery instructions
+and how to update from preview.1.
 
 ClawScribe is based on Meetily Community Edition **0.4.0**. Attribution and
 license details are in [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md),
