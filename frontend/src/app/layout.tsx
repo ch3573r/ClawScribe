@@ -34,6 +34,7 @@ import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioF
 import { installTeamsDetectionDebugBridge } from '@/services/teamsDetectionService'
 import { useRouter } from 'next/navigation'
 import { ThemeInitializer } from '@/components/ThemeSettings'
+import { BackupScheduleNotice } from '@/components/BackupScheduleNotice'
 import { AppShortcuts } from '@/components/AppShortcuts'
 import { RecordingRequests } from '@/components/RecordingRequests'
 import { ArchiveStorageDialog } from '@/components/Archive/ArchiveStorageDialog'
@@ -324,6 +325,7 @@ export default function RootLayout({
           </a>
         )}
         <AppTitlebar />
+        {showOnboarding === false && !recoveryLibrary && <BackupScheduleNotice />}
         <RetranscriptionProvider>
           <RecordingStateProvider>
             <TranscriptProvider>

@@ -2,8 +2,8 @@
 //! profile are eligible for retention.
 use super::{
     archive::storage::{
-        mark_backup_stage, pin_backup_folder, published_backup_identity, remove_backup_stage,
-        remove_owned_backup,
+        backup_identity, mark_backup_stage, pin_backup_folder, published_backup_identity,
+        remove_backup_stage, remove_owned_backup,
     },
     backup,
 };
@@ -53,6 +53,12 @@ struct Schedule {
     skipped_template_items: usize,
     #[serde(default)]
     omitted_saved_live_answers: u64,
+    /// Reference originals missing from the last saved backup.
+    #[serde(default)]
+    missing_documents: usize,
+    /// Last backup without missing originals, once a later one lacks some.
+    #[serde(default)]
+    last_complete: Option<i64>,
     files: Vec<OwnedArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staging: Option<OwnedArchive>,
@@ -62,6 +68,12 @@ struct Schedule {
 struct OwnedArchive {
     id: Uuid,
     identity: serde_json::Value,
+    /// Reference originals were missing. Earlier versions failed instead of
+    /// saving such an archive, so their entries are correctly false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    audio_excluded: bool,
 }
 
 #[derive(Serialize)]
@@ -76,6 +88,8 @@ pub(crate) struct ScheduleStatus {
     incomplete_meetings: usize,
     skipped_template_items: usize,
     omitted_saved_live_answers: u64,
+    missing_documents: usize,
+    last_complete: Option<i64>,
 }
 
 impl Schedule {
@@ -92,6 +106,8 @@ impl Schedule {
             incomplete_meetings: 0,
             skipped_template_items: 0,
             omitted_saved_live_answers: 0,
+            missing_documents: 0,
+            last_complete: None,
             files: Vec::new(),
             staging: None,
         }
@@ -112,21 +128,64 @@ impl Schedule {
                 .is_none_or(|then| elapsed(now, then, RETRY))
     }
 
+    fn last_complete(&self) -> Option<i64> {
+        if self.missing_documents == 0 {
+            self.last_success
+        } else {
+            self.last_complete
+        }
+    }
+
+    fn track(&mut self, id: Uuid, identity: serde_json::Value, missing: usize, now: i64) {
+        self.last_complete = self.last_complete();
+        self.files.push(OwnedArchive {
+            id,
+            identity,
+            partial: missing > 0,
+            audio_excluded: self.exclude_audio,
+        });
+        self.missing_documents = missing;
+        self.last_success = Some(now);
+    }
+
+    /// Protect the most recent copy with all reference files. After three
+    /// audio-free backups the user's exclusion setting takes precedence.
     fn prune(&mut self) -> bool {
-        let old = self.files.len().saturating_sub(KEEP);
         let folder = self.folder();
+        let audio_free = self.files.len() >= KEEP
+            && self
+                .files
+                .iter()
+                .rev()
+                .take(KEEP)
+                .all(|file| file.audio_excluded);
+        let complete = self
+            .files
+            .iter()
+            .rev()
+            .find(|entry| {
+                if entry.partial || (audio_free && !entry.audio_excluded) {
+                    return false;
+                }
+                // A replacement is not a fallback. Preserve the existing
+                // protection on transient access errors.
+                match backup_identity(&folder.join(filename(entry.id))) {
+                    Ok(actual) => actual == entry.identity,
+                    Err(error) => error.kind() != io::ErrorKind::NotFound,
+                }
+            })
+            .map(|entry| entry.id);
+        let mut expired = self.files.len().saturating_sub(KEEP);
         let mut success = true;
-        let mut index = 0;
         self.files.retain(|entry| {
-            let expired = index < old;
-            index += 1;
-            if expired
-                && remove_owned_backup(&folder.join(filename(entry.id)), &entry.identity).is_err()
-            {
-                success = false;
+            if expired == 0 || Some(entry.id) == complete {
                 return true;
             }
-            !expired
+            expired -= 1;
+            let removed =
+                remove_owned_backup(&folder.join(filename(entry.id)), &entry.identity).is_ok();
+            success &= removed;
+            !removed
         });
         success
     }
@@ -162,7 +221,12 @@ impl Schedule {
             .map_err(|_| "Could not reserve the scheduled backup staging file.")?;
         // Write the ownership record before any archive bytes. Only this exact
         // file can be cleaned after interruption, and failed reservations back off.
-        self.staging = Some(OwnedArchive { id, identity });
+        self.staging = Some(OwnedArchive {
+            id,
+            identity,
+            partial: false,
+            audio_excluded: false,
+        });
         self.last_failure = Some(now);
         save(settings, self)?;
         output.disable_cleanup(true);
@@ -264,6 +328,10 @@ pub(crate) async fn scheduled_backup_status(app: AppHandle) -> Result<ScheduleSt
             omitted_saved_live_answers: schedule
                 .as_ref()
                 .map_or(0, |schedule| schedule.omitted_saved_live_answers),
+            missing_documents: schedule
+                .as_ref()
+                .map_or(0, |schedule| schedule.missing_documents),
+            last_complete: schedule.as_ref().and_then(Schedule::last_complete),
         })
     })
     .await
@@ -489,8 +557,12 @@ async fn run_backup(
     .map_err(|_| "Could not verify the saved backup.")?
     .map_err(|_| "Could not verify the saved backup.")?;
 
-    schedule.files.push(OwnedArchive { id, identity });
-    schedule.last_success = Some(chrono::Utc::now().timestamp());
+    schedule.track(
+        id,
+        identity,
+        report.missing_documents.len(),
+        chrono::Utc::now().timestamp(),
+    );
     schedule.last_backup_audio_excluded = report.audio_excluded;
     schedule.last_failure = None;
     schedule.last_error = None;
@@ -517,7 +589,6 @@ async fn run_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::archive::storage::backup_identity;
 
     #[test]
     fn older_schedules_include_audio() {
@@ -541,7 +612,12 @@ mod tests {
             let path = schedule.folder().join(filename(id));
             fs::write(&path, "archive data").unwrap();
             let identity = backup_identity(&path).unwrap();
-            schedule.files.push(OwnedArchive { id, identity });
+            schedule.files.push(OwnedArchive {
+                id,
+                identity,
+                partial: false,
+                audio_excluded: false,
+            });
         }
         let oldest = schedule.folder().join(filename(schedule.files[0].id));
         let replaced = schedule.folder().join(filename(schedule.files[1].id));
@@ -555,6 +631,104 @@ mod tests {
         assert_eq!(fs::read_to_string(replaced).unwrap(), "replacement data");
         assert_eq!(fs::read_to_string(unrelated).unwrap(), "manual backup");
         assert_eq!(schedule.files.len(), 4);
+    }
+
+    #[test]
+    fn repeated_partial_backups_keep_the_last_complete_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut schedule = Schedule::new(temp.path().to_owned());
+        fs::create_dir(schedule.folder()).unwrap();
+        let run = |schedule: &mut Schedule, missing: usize, now: i64| {
+            let id = Uuid::new_v4();
+            let path = schedule.folder().join(filename(id));
+            fs::write(&path, "archive data").unwrap();
+            schedule.track(id, backup_identity(&path).unwrap(), missing, now);
+            assert!(schedule.prune());
+            path
+        };
+        let older = run(&mut schedule, 0, 1);
+        let complete = run(&mut schedule, 0, 2);
+
+        // An index from an earlier version has neither marker. Its archives are
+        // complete, because a missing original used to fail the backup.
+        let mut old = serde_json::to_value(&schedule).unwrap();
+        for field in ["missing_documents", "last_complete"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        assert!(old["files"][0].get("partial").is_none());
+        let mut schedule: Schedule = serde_json::from_value(old).unwrap();
+        assert_eq!(schedule.last_complete(), Some(2));
+
+        let partial: Vec<_> = (3..10).map(|now| run(&mut schedule, 1, now)).collect();
+        assert!(complete.exists() && !older.exists());
+        assert_eq!(schedule.files.len(), KEEP);
+        assert!(partial[partial.len() - 2..]
+            .iter()
+            .all(|path| path.exists()));
+        assert!(!partial[partial.len() - 3].exists());
+        assert_eq!(schedule.last_success, Some(9));
+        assert_eq!(schedule.last_complete(), Some(2));
+
+        // Once originals are back, the old complete archive can age out.
+        for now in 10..13 {
+            run(&mut schedule, 0, now);
+        }
+        assert!(!complete.exists());
+        assert_eq!(schedule.files.len(), KEEP);
+        assert_eq!(schedule.last_complete(), Some(12));
+
+        // A complete copy the user deleted does not protect anything.
+        let names: Vec<_> = schedule
+            .files
+            .iter()
+            .map(|file| filename(file.id))
+            .collect();
+        fs::remove_file(schedule.folder().join(&names[2])).unwrap();
+        run(&mut schedule, 1, 13);
+        run(&mut schedule, 1, 14);
+        assert!(schedule.folder().join(&names[1]).exists());
+        assert_eq!(schedule.files.len(), KEEP);
+
+        // A replaced file can't take the protected slot. When removal of
+        // that foreign file is refused it remains untouched.
+        let replaced = run(&mut schedule, 0, 15);
+        let fallback = run(&mut schedule, 0, 16);
+        let changed = run(&mut schedule, 0, 17);
+        fs::write(&changed, "replacement").unwrap();
+        run(&mut schedule, 1, 18);
+        assert!(!replaced.exists());
+        let id = Uuid::new_v4();
+        let path = schedule.folder().join(filename(id));
+        fs::write(&path, "archive data").unwrap();
+        schedule.track(id, backup_identity(&path).unwrap(), 1, 19);
+        assert!(!schedule.prune());
+        assert!(fallback.exists());
+        assert_eq!(fs::read_to_string(changed).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn excluding_audio_rotates_out_even_a_protected_reference_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut schedule = Schedule::new(temp.path().to_owned());
+        fs::create_dir(schedule.folder()).unwrap();
+        for day in 0..=KEEP {
+            let id = Uuid::new_v4();
+            let path = schedule.folder().join(filename(id));
+            fs::write(&path, "archive data").unwrap();
+            schedule.exclude_audio = day > 0;
+            schedule.track(
+                id,
+                backup_identity(&path).unwrap(),
+                usize::from(day > 0),
+                day as i64,
+            );
+            assert!(schedule.prune());
+            assert_eq!(
+                schedule.files.iter().any(|entry| !entry.audio_excluded),
+                day < KEEP
+            );
+        }
+        assert_eq!(fs::read_dir(schedule.folder()).unwrap().count(), KEEP);
     }
 
     #[test]

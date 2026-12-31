@@ -12,6 +12,11 @@ export interface LibraryArchiveReport {
   unreadable_calendar_links?: number;
   skipped_template_items?: number;
   omitted_saved_live_answers?: number;
+  missing_documents?: {
+    document_id: string;
+    name: string;
+    meetings: { meeting_id: string; title: string }[];
+  }[];
   incomplete_meetings?: {
     meeting_id: string;
     title: string;

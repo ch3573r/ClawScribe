@@ -36,6 +36,7 @@ export function LibraryBackup() {
   const skippedTemplates = result?.report.skipped_template_items ?? 0;
   const omittedAnswers = result?.report.omitted_saved_live_answers ?? 0;
   const incompleteMeetings = result?.report.incomplete_meetings ?? [];
+  const missingDocuments = result?.report.missing_documents ?? [];
   const unavailableLocations = result?.report.unavailable_audio_locations ?? 0;
   const unavailableLocationNotice = (count: number) =>
     `Recording locations were unavailable for ${count} ${count === 1 ? 'meeting' : 'meetings'}. Reconnect the storage and retry repair.`;
@@ -77,6 +78,7 @@ export function LibraryBackup() {
       if (restore) setRepairMissingAudio(false);
       setResult({ report, restore });
       const incomplete = report.incomplete_meetings?.length ?? 0;
+      const missing = report.missing_documents?.length ?? 0;
       const unreadable = report.unreadable_calendar_links ?? 0;
       const templatesSkipped = report.skipped_template_items ?? 0;
       const answersOmitted = report.omitted_saved_live_answers ?? 0;
@@ -89,9 +91,11 @@ export function LibraryBackup() {
         report.skipped && `${report.skipped} existing meetings skipped.`,
         unreadable && `${unreadable} saved calendar links could not be read and were left unlinked.`,
         incomplete && `${incomplete} meetings have incomplete audio. Review the list below.`,
+        missing && `${missing} reference ${missing === 1 ? 'file is' : 'files are'} missing. Review the list below.`,
         answersOmitted && `Excluded ${answersOmitted} saved live ${answersOmitted === 1 ? 'answer' : 'answers'}.`,
       ].filter(Boolean).join(' ');
-      if (incomplete) toast.warning(restore ? 'Restore complete with incomplete audio' : 'Backup saved with incomplete audio', { description });
+      if (missing) toast.warning(restore ? 'Restored with missing reference files' : 'Backup saved with missing reference files', { description });
+      else if (incomplete) toast.warning(restore ? 'Restore complete with incomplete audio' : 'Backup saved with incomplete audio', { description });
       else if (report.unavailable_audio_locations) toast.warning('Restore complete with recording locations unavailable', { description });
       else if (templatesSkipped) toast.warning(restore ? 'Restore complete with templates skipped' : 'Backup saved with templates skipped', { description });
       else if (answersOmitted) toast.warning(restore ? 'Restore complete with saved answers excluded' : 'Backup saved with saved answers excluded', { description });
@@ -123,7 +127,17 @@ export function LibraryBackup() {
     }}><DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
       <DialogHeader><DialogTitle>Backup and restore</DialogTitle><DialogDescription>Save meetings, recordings, transcript history, notes, custom templates, vocabulary, and saved series preferences.</DialogDescription></DialogHeader>
       <p className="text-sm text-muted-foreground">Keep unencrypted archives in a trusted folder. Restore can add missing meetings and recover missing audio for existing meetings.</p>
-      {result && (result.report.audio_excluded || incompleteMeetings.length > 0 || skippedTemplates > 0 || omittedAnswers > 0 || unavailableLocations > 0) && <div role="alert" className="space-y-2 rounded border border-warning-border/40 bg-warning p-3 text-sm">
+      {result && (result.report.audio_excluded || incompleteMeetings.length > 0 || missingDocuments.length > 0 || skippedTemplates > 0 || omittedAnswers > 0 || unavailableLocations > 0) && <div role="alert" className="space-y-2 rounded border border-warning-border/40 bg-warning p-3 text-sm">
+        {missingDocuments.length > 0 && <>
+          <p className="font-medium">Missing reference files</p>
+          <p>{result.restore
+            ? 'The originals are still missing. Restore an older backup containing these files to recover them.'
+            : 'The backup includes extracted text and document details. Keep an older backup containing the originals.'}</p>
+          <ul className="list-disc space-y-1 break-words pl-5">{missingDocuments.map(doc => <li key={doc.document_id}>
+            <span className="font-medium">{doc.name || 'Unnamed document'}</span>
+            {doc.meetings.length > 0 && ' — ' + doc.meetings.map(m => m.title || 'Untitled meeting').join(', ')}
+          </li>)}</ul>
+        </>}
         {result.report.audio_excluded && <p>{audioExcludedNotice}</p>}
         {unavailableLocations > 0 && <p>{unavailableLocationNotice(unavailableLocations)}</p>}
         {skippedTemplates > 0 && <p>Skipped {skippedTemplates} template {skippedTemplates === 1 ? 'item' : 'items'} that could not be read or saved.</p>}

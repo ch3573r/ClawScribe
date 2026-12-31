@@ -89,6 +89,16 @@ for (const restore of [false, true]) {
     const excluded = flatten(render()).find(node => node.props?.role === 'alert');
     assert.match(text(excluded), /This backup does not include recording audio/);
     assert.match(notifications.at(-1).description, /This backup does not include recording audio/);
+    report = { meetings: 3, files: 1, skipped: 0, missing_documents: [
+      { document_id: 'doc', name: 'Budget.pdf', meetings: [{ meeting_id: 'meeting', title: 'Planning' }] },
+    ] };
+    await run();
+    assert.equal(notifications.at(-1).kind, 'warning');
+    assert.match(notifications.at(-1).description, /1 reference file is missing/);
+    assert.doesNotMatch(notifications.at(-1).description, /Budget|Planning/);
+    const missing = text(flatten(render()).find(node => node.props?.role === 'alert'));
+    assert.match(missing, /Budget\.pdf.*Planning/);
+    assert.match(missing, restore ? /Restore an older backup/ : /extracted text/);
     // A later complete operation replaces the old warning instead of leaving it stale.
     report = { meetings: 3, files: 3, skipped: 0, incomplete_meetings: [] };
     await run();

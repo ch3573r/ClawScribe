@@ -225,6 +225,10 @@ struct Manifest {
     incomplete_audio: BTreeMap<usize, IncompleteAudio>,
     #[serde(default)]
     document_files: BTreeMap<String, String>,
+    // Documents whose original no longer existed. Written only when needed, so
+    // complete archives keep their shape. Older builds reject the others.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    missing_documents: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     export_ledgers: BTreeMap<usize, crate::exports::ExportLedger>,
 }
@@ -246,6 +250,20 @@ pub struct IncompleteMeeting {
 }
 
 #[derive(Serialize)]
+pub struct DocumentMeeting {
+    meeting_id: String,
+    title: String,
+}
+
+/// A reference document kept with its metadata and text, without its original.
+#[derive(Serialize)]
+pub struct MissingDocument {
+    document_id: String,
+    name: String,
+    meetings: Vec<DocumentMeeting>,
+}
+
+#[derive(Serialize)]
 pub struct BackupReport {
     pub meetings: usize,
     pub skipped: usize,
@@ -257,6 +275,9 @@ pub struct BackupReport {
     pub unreadable_calendar_links: usize,
     pub skipped_template_items: usize,
     pub incomplete_meetings: Vec<IncompleteMeeting>,
+    /// Backup: originals absent from the archive. Restore: originals still
+    /// absent from this library afterwards.
+    pub missing_documents: Vec<MissingDocument>,
     pub omitted_saved_live_answers: u64,
 }
 
@@ -571,6 +592,7 @@ async fn snapshot_tables_impl(
             audio_excluded: false,
             incomplete_audio: BTreeMap::new(),
             document_files: BTreeMap::new(),
+            missing_documents: BTreeSet::new(),
             export_ledgers: BTreeMap::new(),
         },
         folders,
@@ -686,6 +708,10 @@ fn build_archive(
         unreadable_calendar_links: 0,
         skipped_template_items: 0,
         incomplete_meetings: incomplete_meetings(&manifest, None),
+        missing_documents: archive_documents::describe_missing(
+            &manifest,
+            &manifest.missing_documents,
+        ),
         omitted_saved_live_answers: manifest.follow_through.omitted_answers(None),
     })
 }
@@ -945,7 +971,7 @@ fn write_archive_contents(
             manifest.files.insert(index, names);
         }
     }
-    archive_documents::write_originals(
+    let missing = archive_documents::write_originals(
         &mut zip,
         &documents,
         reference_root,
@@ -953,6 +979,13 @@ fn write_archive_contents(
         &mut files,
         &mut total,
     )?;
+    if !missing.is_empty() {
+        manifest
+            .document_files
+            .retain(|id, _| !missing.contains(id));
+        manifest.missing_documents = missing;
+        archive_documents::validate(manifest)?;
+    }
     backup_checkpoint(scheduled)?;
     archive_exports::validate(manifest)?;
     let bytes = serde_json::to_vec(manifest).map_err(failure)?;
@@ -1073,7 +1106,7 @@ fn unpack_archive(
             }
         }
     }
-    for document in documents.values() {
+    for document in documents.values().filter(|document| !document.missing) {
         if !expected.insert(document.relative()) {
             return Err("Unsafe or duplicate document filename.".into());
         }
@@ -2148,6 +2181,8 @@ async fn import_manifest_and_repair(
         &document_restore.identities,
     )
     .await?;
+    let missing_documents =
+        archive_documents::describe_missing(&manifest, &document_restore.missing);
     if !comparisons.is_empty() {
         sqlx::query("DROP TABLE temp.archive_transcript_comparisons")
             .execute(&mut *tx)
@@ -2275,6 +2310,7 @@ async fn import_manifest_and_repair(
         unreadable_calendar_links,
         skipped_template_items,
         incomplete_meetings: incomplete_meetings(&manifest, Some(&selected)),
+        missing_documents,
         omitted_saved_live_answers,
     })
 }

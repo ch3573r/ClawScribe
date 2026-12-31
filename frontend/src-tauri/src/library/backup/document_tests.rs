@@ -529,6 +529,247 @@ async fn backup_v2_document_roundtrip() {
         .is_empty());
 }
 
+async fn write_current(
+    pool: &SqlitePool,
+    originals: &Path,
+    path: &Path,
+) -> Result<BackupReport, String> {
+    let records = tempfile::tempdir().unwrap();
+    let (manifest, folders) = snapshot_current(pool, records.path()).await.unwrap();
+    write_archive_impl(
+        path,
+        manifest,
+        folders,
+        Some(originals),
+        Some(records.path()),
+        false,
+    )
+}
+
+fn archived_manifest(path: &Path) -> Value {
+    let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let entry = zip.by_name("manifest.json").unwrap();
+    serde_json::from_reader(entry).unwrap()
+}
+
+/// Copy a valid archive with another manifest, minus or plus one entry.
+fn rewrite_archive(
+    source: &Path,
+    target: &Path,
+    manifest: &Value,
+    dropped: Option<&str>,
+    added: Option<(&str, &[u8])>,
+) {
+    let mut input = zip::ZipArchive::new(File::open(source).unwrap()).unwrap();
+    let mut output = zip::ZipWriter::new(File::create(target).unwrap());
+    let options = SimpleFileOptions::default();
+    for index in 0..input.len() {
+        let mut entry = input.by_index(index).unwrap();
+        if entry.name() == "manifest.json" || Some(entry.name()) == dropped {
+            continue;
+        }
+        output.start_file(entry.name(), options).unwrap();
+        std::io::copy(&mut entry, &mut output).unwrap();
+    }
+    if let Some((name, bytes)) = added {
+        output.start_file(name, options).unwrap();
+        output.write_all(bytes).unwrap();
+    }
+    output.start_file("manifest.json", options).unwrap();
+    output
+        .write_all(&serde_json::to_vec(manifest).unwrap())
+        .unwrap();
+    output.finish().unwrap();
+}
+
+#[tokio::test]
+async fn missing_original_is_reported_without_blocking_the_backup() {
+    let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+    let (source, _, originals) = document_fixture().await;
+    let target = tempfile::tempdir().unwrap();
+    let complete = target.path().join("complete.zip");
+    let report = write_current(&source, originals.path(), &complete)
+        .await
+        .unwrap();
+    assert!(report.missing_documents.is_empty());
+    // Older builds keep reading complete archives in their existing shape.
+    assert!(archived_manifest(&complete)
+        .get("missing_documents")
+        .is_none());
+
+    std::fs::remove_file(originals.path().join(format!("{PDF_ID}.pdf"))).unwrap();
+    let partial = target.path().join("partial.zip");
+    let report = write_current(&source, originals.path(), &partial)
+        .await
+        .unwrap();
+    assert_eq!((report.meetings, report.files), (2, 3));
+    let missing = serde_json::to_value(&report.missing_documents).unwrap();
+    assert_eq!(missing.as_array().unwrap().len(), 1);
+    assert_eq!(missing[0]["document_id"], PDF_ID);
+    assert_eq!(missing[0]["name"], "Aster pages.pdf");
+    let mut meetings: Vec<_> = missing[0]["meetings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|meeting| meeting["title"].as_str().unwrap())
+        .collect();
+    meetings.sort_unstable();
+    assert_eq!(
+        meetings,
+        ["Public archive fixture", "Second public meeting"]
+    );
+    let manifest = archived_manifest(&partial);
+    assert_eq!(manifest["missing_documents"], serde_json::json!([PDF_ID]));
+    assert!(manifest["document_files"].get(PDF_ID).is_none());
+}
+
+#[tokio::test]
+async fn only_an_absent_original_counts_as_missing() {
+    let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+    let (source, _, originals) = document_fixture().await;
+    let target = tempfile::tempdir().unwrap();
+    let archive = target.path().join("previous.zip");
+    std::fs::write(&archive, b"previous backup").unwrap();
+    let original = originals.path().join(format!("{TXT_ID}.txt"));
+    let bytes = std::fs::read(&original).unwrap();
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    for present in [&changed[..], &bytes[1..], b""] {
+        std::fs::write(&original, present).unwrap();
+        assert!(write_current(&source, originals.path(), &archive)
+            .await
+            .is_err());
+    }
+    std::fs::remove_file(&original).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    assert!(write_current(&source, originals.path(), &archive)
+        .await
+        .is_err());
+    // Unavailable storage says nothing about whether the originals exist.
+    let offline = target.path().join("offline/reference-documents");
+    assert!(write_current(&source, &offline, &archive).await.is_err());
+    assert_eq!(std::fs::read(&archive).unwrap(), b"previous backup");
+
+    // With its parent available, an absent folder means every file is absent.
+    let removed = target.path().join("reference-documents");
+    let report = write_current(&source, &removed, &archive).await.unwrap();
+    assert_eq!((report.files, report.missing_documents.len()), (0, 4));
+}
+
+#[tokio::test]
+async fn restore_keeps_text_and_citations_when_an_original_is_missing() {
+    let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+    let (source, request, originals) = document_fixture().await;
+    let target = tempfile::tempdir().unwrap();
+    let complete = target.path().join("complete.zip");
+    write_current(&source, originals.path(), &complete)
+        .await
+        .unwrap();
+    let name = format!("{PDF_ID}.pdf");
+    let bytes = std::fs::read(originals.path().join(&name)).unwrap();
+    std::fs::remove_file(originals.path().join(&name)).unwrap();
+    let partial = target.path().join("partial.zip");
+    write_current(&source, originals.path(), &partial)
+        .await
+        .unwrap();
+
+    let destination = super::tests::empty_conversation_destination().await;
+    let restored = target.path().join("restored");
+    let stages = target.path().join("stages");
+    let (manifest, stage) = unpack(&partial, &stages, &HashSet::new()).unwrap();
+    let report = import_manifest_with_documents(&destination, manifest, stage, &restored)
+        .await
+        .unwrap();
+    assert_eq!((report.meetings, report.files), (2, 3));
+    assert_eq!(report.missing_documents.len(), 1);
+    assert_eq!(report.missing_documents[0].document_id, PDF_ID);
+    for table in DOCUMENT_TABLES {
+        assert_eq!(rows(&destination, table).await, rows(&source, table).await);
+    }
+    assert!(!restored.join(&name).exists());
+    assert_eq!(std::fs::read_dir(&restored).unwrap().count(), 3);
+    let history = conversations::history(&destination, &request.owner)
+        .await
+        .unwrap();
+    assert_eq!(history[1].status, "completed");
+    assert_eq!(history[1].reply.as_ref().unwrap().evidence.len(), 700);
+
+    // A complete archive returns the original to the restored document, after
+    // which the partial archive has nothing left to report.
+    let existing: HashSet<String> =
+        HashSet::from(["archive-source".into(), "archive-added".into()]);
+    for (archive, files) in [(&complete, 1), (&partial, 0)] {
+        let (manifest, stage) = unpack(archive, &stages, &existing).unwrap();
+        let report = import_manifest_with_documents(&destination, manifest, stage, &restored)
+            .await
+            .unwrap();
+        assert_eq!((report.skipped, report.files), (2, files));
+        assert!(report.missing_documents.is_empty());
+        assert_eq!(std::fs::read(restored.join(&name)).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn missing_originals_must_match_the_archive_declaration() {
+    let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;
+    let (source, _, originals) = document_fixture().await;
+    let target = tempfile::tempdir().unwrap();
+    let complete = target.path().join("complete.zip");
+    write_current(&source, originals.path(), &complete)
+        .await
+        .unwrap();
+    let name = format!("{TXT_ID}.txt");
+    let entry = format!("reference-documents/{name}");
+    let bytes = std::fs::read(originals.path().join(&name)).unwrap();
+    std::fs::remove_file(originals.path().join(&name)).unwrap();
+    let partial = target.path().join("partial.zip");
+    write_current(&source, originals.path(), &partial)
+        .await
+        .unwrap();
+    let complete_manifest = archived_manifest(&complete);
+    let partial_manifest = archived_manifest(&partial);
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut manifest = partial_manifest.clone();
+        edit(&mut manifest);
+        manifest
+    };
+    let undeclared = edited(&|manifest| manifest["missing_documents"] = serde_json::json!([]));
+    let unknown = edited(&|manifest| {
+        manifest["missing_documents"] = serde_json::json!([TXT_ID, "unknown"]);
+    });
+    let both = edited(&|manifest| {
+        manifest["document_files"][TXT_ID] = entry.clone().into();
+    });
+    let hostile = target.path().join("hostile.zip");
+    let stages = target.path().join("stages");
+    let cases: [(&Path, &Value, Option<&str>, Option<(&str, &[u8])>); 5] = [
+        (&complete, &complete_manifest, Some(entry.as_str()), None),
+        (&partial, &undeclared, None, None),
+        (&partial, &unknown, None, None),
+        (&partial, &both, None, None),
+        (
+            &partial,
+            &partial_manifest,
+            None,
+            Some((entry.as_str(), bytes.as_slice())),
+        ),
+    ];
+    for (archive, manifest, dropped, added) in cases {
+        rewrite_archive(archive, &hostile, manifest, dropped, added);
+        unpack_error(&hostile, &stages);
+        assert!(!stages.exists());
+    }
+    // The helper itself produces a readable archive when nothing is altered.
+    rewrite_archive(&partial, &hostile, &partial_manifest, None, None);
+    assert!(unpack(&hostile, &stages, &HashSet::new()).is_ok());
+
+    // Version 2 never had omissions and stays strict.
+    let mut manifest = raw_v2(&source).await;
+    manifest.document_files.remove(TXT_ID);
+    manifest.missing_documents.insert(TXT_ID.into());
+    assert!(archive_documents::validate(&manifest).is_err());
+}
+
 #[tokio::test]
 async fn restore_v1_without_documents() {
     let _serial = crate::audio::inference::GLOBAL_JOB_TEST_LOCK.lock().await;

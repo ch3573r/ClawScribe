@@ -501,10 +501,14 @@ offers optional audio repair for matching meetings. Existing audio, notes, and
 preferences are preserved. Backups continue when recording
 folders are missing and report affected meetings,
 excluded recovery files, unavailable audio, skipped custom template items, and
-excluded saved live answers.
+excluded saved live answers. When a reference file is missing, the backup
+retains its extracted text and lists the affected meetings. Restore a backup
+containing the original to recover the file.
 Archives exclude credentials and models. Manual backups can be encrypted with
-a passphrase. Optional daily backups keep three unencrypted copies in a chosen
-local folder.
+a passphrase. Optional daily backups keep up to three unencrypted copies in
+a chosen local folder. ClawScribe warns about failed scheduled backups and
+missing reference files. [Backup retention](docs/local-library.md#scheduled-backups)
+explains when it keeps an older copy with the originals.
 Recordings take priority over scheduled backups, which retry when the library is idle.
 If the database fails to open, a separate recovery library can import one of
 these archives while preserving the original files. From recovery, select

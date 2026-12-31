@@ -14,6 +14,8 @@ pub(super) struct Document {
     pub storage_name: String,
     pub size: u64,
     pub hash: String,
+    /// The archive declares that this original was absent from the source.
+    pub missing: bool,
 }
 impl Document {
     pub fn relative(&self) -> String {
@@ -51,6 +53,7 @@ pub(super) fn set_file_references(manifest: &mut Manifest) -> Result<(), String>
         return Ok(());
     }
     manifest.document_files.clear();
+    manifest.missing_documents.clear();
     for row in rows(manifest, "knowledge_documents").to_vec() {
         manifest.document_files.insert(
             text(&row, "id")?.into(),
@@ -61,6 +64,9 @@ pub(super) fn set_file_references(manifest: &mut Manifest) -> Result<(), String>
 }
 
 pub(super) fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Document>, String> {
+    if manifest.version < 3 && !manifest.missing_documents.is_empty() {
+        return Err("Missing document originals require archive version 3.".into());
+    }
     if manifest.version == 1 {
         if !manifest.document_files.is_empty()
             || TABLES
@@ -132,15 +138,18 @@ pub(super) fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Document>
             storage_name: storage.into(),
             size,
             hash: hash.into(),
+            missing: manifest.missing_documents.contains(id),
         };
-        if manifest.document_files.get(id) != Some(&document.relative()) {
+        // Every document has either an archived original or a declared omission.
+        let expected = (!document.missing).then(|| document.relative());
+        if manifest.document_files.get(id) != expected.as_ref() {
             return Err("Missing or mismatched document filename.".into());
         }
         if documents.insert(id.to_string(), document).is_some() {
             return Err("Duplicate document identity.".into());
         }
     }
-    if documents.len() != manifest.document_files.len() {
+    if documents.len() != manifest.document_files.len() + manifest.missing_documents.len() {
         return Err("Unknown document filename reference.".into());
     }
     let mut blocks = BTreeMap::<&str, BTreeMap<u64, usize>>::new();
@@ -275,6 +284,72 @@ fn check_root(root: &Path) -> Result<(), String> {
     }
 }
 
+/// `None` only when the storage folder is reachable and has no such file.
+/// Links, folders, unreadable files, and unavailable storage remain errors.
+fn open_original(root: &Path, name: &str) -> Result<Option<File>, String> {
+    check_root(root)?;
+    let path = root.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Offline storage can also report "not found". The folder itself
+            // may be absent, but then its parent must be there.
+            let reachable = |folder: &Path| std::fs::metadata(folder).is_ok_and(|m| m.is_dir());
+            if !reachable(root) && !root.parent().is_some_and(reachable) {
+                return Err("Reference document storage is unavailable.".into());
+            }
+            Ok(None)
+        }
+        _ => regular_file(&path).map(Some),
+    }
+}
+
+/// Describe archived documents without an original, by their archive IDs.
+pub(super) fn describe_missing(
+    manifest: &Manifest,
+    missing: &BTreeSet<String>,
+) -> Vec<MissingDocument> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+
+    // An entire folder can be missing. Walk each table once, preserving
+    // document and meeting order even when many originals are missing.
+    let mut by_meeting = BTreeMap::<&str, Vec<&str>>::new();
+    for row in rows(manifest, "knowledge_document_attachments") {
+        let id = text(row, "document_id").unwrap_or_default();
+        if missing.contains(id) {
+            by_meeting
+                .entry(text(row, "meeting_id").unwrap_or_default())
+                .or_default()
+                .push(id);
+        }
+    }
+    let mut by_document = BTreeMap::<&str, Vec<DocumentMeeting>>::new();
+    for row in rows(manifest, "meetings") {
+        let meeting_id = text(row, "id").unwrap_or_default();
+        if let Some(ids) = by_meeting.get(meeting_id) {
+            for &id in ids {
+                by_document.entry(id).or_default().push(DocumentMeeting {
+                    meeting_id: meeting_id.to_owned(),
+                    title: text(row, "title").unwrap_or_default().to_owned(),
+                });
+            }
+        }
+    }
+    rows(manifest, "knowledge_documents")
+        .iter()
+        .filter_map(|row| {
+            let id = text(row, "id").ok()?;
+            missing.contains(id).then(|| MissingDocument {
+                document_id: id.to_owned(),
+                name: text(row, "display_name").unwrap_or_default().to_owned(),
+                meetings: by_document.remove(id).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Returns the IDs of documents whose original does not exist.
 pub(super) fn write_originals<W: Write + std::io::Seek>(
     zip: &mut zip::ZipWriter<W>,
     documents: &BTreeMap<String, Document>,
@@ -282,11 +357,14 @@ pub(super) fn write_originals<W: Write + std::io::Seek>(
     options: SimpleFileOptions,
     files: &mut usize,
     total: &mut u64,
-) -> Result<(), String> {
-    for document in documents.values() {
+) -> Result<BTreeSet<String>, String> {
+    let mut missing = BTreeSet::new();
+    for (id, document) in documents {
         let root = root.ok_or("Reference document originals are unavailable.")?;
-        check_root(root)?;
-        let mut input = regular_file(&root.join(&document.storage_name))?;
+        let Some(mut input) = open_original(root, &document.storage_name)? else {
+            missing.insert(id.clone());
+            continue;
+        };
         *files += 1;
         *total = total
             .checked_add(document.size)
@@ -298,13 +376,13 @@ pub(super) fn write_originals<W: Write + std::io::Seek>(
             .map_err(failure)?;
         checked_copy(&mut input, &mut *zip, document)?;
     }
-    Ok(())
+    Ok(missing)
 }
 pub(super) fn verify_zip<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     documents: &BTreeMap<String, Document>,
 ) -> Result<(), String> {
-    for document in documents.values() {
+    for document in documents.values().filter(|document| !document.missing) {
         let mut input = zip.by_name(&document.relative()).map_err(failure)?;
         if input.size() != document.size {
             return Err("Document original size does not match its metadata.".into());
@@ -323,7 +401,7 @@ pub(super) fn extract_originals<R: Read + std::io::Seek>(
     }
     let root = stage.join("reference-documents");
     std::fs::create_dir(&root).map_err(failure)?;
-    for document in documents.values() {
+    for document in documents.values().filter(|document| !document.missing) {
         let mut input = zip.by_name(&document.relative()).map_err(failure)?;
         let mut output = File::create(root.join(&document.storage_name)).map_err(failure)?;
         checked_copy(&mut input, &mut output, document)?;
@@ -334,6 +412,8 @@ pub(super) fn extract_originals<R: Read + std::io::Seek>(
 
 pub(super) struct Restore {
     pub identities: BTreeMap<String, String>,
+    /// Archive IDs that still have no original in this library.
+    pub missing: BTreeSet<String>,
     pending: Vec<(PathBuf, PathBuf, Document)>,
 }
 pub(super) struct Published {
@@ -424,6 +504,7 @@ pub(super) async fn restore_rows(
 ) -> Result<Restore, String> {
     let mut restore = Restore {
         identities: BTreeMap::new(),
+        missing: BTreeSet::new(),
         pending: Vec::new(),
     };
     if !documents.is_empty() {
@@ -488,6 +569,7 @@ pub(super) async fn restore_rows(
                         storage_name: String::new(),
                         size,
                         hash,
+                        missing: false,
                     };
                     checked_copy(
                         &mut regular_file(&check_path)?,
@@ -502,7 +584,10 @@ pub(super) async fn restore_rows(
         })
         .await
         .map_err(failure)??;
-        if !present {
+        if !present && document.missing {
+            // Keep the metadata, text and citations, as in the source library.
+            restore.missing.insert(old.into());
+        } else if !present {
             restore.pending.push((
                 stage
                     .join("reference-documents")
@@ -513,6 +598,7 @@ pub(super) async fn restore_rows(
                     storage_name: storage.clone(),
                     size: document.size,
                     hash: document.hash.clone(),
+                    missing: false,
                 },
             ));
         }

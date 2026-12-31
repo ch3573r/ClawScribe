@@ -542,6 +542,20 @@ included and remain off after restore. Original conflicts are remapped without
 overwriting existing files. The same hash/format with differing extracted content
 requires restoration into a separate library, preserving existing canonical text.
 Versions 1 and 2 remain readable.
+
+If a reference original no longer exists on disk, the backup continues without
+it. The archive keeps the document's details, extracted text, attachments, and
+citations, and lists it in the optional `missing_documents` manifest field. The
+backup report names each document and its meetings. Restore brings back the same
+details and text and names the documents that still have no original in that
+library. Restoring an older archive that contains the original puts the file
+back, including for a meeting already in the library. A changed, unreadable or
+linked original or unavailable storage still stops the backup. Restore rejects
+an archive whose files do not match its list.
+Archives with a missing original require a build that supports the list.
+Earlier version 3 builds reject them without changing the library. Complete
+archives keep the existing version 3 format.
+
 Only saved-library database tables and known media/metadata files are included.
 The meetings table is required; missing known child tables are treated as empty
 so adding optional tables does not invalidate older version-1 backups.
@@ -571,10 +585,20 @@ when the library is idle. A completed ZIP can finish saving during recording.
 If ClawScribe can measure free space, it budgets the ZIP and temporary
 transcript records to leave room for recording. The dialog shows the current
 destination, last successful backup, incomplete audio, skipped template and
-excluded saved answer counts, and any recent error.
+excluded saved answer counts, and any recent error. The schedule status also
+records the number of missing reference originals and the time of the last backup
+that had them all. A failed scheduled backup, missing reference originals or
+incomplete audio also trigger an in-app warning. Go to **Settings → General →
+Backup and restore** to review the result.
 
 ClawScribe creates a dedicated folder in the location you choose. After a new
-backup is saved, retention keeps the three newest tracked archives. It removes
+backup is saved, retention normally keeps the three newest tracked archives.
+If all three lack a reference original, ClawScribe reserves one slot for the
+most recent intact copy with all reference files. Incomplete audio does not
+affect this choice. **Exclude recording audio** takes priority. After three
+new audio-free backups, even an older copy with every reference file rotates
+out if it contains audio or its audio status is unknown. Keep a separate copy
+of any archive you still need. Retention removes
 an older ZIP only when its file identity still matches the saved copy. Manual
 copies, unrelated or replaced files, and archives in earlier destinations
 remain on disk. Turning off daily backups leaves your archives available.
