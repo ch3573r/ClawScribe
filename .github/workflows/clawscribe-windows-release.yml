@@ -287,8 +287,7 @@ jobs:
         shell: pwsh
         run: ./frontend/scripts/ensure-windows-vulkan-runtime.ps1 -InstallFromSdk
 
-      # clean:false keeps target/ between runs. Remove incompatible Whisper
-      # caches in debug and release so the affected build scripts rerun before
+      # Remove incompatible Whisper caches so the affected build scripts rerun before
       # native tests and bundling verify the portable CPU settings.
       - name: Remove host-tuned Whisper build caches
         shell: pwsh
@@ -297,21 +296,25 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           node frontend/scripts/verify-windows-portability.mjs --remove-stale
 
+      - name: Restore signed Windows dependencies
+        id: dependencies
+        shell: pwsh
+        env:
+          WINDOWS_FEATURE: ${{ inputs.directml && 'directml' || inputs.feature }}
+        run: node frontend/scripts/restore-windows-dependencies.mjs
+
       - name: Build the encoder and package its source
-        if: ${{ !inputs['check-only'] }}
+        if: ${{ !inputs['check-only'] && steps.dependencies.outputs.encoder != 'true' }}
         uses: ./.github/actions/build-encoder
+
+      - name: Verify the restored encoder license, codecs and segmentation
+        if: ${{ steps.dependencies.outputs.encoder == 'true' }}
+        shell: bash
+        run: bash frontend/scripts/build-encoder.sh --verify-only
 
       - name: Build llama-helper sidecar
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          . ./frontend/scripts/configure-windows-portability.ps1
-          "RUSTFLAGS=$env:RUSTFLAGS" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CMAKE_PROJECT_INCLUDE=$env:CMAKE_PROJECT_INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          cargo build -p llama-helper --release --locked --target x86_64-pc-windows-msvc
-          New-Item -ItemType Directory -Force -Path frontend\src-tauri\binaries | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x86_64-pc-windows-msvc.exe -Force
+        run: ./frontend/scripts/stage-llama-helper.ps1 -Restored:('${{ steps.dependencies.outputs.helper }}' -eq 'true')
 
       - name: Verify app and installer icons
         shell: pwsh
@@ -443,7 +446,10 @@ jobs:
                   });
                   const testJob = jobs.find(job => job.name === 'Native library tests');
                   const testStep = testJob?.steps?.find(step => step.name === 'Run the native library tests');
-                  if (testJob?.conclusion === 'success' && testStep?.conclusion === 'success') {
+                  const inlineHelper = run.event === 'push' && run.head_branch === 'main';
+                  const { helperTestsPassed } = require('./scripts/find-tested-tree.cjs');
+                  if (testJob?.conclusion === 'success' && testStep?.conclusion === 'success'
+                      && (inlineHelper || helperTestsPassed(jobs))) {
                     runUrl = run.html_url;
                     break;
                   }
@@ -600,6 +606,10 @@ jobs:
             workflow_ref = "${{ github.ref }}"
             requested_build_ref = "${{ inputs['build-ref'] || github.ref }}"
             requested_feature = "${{ inputs.feature }}"
+            restored_helper = "${{ steps.dependencies.outputs.helper }}"
+            restored_encoder = "${{ steps.dependencies.outputs.encoder }}"
+            restored_sherpa = "${{ steps.dependencies.outputs.sherpa }}"
+            dependency_release = "${{ steps.dependencies.outputs.version }}"
             directml_input = "${{ inputs.directml }}"
             sherpa_runtime = "${{ steps.build_release.outputs.sherpa_runtime }}"
             sherpa_version = "${{ steps.build_release.outputs.sherpa_version }}"

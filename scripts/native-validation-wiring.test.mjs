@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { trustedPullRequestCondition, workflowPolicyErrors } from './verify-workflow-policy.mjs';
 import hasNativeChanges from './native-paths.cjs';
+import findTestedTree from './find-tested-tree.cjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = relative => readFileSync(path.join(root, relative), 'utf8').replace(/\r\n/g, '\n');
@@ -85,7 +86,6 @@ test('only packaging-specific PowerShell scripts are excluded from standalone na
     const excluded = [...paths.matchAll(/- '!([^']+)'/g)];
     assert.deepEqual(excluded.map(match => match[1]), [
       'frontend/scripts/prepare-release-resources.ps1',
-      'frontend/scripts/read-encoder-hash.ps1',
       'frontend/scripts/test-packaged-acceptance.ps1',
     ]);
     for (const match of excluded) {
@@ -296,22 +296,26 @@ test('a failed native run of the build commit rules out every release reuse', as
     id: 1, html_url: 'commit-run', head_sha: commit, conclusion, event,
     path: '.github/workflows/native-library-tests.yml', head_repository: { full_name: 'o/r' },
   });
-  const find = async (runs, testStep = 'success', total = runs.length) => {
+  const find = async (runs, testStep = 'success', total = runs.length, helperStep = 'success') => {
     let passed;
     await lookup(
       {
         rest: { actions: { listWorkflowRuns: async () => ({ data: { total_count: total, workflow_runs: runs } }) } },
         paginate: async () => [{ name: 'Native library tests', conclusion: 'success',
-          steps: [{ name: 'Run the native library tests', conclusion: testStep }] }],
+          steps: [{ name: 'Run the native library tests', conclusion: testStep }] },
+        { name: 'Local summary helper tests', conclusion: 'success',
+          steps: [{ name: 'Run helper tests from source', conclusion: helperStep }] }],
       },
       { repo: { owner: 'o', repo: 'r' } },
       { info() {}, warning(message) { assert.fail(message); }, setOutput(_name, value) { passed = value; } },
-      () => async () => 'pull-request-run',
+      () => Object.assign(async () => 'pull-request-run', { helperTestsPassed: findTestedTree.helperTestsPassed }),
       { env: { BUILD_COMMIT: commit, REQUESTED_FEATURE: 'windows-gpu' } },
     );
     return passed;
   };
   assert.equal(await find([run('success')]), 'commit-run');
+  assert.equal(await find([run('success')], 'success', 1, 'skipped'), 'pull-request-run');
+  assert.equal(await find([{ ...run('success'), head_branch: 'main' }], 'success', 1, 'skipped'), 'commit-run');
   assert.equal(await find([run('success')], 'skipped'), 'pull-request-run');
   assert.equal(await find([]), 'pull-request-run');
   assert.equal(await find([run('cancelled')]), 'pull-request-run');

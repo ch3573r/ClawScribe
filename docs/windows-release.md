@@ -88,7 +88,7 @@ this prebuilt helper; it does not compile it for you. It stages the sherpa
 runtime. Optional provider tools are installed on request after setup. For installer builds, run
 `bash frontend/scripts/build-encoder.sh` from the repository root in an MSYS2
 UCRT64 shell with make, diffutils, mingw-w64-ucrt-x86_64-nasm and
-mingw-w64-ucrt-x86_64-gcc. The release workflow does this before packaging.
+mingw-w64-ucrt-x86_64-gcc. The release workflow uses the same recipe on a rebuild.
 The script verifies the two upstream sources, builds and tests the encoder
 with synthetic files and stages the source archive. The packaging script
 requires its checksum to match the staged executable. It also collects
@@ -269,9 +269,10 @@ the release runner looks for a passing result. If the other job is still
 running, failed, or has no eligible result, the release runner executes
 the suite itself. Packaged acceptance always checks the actual installers.
 
-On regular PRs, changes limited to resource preparation, the encoder hash
-reader or packaged acceptance use **Windows script validation**. It checks
-a Git Bash checksum archive with the PowerShell reader. On `main`, a short
+On regular PRs, changes limited to resource preparation or packaged
+acceptance use **Windows script validation**. Encoder hash reader changes
+also run the native workflow because it verifies restored source archives.
+The script job checks a Git Bash checksum archive with the PowerShell reader. On `main`, a short
 Git comparison skips compilation when no native inputs changed. A missing
 base or a failed comparison runs the suite. A release merge can reuse its
 branch's successful push when the PR head and merged tree match.
@@ -385,6 +386,39 @@ To rerun it against existing installers on the runner (set
 .\frontend\scripts\test-packaged-acceptance.ps1 -Installer "<NSIS setup path>" -MsiInstaller "<MSI path>"
 ```
 
+## Reusing signed Windows dependencies
+
+On fresh hosted runners, `frontend/scripts/restore-windows-dependencies.mjs`
+checks llama-helper, Sherpa DirectML and the encoder independently. The pin
+identifies an existing ClawScribe x64 setup by release version and SHA-256.
+CI fetches that setup and its signature from the current repository, checks the
+digest and the updater signature against the app's public key, then extracts
+only the matching files with 7-Zip. It never runs the installer. No additional
+releases, Actions artifacts or cache uploads are needed.
+
+- Helper inputs include the helper tree, workspace build settings, Rust pin,
+  portable CPU settings and lockfile except the app's own version number.
+- DirectML uses the versioned Sherpa staging directory only when its build
+  script and crate declarations match. CPU builds keep their normal staging.
+- FFmpeg travels with its original corresponding source and toolchain notices.
+  CI verifies the executable against the archive and runs the same license,
+  codec and segmentation checks as a fresh build. Packaging checks the pair
+  again before bundling and regenerates dependency notices for the current app.
+
+Changed inputs or an unavailable release use the normal build path. A digest,
+signature or source mismatch fails the job. The restore step reports each
+decision. `BUILD-METRICS.json` records which dependencies came from the pin.
+Local builds remain independent of this download.
+
+To refresh the pin after a signed release, verify the release assets and
+review the tagged build recipes, toolchain and dependency versions. Compare
+them with the current tree, including any changes to workflow build flags.
+Use `node frontend/scripts/restore-windows-dependencies.mjs --fingerprints`
+at the repository root to compute the input hashes. Update the version,
+installer digest, Sherpa version and hashes together only for equivalent
+inputs. Leave a changed component ineligible until a reviewed release
+contains its rebuilt files. Verify a fresh restore and the source path.
+
 ## GitHub Actions
 
 **Native library tests** runs on trusted pull request heads, native
@@ -419,15 +453,18 @@ Draft builds upload to an explicitly requested draft GitHub Release instead.
 **Summary chunking regression tests** runs only on manual dispatch. The same
 workflow provides knowledge validation and optional local provider evaluation.
 Stable builds publish release assets and advance the `latest` update channel.
-The workflow tests the source-built encoder's MP3 segmentation and timestamps
-and verifies the archive against the executable immediately after compilation.
-It then builds the helper, verifies icons, runs frontend
+The workflow tests the encoder's MP3 segmentation and timestamps
+and verifies the archive against the executable after building or restoring it.
+It then stages the helper, verifies icons, runs frontend
 checks and creates both installers. Native tests and packaged acceptance
 must pass before staging release assets. A `windows-gpu`
 build can reuse **Native library tests** from a successful same-repository push
 or pull request for the exact build commit, provided the job and its `Run the
-native library tests` step both passed. The step name identifies runs that
-checked out the PR head. Dispatch runs are excluded because the API cannot
+native library tests` step both passed. Trusted PRs and release pushes also
+require a successful **Local summary helper tests** job and its **Run helper
+tests from source** step. This compiles and tests the helper on a second
+standard Windows runner while the app builds. Main, manual validation and
+release fallback runs keep the helper tests inline. Dispatch runs are excluded because the API cannot
 verify the commit supplied as an input. `BUILD-METRICS.json` links a reused
 run. Without an eligible result, the release runs the suite. Check-only runs
 and synthetic MAI measurements always run their own tests.

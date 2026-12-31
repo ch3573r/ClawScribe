@@ -17,7 +17,10 @@ The app's library unit tests use Cargo's built-in test profile in `target/debug`
 Installer builds compile and link the optimized program with thin LTO. The
 packaged-binary acceptance step runs its `--self-test` against the unpacked
 installer. For release reuse, the native test job and its `Run the native library
-tests` step must both have succeeded. Workflow dispatch runs are excluded because
+tests` step must both have succeeded. On PRs and release pushes the parallel
+helper job must also pass its source tests. Both workflows can restore
+unchanged dependencies from a pinned, signature-verified ClawScribe setup.
+Workflow dispatch runs are excluded because
 the tested commit comes from an input the run lookup cannot verify.
 
 Trusted pull requests use fresh VMs with no Actions cache or artifact uploads.

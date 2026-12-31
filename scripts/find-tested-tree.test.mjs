@@ -22,6 +22,9 @@ function fixture() {
     jobs: [{
       name: 'Native library tests', conclusion: 'success',
       steps: [{ name: 'Run the native library tests', conclusion: 'success' }],
+    }, {
+      name: 'Local summary helper tests', conclusion: 'success',
+      steps: [{ name: 'Run helper tests from source', conclusion: 'success' }],
     }],
   };
 }
@@ -89,6 +92,9 @@ test('returns nothing when the evidence is missing or different', async () => {
     'truncated run list': d => { d.total = 2; },
     'skipped job': d => { d.jobs[0].conclusion = 'skipped'; },
     'skipped test step': d => { d.jobs[0].steps[0].conclusion = 'skipped'; },
+    'missing helper job': d => { d.jobs.pop(); },
+    'skipped helper tests': d => { d.jobs[1].steps[0].conclusion = 'skipped'; },
+    'failed helper job': d => { d.jobs[1].conclusion = 'failure'; },
     'no jobs': d => { d.jobs = []; },
   };
   for (const [name, change] of Object.entries(cases)) {
